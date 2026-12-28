@@ -111,7 +111,7 @@ export class VirtualOverlayWorkspace implements WorkspaceView {
     if (realpathSync(this.rootDir) !== this.rootDir) throw deny();
     const withinRoot = (path: string) => {
       const rel = relative(this.rootDir, path);
-      if (isAbsolute(rel) || rel === ".." || rel.startsWith(".." + sep)) throw deny();
+      if (!rel || isAbsolute(rel) || rel === ".." || rel.startsWith(".." + sep)) throw deny();
       return rel;
     };
     const rel = withinRoot(resolve(this.rootDir, input));

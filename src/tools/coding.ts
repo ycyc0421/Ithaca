@@ -59,14 +59,15 @@ const edit = defineTool<{ path: string; oldText: string; newText: string }>({
 
 const bash = defineTool<{ command: string; timeoutMs?: number }>({
   name: "bash", description: "Run a shell command in the workspace.",
-  parameters: parameters({ command: nonempty, timeoutMs: positive }, ["command"]),
+  parameters: parameters({ command: nonempty, timeoutMs: { ...positive, maximum: 120_000 } }, ["command"]),
 }, false, ({ command, timeoutMs }, ctx) => {
   if (ctx.workspace.mode === "virtual_overlay") {
     return { text: "Shell execution is disabled in virtual_overlay mode.", isError: true };
   }
+  const boundedTimeout = Math.min(timeoutMs ?? 15_000, 120_000);
   return new Promise<ToolExecutionResult>((resolve, reject) => {
     execFile("/bin/sh", ["-c", command], {
-      cwd: ctx.workspace.rootDir, timeout: timeoutMs ?? 15_000,
+      cwd: ctx.workspace.rootDir, timeout: boundedTimeout, signal: ctx.signal,
       maxBuffer: 1024 * 1024, encoding: "utf8",
     }, (error, stdout, stderr) => {
       const status = error?.killed ? "Command timed out or was killed." : `Command failed (${error?.code ?? error?.signal}).`;

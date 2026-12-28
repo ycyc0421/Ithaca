@@ -49,6 +49,7 @@ export function intersectCapability(
   requested: Capability,
   workspaceMode: WorkspaceMode,
   revokedPaths: string[],
+  decrementForkDepth = true,
 ): Capability | undefined {
   const { kind } = parent;
   switch (kind) {
@@ -70,9 +71,17 @@ export function intersectCapability(
     case "exec.bash": {
       if (requested.kind !== kind || workspaceMode === "virtual_overlay") return;
       const requestedAllow = requested.allow;
-      const allow = parent.allow && requestedAllow
-        ? parent.allow.filter(pattern => requestedAllow.includes(pattern))
-        : parent.allow ?? requestedAllow;
+      let allow: string[] | undefined;
+      if (parent.allow && requestedAllow) {
+        allow = requestedAllow.filter((reqPattern) =>
+          parent.allow!.some((parentPattern) =>
+            parentPattern === reqPattern ||
+            (parentPattern.includes("*") && !reqPattern.includes("*") && matchesGlob(reqPattern, parentPattern))
+          )
+        );
+      } else {
+        allow = parent.allow ?? requestedAllow;
+      }
       return {
         kind,
         network: parent.network && requested.network,
@@ -82,7 +91,8 @@ export function intersectCapability(
     }
     case "branch.fork": {
       if (requested.kind !== kind) return;
-      const maxDepth = Math.min(parent.maxDepth - 1, requested.maxDepth);
+      const parentCeiling = decrementForkDepth ? parent.maxDepth - 1 : parent.maxDepth;
+      const maxDepth = Math.min(parentCeiling, requested.maxDepth);
       if (maxDepth > 0 && parent.allowedRoles.includes("work") && requested.allowedRoles.includes("work")) {
         return { kind, allowedRoles: ["work"], maxDepth };
       }
@@ -104,27 +114,34 @@ export function intersectCapability(
 
 // An asterisk matches any run of characters. Treat all other characters literally.
 function matchesGlob(value: string, pattern: string): boolean {
-  const parts = pattern.split("*");
-  const first = parts.shift()!;
-  const last = parts.pop() ?? "";
-  if (!value.startsWith(first) || !value.endsWith(last)) return false;
-  let offset = first.length;
-  for (const part of parts) {
-    const next = value.indexOf(part, offset);
-    if (next < 0) return false;
-    offset = next + part.length;
-  }
-  return offset <= value.length - last.length;
+  const candidates = pattern.startsWith("**/") ? [pattern, pattern.slice(3)] : [pattern];
+  return candidates.some((candidate) => {
+    const parts = candidate.split("*");
+    const first = parts.shift()!;
+    const last = parts.pop() ?? "";
+    if (!value.startsWith(first) || !value.endsWith(last)) return false;
+    let offset = first.length;
+    for (const part of parts) {
+      const next = value.indexOf(part, offset);
+      if (next < 0) return false;
+      offset = next + part.length;
+    }
+    return offset <= value.length - last.length;
+  });
 }
 
 export function allowsPath(path: unknown, roots: string[], deny: string[]): boolean {
   const target = typeof path === "string" ? normalize(path) : undefined;
-  if (!target || !roots.some(root => contains(root, target))) return false;
+  if (!target) return false;
+  const normalizedRoots = roots.map(normalize).filter((r): r is string => Boolean(r));
+  if (!normalizedRoots.some(root => contains(root, target))) return false;
   return !deny.some(pattern => {
     const prefix = normalize(pattern);
     return prefix && (contains(prefix, target) || (prefix.includes("*") && matchesGlob(target, prefix)));
   });
 }
+
+const SHELL_META_RE = /[;&|`$<>\r\n]/;
 
 export function allowsCommand(command: unknown, capability: Extract<Capability, { kind: "exec.bash" }>): boolean {
   if (typeof command !== "string" || !command.trim() || command.includes("\0")) return false;
@@ -133,6 +150,7 @@ export function allowsCommand(command: unknown, capability: Extract<Capability, 
     pattern.includes("*") ? matchesGlob(text, pattern) : text.includes(pattern)
   )) return false;
   if (!capability.allow) return true;
+  if (SHELL_META_RE.test(text)) return false;
   return capability.allow.some(pattern =>
     pattern.includes("*") ? matchesGlob(text, pattern) : text === pattern || text.startsWith(pattern + " ")
   );

@@ -37,6 +37,7 @@ function memoryStore() {
       artifacts.set(record.id, record);
       return record;
     },
+    getArtifact: id => artifacts.get(id) ?? null,
     readArtifactContent: id => artifacts.get(id)?.inlineText ?? null,
     getAncestry: () => [],
     getMemoryCard: () => null,

@@ -189,7 +189,8 @@ export class SqliteIthacaStore implements IthacaStore {
         break;
       } catch (error) {
         const { code, errcode } = error as { code?: string; errcode?: number };
-        if (attempt >= 2 || (code !== "SQLITE_BUSY" && errcode !== 5)) throw error;
+        const isBusy = code === "SQLITE_BUSY" || (errcode !== undefined && (errcode & 0xff) === 5);
+        if (attempt >= 2 || !isBusy) throw error;
         Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5 * (attempt + 1));
       }
     }
@@ -340,7 +341,7 @@ export class SqliteIthacaStore implements IthacaStore {
       );
       const identity = this.require("identities", identityId);
       const revokedCardIds: string[] = [];
-      for (const card of this.listMemoryCards(identityId, { status: ["active"] })) {
+      for (const card of this.listMemoryCards(identityId, { status: ["active", "stale", "candidate"] })) {
         if (card.secrecy.some((tag) => revoked.includes(tag))) {
           this.run("UPDATE memory_cards SET status = 'revoked' WHERE id = ?", card.id);
           revokedCardIds.push(card.id);
@@ -518,8 +519,23 @@ export class SqliteIthacaStore implements IthacaStore {
 
   archiveBranch(branchId: string) {
     return this.withImmediateTx(() => {
+      const branch = this.require("branches", branchId);
+      const surface = this.require("surfaces", branch.surfaceId);
+      if (surface.foregroundBranchId === branchId) {
+        throw new RequestConflictError(`Cannot archive foreground branch ${branchId}`);
+      }
+      if (branch.runStatus === "running" || branch.runStatus === "suspended") {
+        throw new RequestConflictError(`Cannot archive active branch ${branchId} in status ${branch.runStatus}`);
+      }
+      if (this.listOpenToolInvocations(branchId).length > 0) {
+        throw new RequestConflictError(`Cannot archive branch ${branchId} with open tool invocations`);
+      }
+      if (this.ownReservedTokens(branch) > 0) {
+        throw new RequestConflictError(`Cannot archive branch ${branchId} with reserved budget`);
+      }
       this.run(
-        "UPDATE branches SET lifecycle_status = 'archived', updated_at = ? WHERE id = ?",
+        `UPDATE branches SET lifecycle_status = 'archived', active_run_id = NULL,
+        execution_generation = execution_generation + 1, updated_at = ? WHERE id = ?`,
         Date.now(),
         branchId,
       );
@@ -572,9 +588,10 @@ export class SqliteIthacaStore implements IthacaStore {
         },
       }).invocation;
     });
-    // Descendants may have released their reservations earlier in the recovery pass.
+    // Only release this branch's own reservation (never strip active descendants' reservations).
     const current = this.require("branches", branch.id);
-    if (current.budgetReservedTokens) this.adjustBudget(current, -current.budgetReservedTokens, emptyUsage);
+    const ownReserved = this.ownReservedTokens(current);
+    if (ownReserved > 0) this.adjustBudget(current, -ownReserved, emptyUsage);
     this.run(
       `UPDATE branches SET lifecycle_status = ?, run_status = ?, execution_generation = execution_generation + 1,
       active_run_id = NULL, updated_at = ? WHERE id = ?`,
@@ -584,6 +601,14 @@ export class SqliteIthacaStore implements IthacaStore {
       branch.id,
     );
     return closed;
+  }
+
+  private ownReservedTokens(branch: BranchRecord): number {
+    const row = this.db
+      .prepare("SELECT COALESCE(SUM(budget_reserved_tokens), 0) AS child_reserved FROM branches WHERE parent_branch_id = ?")
+      .get(branch.id);
+    const childReserved = Number(row?.child_reserved ?? 0);
+    return Math.max(0, branch.budgetReservedTokens - childReserved);
   }
 
   createAnchor(branchId: string, recoverability: AnchorRecoverability = "conversation") {
@@ -626,7 +651,12 @@ export class SqliteIthacaStore implements IthacaStore {
     const branch = this.branchFor(identityId, branchId, surfaceId);
     checkFence(branch, input.fencing);
     const prior = this.eventByKey(identityId, input.idempotencyKey);
-    if (prior) return prior;
+    if (prior) {
+      if (prior.branchId !== branchId || prior.kind !== input.kind) {
+        throw new RequestConflictError(`Idempotency key ${input.idempotencyKey} belongs to another branch or event kind`);
+      }
+      return prior;
+    }
     if (input.sourceEventId != null) assertOwner(identityId, this.require("events", input.sourceEventId));
     for (const ref of input.artifactRefs ?? []) assertOwner(identityId, this.require("artifacts", ref));
     if ("sourceBranchId" in payload && payload.sourceBranchId) this.branchFor(identityId, payload.sourceBranchId);
@@ -714,9 +744,36 @@ export class SqliteIthacaStore implements IthacaStore {
   listOpenToolInvocations(branchId: string) {
     return this.rows(
       "tool_invocations",
-      "branch_id = ? AND status IN ('pending','running') ORDER BY call_index",
+      "branch_id = ? AND result_event_id IS NULL AND status IN ('pending','running','interrupted') ORDER BY call_index",
       branchId,
     );
+  }
+
+  reclaimInterruptedToolInvocations(
+    branchId: string,
+    fencing: { runId: string; executionGeneration: number },
+  ) {
+    return this.withImmediateTx(() => {
+      const branch = this.require("branches", branchId);
+      checkFence(branch, fencing);
+      const interrupted = this.rows(
+        "tool_invocations",
+        "branch_id = ? AND status = 'interrupted' AND result_event_id IS NULL ORDER BY call_index",
+        branchId,
+      );
+      const now = Date.now();
+      for (const inv of interrupted) {
+        this.run(
+          `UPDATE tool_invocations SET status = 'pending', run_id = ?, execution_generation = ?,
+          updated_at = ? WHERE id = ?`,
+          fencing.runId,
+          fencing.executionGeneration,
+          now,
+          inv.id,
+        );
+      }
+      return interrupted.map((inv) => this.require("tool_invocations", inv.id));
+    });
   }
 
   private requireBoundary(branchId: string) {
@@ -844,6 +901,9 @@ export class SqliteIthacaStore implements IthacaStore {
     return this.withImmediateTx(() => {
       const { identityId, surfaceId } = input;
       const anchor = assertOwner(identityId, this.require("anchors", input.anchorId));
+      if (anchor.surfaceId !== surfaceId) {
+        throw new RequestConflictError(`Anchor ${anchor.id} belongs to surface ${anchor.surfaceId}`);
+      }
       const surface = assertOwner(identityId, this.require("surfaces", surfaceId));
       const parent = this.branchFor(identityId, anchor.branchId);
       const child = this.insertBranch({
@@ -852,7 +912,7 @@ export class SqliteIthacaStore implements IthacaStore {
         originAnchorId: anchor.id,
         depth: parent.depth + 1,
         workspaceRef: input.workspaceRef === undefined ? parent.workspaceRef : input.workspaceRef,
-        overlay: { ...anchor.overlaySnapshot },
+        overlay: input.declassifiedStart ? {} : { ...anchor.overlaySnapshot },
         headEventId: input.declassifiedStart ? null : anchor.eventId,
         activeCheckpointEventId: input.declassifiedStart ? null : anchor.checkpointEventId,
       });
@@ -885,6 +945,9 @@ export class SqliteIthacaStore implements IthacaStore {
         throw new RequestConflictError("Foreground branch or head version changed");
       }
       const anchor = assertOwner(identityId, this.require("anchors", input.anchorId));
+      if (anchor.surfaceId !== surfaceId) {
+        throw new RequestConflictError(`Anchor ${anchor.id} belongs to surface ${anchor.surfaceId}`);
+      }
       const path = old.headEventId ? this.getAncestry(old.headEventId) : [];
       const cut = path.findIndex((event) => event.id === anchor.eventId);
       if (cut < 0) throw new AnchorBoundaryError("Split anchor is outside the foreground ancestry");
@@ -924,21 +987,37 @@ export class SqliteIthacaStore implements IthacaStore {
       const target = { identityId, surfaceId, branchId: main.id, audience: allowedScopes };
       const carriedEvents: EventRecord[] = [];
       for (const event of suffix) {
-        if (event.kind !== "receipt_note" && event.kind !== "revocation" && !keep.has(event.id)) continue;
+        const isCarriedStructural =
+          event.kind === "carry" &&
+          ((event.payload as CarryEventPayload).originalKind === "receipt_note" ||
+            (event.payload as CarryEventPayload).originalKind === "revocation");
+        if (
+          event.kind !== "receipt_note" &&
+          event.kind !== "revocation" &&
+          !isCarriedStructural &&
+          !keep.has(event.id)
+        ) {
+          continue;
+        }
         const source = event.branchId === old.id ? old : this.branchFor(identityId, event.branchId);
+        const origPayload = event.kind === "carry" ? (event.payload as CarryEventPayload) : null;
         const payload: CarryEventPayload = {
           text: eventText(event.payload),
-          originalKind: event.kind,
-          originalBranchId: event.branchId,
-          originalGoal: source.goal,
-          originalActorId: "actorId" in event.payload ? event.payload.actorId : undefined,
+          originalKind: origPayload ? origPayload.originalKind : event.kind,
+          originalBranchId: origPayload ? origPayload.originalBranchId : event.branchId,
+          originalGoal: origPayload ? origPayload.originalGoal : source.goal,
+          originalActorId: origPayload
+            ? origPayload.originalActorId
+            : "actorId" in event.payload
+              ? event.payload.actorId
+              : undefined,
         };
         carriedEvents.push(
           this.append({
             ...target,
             kind: "carry",
             payload,
-            sourceEventId: event.id,
+            sourceEventId: event.sourceEventId ?? event.id,
             secrecy: event.secrecy,
             evidenceKind: event.evidenceKind,
             artifactRefs: event.artifactRefs,
@@ -946,7 +1025,16 @@ export class SqliteIthacaStore implements IthacaStore {
         );
       }
       for (const item of this.listQueuedInbox(old.id)) {
-        if (item.deliveryKind === "user_input") this.deliver(item, main, surface);
+        const isDeferredReceipt =
+          item.deliveryKind === "fault_result" &&
+          typeof item.payload.receiptId === "string" &&
+          item.idempotencyKey === `receipt:${item.payload.receiptId}`;
+        if (isDeferredReceipt) {
+          this.run("UPDATE receipts SET target_branch_id = ? WHERE id = ?", main.id, String(item.payload.receiptId));
+          this.deliver(item, main, surface);
+        } else if (item.deliveryKind === "user_input") {
+          this.deliver(item, main, surface);
+        }
       }
       if (input.workerStatusNote !== undefined) {
         this.append({
@@ -983,15 +1071,33 @@ export class SqliteIthacaStore implements IthacaStore {
     return this.withImmediateTx(() => {
       const { branchId, payload } = input;
       const branch = this.require("branches", branchId);
+      if (branch.lifecycleStatus !== "active") {
+        throw new RequestConflictError(`Cannot commit checkpoint on ${branch.lifecycleStatus} branch ${branchId}`);
+      }
       const { identityId, surfaceId } = branch;
       const { inputHeadEventId, coveredThroughEventId } = payload;
       this.checkRefs(identityId, [inputHeadEventId, coveredThroughEventId]);
-      if (
-        !branch.headEventId ||
-        !this.isAncestor(inputHeadEventId, branch.headEventId) ||
-        !this.isAncestor(coveredThroughEventId, inputHeadEventId)
-      ) {
+      const ancestry = branch.headEventId ? this.getAncestry(branch.headEventId) : [];
+      const inputIdx = ancestry.findIndex((e) => e.id === inputHeadEventId);
+      const cutIdx = ancestry.findIndex((e) => e.id === coveredThroughEventId);
+      if (inputIdx < 0 || cutIdx < 0 || cutIdx > inputIdx) {
         throw new StaleEpochError("Checkpoint boundaries are outside the current ancestry");
+      }
+      const eventIndex = new Map(ancestry.map((e, idx) => [e.id, idx]));
+      const assistantIds = ancestry
+        .slice(0, cutIdx + 1)
+        .filter((e) => e.kind === "assistant")
+        .map((e) => e.id);
+      const grouped = this.getToolInvocationsForEvents(assistantIds);
+      for (const invocations of Object.values(grouped)) {
+        for (const inv of invocations) {
+          const resultIdx = inv.resultEventId ? eventIndex.get(inv.resultEventId) : undefined;
+          if (resultIdx === undefined || resultIdx > cutIdx) {
+            throw new ToolGroupError(
+              `Checkpoint cut ${coveredThroughEventId} splits tool group for ${inv.assistantEventId}`,
+            );
+          }
+        }
       }
       const identity = this.require("identities", identityId);
       if (
@@ -1040,6 +1146,15 @@ export class SqliteIthacaStore implements IthacaStore {
         targetBranchId,
         deliveryKind,
         sourceEventId,
+      )[0];
+      if (prior) return prior;
+    } else if (input.idempotencyKey != null) {
+      const prior = this.rows(
+        "inbox",
+        "identity_id = ? AND target_branch_id = ? AND idempotency_key = ?",
+        identityId,
+        targetBranchId,
+        input.idempotencyKey,
       )[0];
       if (prior) return prior;
     }
@@ -1269,7 +1384,10 @@ export class SqliteIthacaStore implements IthacaStore {
         if (!item) throw new RequestConflictError(`Unknown proposal item ${selection.itemId}`);
         if (item.decision === "pending" && selection.action === "accept" && item.kind === "memory_card") {
           if (!item.cardDraft) throw new RequestConflictError("Missing card draft");
-          options.validatePersonalEvidence?.(item, proposal);
+          const effectiveItem = selection.endorseAsUserConfirmation
+            ? { ...item, evidenceKind: "user_confirmation" as const }
+            : item;
+          options.validatePersonalEvidence?.(effectiveItem, proposal);
         }
         return { item, selection };
       });
@@ -1417,13 +1535,31 @@ export class SqliteIthacaStore implements IthacaStore {
     const previous = supersedesCardId
       ? assertOwner(identityId, this.require("memory_cards", supersedesCardId))
       : null;
-    if (previous && input.status === "active") {
-      this.run("UPDATE memory_cards SET status = 'superseded' WHERE id = ?", previous.id);
-    }
     const lineageId = previous?.lineageId ?? input.lineageId ?? newId("ln");
-    if (input.lineageId && !previous) {
+    if (previous) {
+      const latest = this.db
+        .prepare("SELECT MAX(version_no) AS max_ver FROM memory_cards WHERE lineage_id = ?")
+        .get(lineageId);
+      if (Number(latest?.max_ver ?? 0) !== previous.versionNo) {
+        throw new RequestConflictError(`Card ${previous.id} is already superseded in lineage ${lineageId}`);
+      }
+      if (input.status === "active") {
+        this.run("UPDATE memory_cards SET status = 'superseded' WHERE id = ?", previous.id);
+      }
+    } else if (input.lineageId) {
       const existing = this.rows("memory_cards", "lineage_id = ? LIMIT 1", lineageId)[0];
       if (existing) assertOwner(identityId, existing);
+    }
+    if (input.status === "active") {
+      const activeInLineage = this.rows(
+        "memory_cards",
+        "identity_id = ? AND lineage_id = ? AND status = 'active' LIMIT 1",
+        identityId,
+        lineageId,
+      )[0];
+      if (activeInLineage) {
+        throw new RequestConflictError(`Lineage ${lineageId} already has active card ${activeInLineage.id}`);
+      }
     }
     const id = input.id ?? newId("mc");
     this.insert("memory_cards", {
@@ -1464,6 +1600,19 @@ export class SqliteIthacaStore implements IthacaStore {
 
   markCardStatus(cardId: string, status: MemoryCardRecord["status"]) {
     return this.withImmediateTx(() => {
+      const card = this.require("memory_cards", cardId);
+      if (status === "active") {
+        const conflict = this.rows(
+          "memory_cards",
+          "identity_id = ? AND lineage_id = ? AND status = 'active' AND id <> ? LIMIT 1",
+          card.identityId,
+          card.lineageId,
+          cardId,
+        )[0];
+        if (conflict) {
+          throw new RequestConflictError(`Lineage ${card.lineageId} already has active card ${conflict.id}`);
+        }
+      }
       this.run("UPDATE memory_cards SET status = ? WHERE id = ?", status, cardId);
       return this.require("memory_cards", cardId);
     });
@@ -1480,7 +1629,9 @@ export class SqliteIthacaStore implements IthacaStore {
     this.withImmediateTx(() => {
       this.validateUsage(reservedTokens);
       for (const key of Object.keys(emptyUsage) as (keyof BudgetUsage)[]) this.validateUsage(actual[key]);
-      this.adjustBudget(this.require("branches", branchId), -reservedTokens, actual);
+      const branch = this.require("branches", branchId);
+      const release = Math.min(reservedTokens, this.ownReservedTokens(branch));
+      this.adjustBudget(branch, -release, actual);
     });
   }
 

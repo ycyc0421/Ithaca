@@ -1,15 +1,7 @@
 import type { JsonObject } from "@earendil-works/pi-ai";
 import type { ToolRuntimeContext } from "../contracts/interfaces.ts";
+import { matchesAudience } from "../policy/audience.ts";
 import { defineTool, lines, nonempty, parameters, positive, sliceLines, strings } from "./definition.ts";
-
-const inspectArtifact = defineTool<{ artifactId: string; offset?: number; limit?: number }>({
-  name: "inspect_artifact", description: "Read artifact lines.",
-  parameters: parameters({ artifactId: nonempty, ...lines }, ["artifactId"]),
-}, true, ({ artifactId, offset, limit }, ctx) => {
-  const text = ctx.store.readArtifactContent(artifactId);
-  if (text === null) throw new Error(`Artifact not found: ${artifactId}`);
-  return { text: sliceLines(text, offset, limit), isError: false, artifactRefs: [artifactId] };
-});
 
 function visible(ctx: ToolRuntimeContext, identityId: string, secrecy: string[]): boolean {
   return identityId === ctx.identity.id && secrecy.every(scope =>
@@ -18,12 +10,45 @@ function visible(ctx: ToolRuntimeContext, identityId: string, secrecy: string[])
   );
 }
 
+const inspectArtifact = defineTool<{ artifactId: string; offset?: number; limit?: number }>({
+  name: "inspect_artifact", description: "Read artifact lines.",
+  parameters: parameters({ artifactId: nonempty, ...lines }, ["artifactId"]),
+}, true, ({ artifactId, offset, limit }, ctx) => {
+  const artifact = ctx.store.getArtifact(artifactId);
+  if (!artifact || !visible(ctx, artifact.identityId, artifact.secrecy)) {
+    throw new Error(`Artifact unavailable: ${artifactId}`);
+  }
+  const text = ctx.store.readArtifactContent(artifactId);
+  if (text === null) throw new Error(`Artifact not found: ${artifactId}`);
+  const sliced = sliceLines(text, offset, limit);
+  const maxBytes = ctx.identity.config.inlineReadMaxBytes ?? 4096;
+  const buf = Buffer.from(sliced);
+  if (buf.length <= maxBytes) {
+    return { text: sliced, isError: false, artifactRefs: [artifactId], taintAdded: artifact.secrecy };
+  }
+  let end = maxBytes;
+  while (end > 0 && (buf[end]! & 0xc0) === 0x80) end--;
+  return {
+    text: `${buf.toString("utf8", 0, end)}\n… [truncated to ${maxBytes} bytes; pass offset/limit to page]`,
+    isError: false,
+    artifactRefs: [artifactId],
+    taintAdded: artifact.secrecy,
+  };
+});
+
 const readCard = defineTool<{ cardId: string }>({
   name: "read_card", description: "Read a memory card.",
   parameters: parameters({ cardId: nonempty }, ["cardId"]),
 }, true, ({ cardId }, ctx) => {
   const card = ctx.store.getMemoryCard(cardId);
-  if (!card || card.status === "revoked" || !visible(ctx, card.identityId, card.secrecy)) {
+  const allowCandidate = ctx.branch.role === "audit";
+  if (
+    !card ||
+    card.status === "revoked" ||
+    (!allowCandidate && card.status === "candidate") ||
+    !matchesAudience(card.audienceId, ctx.surface) ||
+    !visible(ctx, card.identityId, card.secrecy)
+  ) {
     throw new Error(`Card unavailable: ${cardId}`);
   }
   return { text: JSON.stringify(card), isError: false, taintAdded: card.secrecy };

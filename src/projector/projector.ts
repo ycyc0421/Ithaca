@@ -42,7 +42,7 @@ function memoryIndex(cards: MemoryCardRecord[], budget: number) {
   let remaining = budget * 4 - start.length - end.length;
   const lines: string[] = [];
   const ids: string[] = [];
-  for (const card of cards.toSorted((a, b) => Number(b.pinned) - Number(a.pinned))) {
+  for (const card of cards.toSorted((a, b) => Number(b.pinned) - Number(a.pinned) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))) {
     const { id, scope, title, body, evidenceRefs } = card;
     const compact = `- [${id}] (${scope}) ${title}`;
     const entries = [compact];
@@ -132,11 +132,8 @@ function replay(events: EventRecord[], groups: BranchProjectionInput["toolInvoca
 }
 
 function forTargetModel(messages: Message[], target: BranchProjectionInput["targetModel"]): Message[] {
-  if (!target || !messages.some(message => message.role === "assistant" &&
-      (message.provider !== target.provider || message.model !== target.id))) return messages;
-
-  // pi-ai drops aborted and errored assistants. Drop their contiguous results
-  // with them so an interrupted turn cannot leave orphaned tool messages.
+  // Strip aborted/errored assistants together with their contiguous toolResults unconditionally
+  // so neither same-model nor cross-model turns ever emit orphaned toolResult messages.
   let omitResults = false;
   const complete = messages.filter(message => {
     if (message.role === "toolResult") return !omitResults;
@@ -144,6 +141,11 @@ function forTargetModel(messages: Message[], target: BranchProjectionInput["targ
       (message.stopReason === "aborted" || message.stopReason === "error");
     return !omitResults;
   });
+
+  if (!target || !complete.some(message => message.role === "assistant" &&
+      (message.provider !== target.provider || message.model !== target.id || message.api !== target.api))) {
+    return complete;
+  }
   return transformMessages(complete, target);
 }
 
@@ -173,8 +175,9 @@ export class DefaultProjector implements Projector {
   }
 
   private projectParent(input: BranchProjectionInput, role: BranchRole) {
-    const { identity, surface, activeCheckpoint } = input;
-    const canFlow = (tags: string[]) => this.policy.canFlow(tags, surface.allowedScopes, identity.revokedScopes);
+    const { identity, surface, branch, activeCheckpoint } = input;
+    const effectiveClearance = surface.allowedScopes.filter(tag => branch.secrecyCeiling.includes(tag));
+    const canFlow = (tags: string[]) => this.policy.canFlow(tags, effectiveClearance, identity.revokedScopes);
     let omittedByAudienceCount = 0;
     const cards = input.cards.filter(card => {
       if (card.status !== "active") return false;
@@ -189,7 +192,7 @@ export class DefaultProjector implements Projector {
     if (activeCheckpoint?.kind === "checkpoint") {
       const checkpoint = activeCheckpoint.payload as CheckpointEventPayload;
       const boundary = events.findIndex(event => event.id === checkpoint.coveredThroughEventId);
-      if (boundary >= 0 && checkpoint.policyVersion <= identity.policyVersion &&
+      if (boundary >= 0 && checkpoint.policyVersion === identity.policyVersion &&
           canFlow(activeCheckpoint.secrecy) && canFlow(checkpoint.taintCeiling)) {
         const { summary, rescuedConstraints, openQuestions } = checkpoint;
         messages.push(user(dataBlock("compaction_checkpoint", {

@@ -370,6 +370,10 @@ export interface IthacaStore {
     groupClosed: boolean;
   };
   listOpenToolInvocations(branchId: string): ToolInvocationRecord[];
+  reclaimInterruptedToolInvocations(
+    branchId: string,
+    fencing: { runId: string; executionGeneration: number },
+  ): ToolInvocationRecord[];
   getToolInvocationsForEvents(assistantEventIds: string[]): Record<string, ToolInvocationRecord[]>;
 
   // Fork, Split & Checkpoint CAS
@@ -555,7 +559,11 @@ export interface ToolRuntimeContext {
   surface: SurfaceRecord;
   identity: IdentityRecord;
   workspace: WorkspaceView;
-  store: Pick<IthacaStore, "createArtifact" | "readArtifactContent" | "getMemoryCard" | "listMemoryCards" | "getAncestry">;
+  store: Pick<
+    IthacaStore,
+    "createArtifact" | "getArtifact" | "readArtifactContent" | "getMemoryCard" | "listMemoryCards" | "getAncestry"
+  >;
+  signal?: AbortSignal;
   onForkRequest?: (args: {
     goal: string;
     scopePaths?: string[];

@@ -263,7 +263,7 @@ CREATE INDEX IF NOT EXISTS idx_events_parent
 CREATE UNIQUE INDEX IF NOT EXISTS idx_events_idempotency
   ON events(identity_id, idempotency_key) WHERE idempotency_key IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_tool_invocations_open
-  ON tool_invocations(branch_id, status) WHERE status IN ('pending', 'running');
+  ON tool_invocations(branch_id, status) WHERE result_event_id IS NULL AND status IN ('pending', 'running', 'interrupted');
 CREATE INDEX IF NOT EXISTS idx_artifacts_event
   ON artifacts(event_id);
 CREATE INDEX IF NOT EXISTS idx_inbox_queued

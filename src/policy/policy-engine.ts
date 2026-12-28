@@ -13,9 +13,9 @@ import { matchesAudience } from "./audience.ts";
 import { allowsCommand, allowsPath, intersectCapability } from "./capabilities.ts";
 
 const kernelTools: Partial<Record<BranchRole, string[]>> = {
-  distill: ["emit_digest", "card_propose"],
+  distill: ["emit_digest", "inspect_artifact", "card_propose"],
   compact: ["emit_compact"],
-  recall: ["read_card", "search_history"],
+  recall: ["read_card", "search_history", "inspect_artifact"],
   audit: ["inspect_artifact", "read_card", "search_history"],
 };
 
@@ -33,17 +33,27 @@ export class DefaultPolicyEngine implements PolicyEngine {
     requested?: Capability[],
     options?: { role: BranchRole; workspaceMode: WorkspaceMode; revokedScopes?: ScopeTag[] },
   ): Capability[] {
+    return this.intersectCapabilities(parent, requested, options, true);
+  }
+
+  private intersectCapabilities(
+    parent: Capability[],
+    requested: Capability[] | undefined,
+    options: { role: BranchRole; workspaceMode: WorkspaceMode; revokedScopes?: ScopeTag[] } | undefined,
+    decrementForkDepth: boolean,
+  ): Capability[] {
     const { role = "work", workspaceMode = "direct", revokedScopes = [] } = options ?? {};
     const revokedPaths = revokedScopes.filter(tag => tag.startsWith("path:")).map(tag => tag.slice(5));
     const result: Capability[] = [];
     for (const grant of parent) {
-      if (role !== "main" && role !== "work" && grant.kind !== "fs.read" && grant.kind !== "commit.memory") {
-        continue;
+      if (role !== "main" && role !== "work") {
+        const allowedForRole = grant.kind === "fs.read" || (role === "distill" && grant.kind === "commit.memory");
+        if (!allowedForRole) continue;
       }
       if (grant.kind === "exec.bash" && revokedScopes.includes("cap:bash")) continue;
       for (const request of requested ?? [grant]) {
         if (request.kind !== grant.kind) continue;
-        const intersection = intersectCapability(grant, request, workspaceMode, revokedPaths);
+        const intersection = intersectCapability(grant, request, workspaceMode, revokedPaths, decrementForkDepth);
         if (intersection) result.push(intersection);
       }
     }
@@ -84,11 +94,17 @@ export class DefaultPolicyEngine implements PolicyEngine {
 
   authorizeToolCall(input: Parameters<PolicyEngine["authorizeToolCall"]>[0]): TrapDecision {
     const { branch, identity, toolName, arguments: args } = input;
-    const capabilities = this.attenuateCapabilities(identity.defaultCapabilities, branch.capabilities, {
-      role: branch.role,
-      workspaceMode: branch.workspaceMode,
-      revokedScopes: identity.revokedScopes,
-    });
+    const capabilities = this.intersectCapabilities(
+      identity.defaultCapabilities,
+      branch.capabilities,
+      {
+        role: branch.role,
+        workspaceMode: branch.workspaceMode,
+        revokedScopes: identity.revokedScopes,
+      },
+      false,
+    );
+    const revokedPaths = identity.revokedScopes.filter(tag => tag.startsWith("path:")).map(tag => tag.slice(5));
     const allowed: TrapDecision = { kind: "allow" };
     switch (toolName) {
       case "read":
@@ -98,8 +114,11 @@ export class DefaultPolicyEngine implements PolicyEngine {
         break;
       case "write":
       case "edit": {
-        const deny = [...identity.defaultCapabilities, ...branch.capabilities]
-          .flatMap(cap => cap.kind === "fs.read" ? cap.deny ?? [] : []);
+        const deny = [
+          ...[...identity.defaultCapabilities, ...branch.capabilities]
+            .flatMap(cap => cap.kind === "fs.read" ? cap.deny ?? [] : []),
+          ...revokedPaths,
+        ];
         if (capabilities.some(cap => cap.kind === "fs.write" && allowsPath(args.path, cap.roots, deny))) {
           return allowed;
         }
@@ -169,10 +188,17 @@ export class DefaultPolicyEngine implements PolicyEngine {
 
     for (const card of input.cards) {
       if (card.status !== "active" && card.status !== "stale") continue;
+      const isPrivateTag = (tag: string) =>
+        tag === "audience:private" || tag.startsWith("audience:dm:") || tag.startsWith("private:");
+      const isPrivateForUnsandboxed =
+        card.scope === "personal" ||
+        card.audienceId === "private" ||
+        card.audienceId === "audience:private" ||
+        card.secrecy.some(isPrivateTag) ||
+        card.tags.some(isPrivateTag);
       if (!matchesAudience(card.audienceId, input.surface) ||
           !this.canFlow(card.secrecy, clearance, input.revokedScopes) ||
-          (input.unsandboxedExec && (card.scope === "personal" ||
-            card.secrecy.includes("audience:private") || card.tags.includes("audience:private")))) {
+          (input.unsandboxedExec && isPrivateForUnsandboxed)) {
         omittedByAudienceCount++;
         continue;
       }

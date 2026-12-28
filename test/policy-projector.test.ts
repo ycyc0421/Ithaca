@@ -174,9 +174,13 @@ test("overlay coherence rejects bash and direct writes, attenuation repairs both
     { role: "work", workspaceMode: "virtual_overlay" });
   assert.deepEqual(overlay, [{ ...direct, mode: "stage_patch" }]);
   assert.deepEqual(policy.validateWorkspaceCapabilityCoherence(overlay, "virtual_overlay"), { ok: true });
-  for (const role of ["distill", "compact", "recall", "audit"] as const) {
+  assert.deepEqual(
+    policy.attenuateCapabilities(capabilities, undefined, { role: "distill", workspaceMode: "direct" }).map(cap => cap.kind),
+    ["fs.read", "commit.memory"],
+  );
+  for (const role of ["compact", "recall", "audit"] as const) {
     const grants = policy.attenuateCapabilities(capabilities, undefined, { role, workspaceMode: "direct" });
-    assert.deepEqual(grants.map(cap => cap.kind), ["fs.read", "commit.memory"]);
+    assert.deepEqual(grants.map(cap => cap.kind), ["fs.read"]);
   }
 });
 
@@ -192,9 +196,21 @@ test("T11 tool authorization rechecks live revocations, path boundaries, shell p
   }
   assert.equal(trap("read", { path: "/repo/ok" }), "allow");
   assert.equal(trap("bash", { command: "git status" }), "allow");
+  assert.equal(trap("bash", { command: "git status && cat .env" }), "block");
+  assert.equal(trap("bash", { command: "git status ; whoami" }), "block");
   assert.equal(trap("bash", { command: "git push origin" }), "block");
   assert.equal(trap("bash", { command: "env" }), "block");
   assert.equal(trap("fork", {}), "allow");
+  // Main with identity maxDepth: 1 must still be allowed to fork (P0.1 fix)
+  const depthOne = snapshot();
+  depthOne.identity.defaultCapabilities = [{ kind: "branch.fork", allowedRoles: ["work"], maxDepth: 1 }];
+  depthOne.branch.capabilities = [{ kind: "branch.fork", allowedRoles: ["work"], maxDepth: 1 }];
+  assert.equal(policy.authorizeToolCall({ ...depthOne, toolName: "fork", arguments: {} }).kind, "allow");
+  // Glob path revocation must block write/edit as well as read (P0.5 fix)
+  const globRevoked = snapshot();
+  globRevoked.identity.revokedScopes = ["path:**/*.env"];
+  assert.equal(policy.authorizeToolCall({ ...globRevoked, toolName: "read", arguments: { path: "src/app.env" } }).kind, "block");
+  assert.equal(policy.authorizeToolCall({ ...globRevoked, toolName: "write", arguments: { path: "src/app.env" } }).kind, "block");
   assert.equal(trap("fork", { role: "audit" }), "block");
   assert.equal(trap("unknown", {}), "block");
   input.branch.workspaceMode = "virtual_overlay";
@@ -313,12 +329,18 @@ test("T10 and T11 reject inaccessible cards, events and checkpoint taint before 
 
 test("checkpoint uses coveredThroughEventId, retaining E81 and E82 across the checkpoint commit", () => {
   const input = snapshot();
-  input.activeCheckpoint = checkpoint();
+  input.activeCheckpoint = checkpoint([], input.identity.policyVersion);
   input.ancestryEvents = [event("E80"), event("E81"), event("E82"), input.activeCheckpoint, event("E83")];
   const output = projector.projectTurn(input);
   assert.equal(output.checkpointBypassedForTaint, false);
   assert.match(String(output.context.messages[0]?.content), /<compaction_checkpoint>.*summary data/s);
   assert.deepEqual(output.context.messages.slice(1).map(m => m.content), ["E81", "E82", "E83"]);
+  // Stale checkpoint from older policyVersion (1 < 2) MUST be bypassed (P0.2 fix)
+  input.activeCheckpoint = checkpoint([], 1);
+  const stale = projector.projectTurn(input);
+  assert.equal(stale.checkpointBypassedForTaint, true);
+  assert.equal(stale.context.messages[0]?.content, "E80");
+  // Future mismatched policyVersion (3 !== 2) is also bypassed
   input.activeCheckpoint = checkpoint([], 3);
   const future = projector.projectTurn(input);
   assert.equal(future.checkpointBypassedForTaint, true);
