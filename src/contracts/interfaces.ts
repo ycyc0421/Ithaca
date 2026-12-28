@@ -1,0 +1,654 @@
+import type {
+  Api,
+  AssistantMessage,
+  Context,
+  JsonObject,
+  Model,
+  Tool,
+  ToolChoice,
+  ToolResultMessage,
+  Usage,
+} from "@earendil-works/pi-ai";
+import type {
+  AnchorRecord,
+  AnchorRecoverability,
+  ArtifactKind,
+  ArtifactRecord,
+  BranchLifecycleStatus,
+  BranchProjectionInput,
+  BranchRecord,
+  BranchRole,
+  BranchRunStatus,
+  BudgetLimits,
+  Capability,
+  CheckpointEventPayload,
+  EventKind,
+  EventPayload,
+  EventRecord,
+  EvidenceKind,
+  EvidenceRequirement,
+  ForkContextPayload,
+  IdentityConfig,
+  IdentityRecord,
+  InboxDeliveryKind,
+  InboxItemRecord,
+  JoinRequest,
+  MemoryCardRecord,
+  MemoryScope,
+  ModelRef,
+  ProjectedModelRequest,
+  ProposalItem,
+  ProposalPatchDraft,
+  ProposalRecord,
+  ReceiptRecord,
+  ScopeTag,
+  SurfaceAudienceKind,
+  SurfaceRecord,
+  ToolInvocationRecord,
+  ToolInvocationStatus,
+  TrapDecision,
+  WorkspaceMode,
+  WorkspaceOverlayMap,
+} from "./types.ts";
+
+// ============================================================================
+// Typed Domain Errors (erasableSyntaxOnly: no constructor parameter properties)
+// ============================================================================
+
+export class IthacaError extends Error {
+  readonly code: string;
+
+  constructor(code: string, message: string) {
+    super(message);
+    this.name = "IthacaError";
+    this.code = code;
+  }
+}
+
+export class CrossIdentityReferenceError extends IthacaError {
+  readonly expectedIdentityId: string;
+  readonly actualIdentityId: string;
+  readonly entityId: string;
+
+  constructor(expectedIdentityId: string, actualIdentityId: string, entityId: string) {
+    super(
+      "CROSS_IDENTITY_REF",
+      `Entity ${entityId} belongs to identity ${actualIdentityId}, expected ${expectedIdentityId}`,
+    );
+    this.name = "CrossIdentityReferenceError";
+    this.expectedIdentityId = expectedIdentityId;
+    this.actualIdentityId = actualIdentityId;
+    this.entityId = entityId;
+  }
+}
+
+export class RequestConflictError extends IthacaError {
+  constructor(message: string) {
+    super("REQUEST_CONFLICT", message);
+    this.name = "RequestConflictError";
+  }
+}
+
+export class PolicyDeniedError extends IthacaError {
+  constructor(message: string) {
+    super("POLICY_DENIED", message);
+    this.name = "PolicyDeniedError";
+  }
+}
+
+export class BudgetExceededError extends IthacaError {
+  constructor(message: string) {
+    super("BUDGET_EXCEEDED", message);
+    this.name = "BudgetExceededError";
+  }
+}
+
+export class StaleEpochError extends IthacaError {
+  constructor(message: string) {
+    super("STALE_EPOCH", message);
+    this.name = "StaleEpochError";
+  }
+}
+
+export class AnchorBoundaryError extends IthacaError {
+  constructor(message: string) {
+    super("ANCHOR_BOUNDARY", message);
+    this.name = "AnchorBoundaryError";
+  }
+}
+
+export class ToolGroupError extends IthacaError {
+  constructor(message: string) {
+    super("TOOL_GROUP_ERROR", message);
+    this.name = "ToolGroupError";
+  }
+}
+
+// ============================================================================
+// Worktree 1A Contract: IthacaStore (Sole Owner of node:sqlite)
+// ============================================================================
+
+export interface BootstrapIdentityInput {
+  id?: string;
+  name: string;
+  systemPrompt: string;
+  config: IdentityConfig;
+  defaultCapabilities: Capability[];
+  budgetLimit: BudgetLimits;
+  workspaceRoot?: string | null;
+}
+
+export interface CreateSurfaceInput {
+  id: string;
+  identityId: string;
+  audienceKind: SurfaceAudienceKind;
+  allowedScopes: ScopeTag[];
+  capabilities?: Capability[];
+  workspaceMode?: WorkspaceMode;
+  workspaceRef?: string | null;
+}
+
+export interface AppendEventInput {
+  id?: string;
+  identityId: string;
+  surfaceId: string;
+  branchId: string;
+  kind: EventKind;
+  payload: EventPayload;
+  sourceEventId?: string | null;
+  secrecy: ScopeTag[];
+  audience: ScopeTag[];
+  evidenceKind: EvidenceKind;
+  artifactRefs?: string[];
+  tokenEstimate?: number;
+  idempotencyKey?: string | null;
+  /** Optional fencing check against branch.activeRunId and executionGeneration */
+  fencing?: { runId: string; executionGeneration: number };
+}
+
+export interface OpenToolGroupInput {
+  identityId: string;
+  surfaceId: string;
+  branchId: string;
+  assistantMessage: AssistantMessage;
+  secrecy: ScopeTag[];
+  audience: ScopeTag[];
+  runId: string;
+  executionGeneration: number;
+  replaySafeByToolName?: Record<string, boolean>;
+  idempotencyKey?: string | null;
+}
+
+export interface CompleteToolInvocationInput {
+  invocationId: string;
+  runId: string;
+  executionGeneration: number;
+  resultMessage: ToolResultMessage;
+  status: "completed" | "failed" | "cancelled" | "interrupted";
+  secrecy: ScopeTag[];
+  audience: ScopeTag[];
+  artifactRefs?: string[];
+  synthetic?: boolean;
+  reason?: "cancelled" | "interrupted" | "timeout";
+}
+
+export interface CreateBranchFromAnchorInput {
+  id?: string;
+  identityId: string;
+  surfaceId: string;
+  anchorId: string;
+  role: BranchRole;
+  goal: string | null;
+  capabilities: Capability[];
+  workspaceMode: WorkspaceMode;
+  workspaceRef?: string | null;
+  secrecyCeiling: ScopeTag[];
+  taint: ScopeTag[];
+  budgetLimit: BudgetLimits;
+  /** If true, fork does NOT inherit anchor.eventId as parentEventId (declassified handoff) */
+  declassifiedStart?: boolean;
+  forkContext?: ForkContextPayload;
+}
+
+export interface SplitForegroundInput {
+  surfaceId: string;
+  oldBranchId: string;
+  anchorId: string;
+  expectedHeadVersion?: number;
+  keepEventIds: string[];
+  newUserMessage?: {
+    text: string;
+    actorId?: string;
+    idempotencyKey?: string | null;
+  };
+  workerGoal?: string | null;
+  workerStatusNote?: string;
+}
+
+export interface SplitForegroundResult {
+  newForegroundBranch: BranchRecord;
+  workerBranch: BranchRecord;
+  carriedEvents: EventRecord[];
+  newUserEvent: EventRecord | null;
+}
+
+export interface CommitCheckpointInput {
+  branchId: string;
+  payload: CheckpointEventPayload;
+  secrecy: ScopeTag[];
+  audience: ScopeTag[];
+  expectedPolicyVersion?: number;
+}
+
+export interface EnqueueInboxInput {
+  identityId: string;
+  targetBranchId: string;
+  deliveryKind: InboxDeliveryKind;
+  sourceEventId?: string | null;
+  payload: JsonObject;
+  secrecy: ScopeTag[];
+  idempotencyKey?: string | null;
+}
+
+export interface CreateProposalInput {
+  identityId: string;
+  surfaceId: string;
+  branchId: string;
+  sourceHeadEventId: string;
+  policyVersion: number;
+  summary: string;
+  items: ProposalItem[];
+  secrecy: ScopeTag[];
+}
+
+export interface CreateArtifactInput {
+  id?: string;
+  identityId: string;
+  branchId: string;
+  eventId?: string | null;
+  kind: ArtifactKind;
+  path?: string | null;
+  content: string;
+  secrecy: ScopeTag[];
+  evidenceKind: EvidenceKind;
+}
+
+export interface CreateMemoryCardInput {
+  id?: string;
+  identityId: string;
+  lineageId?: string;
+  supersedesCardId?: string | null;
+  scope: MemoryScope;
+  audienceId: string;
+  title: string;
+  body: string;
+  pinned?: boolean;
+  status: "candidate" | "active";
+  evidenceKind: EvidenceKind;
+  evidenceRefs: string[];
+  derivedFrom?: string[];
+  validUnder?: Record<string, string>;
+  tags?: string[];
+  secrecy: ScopeTag[];
+  originProposalId?: string | null;
+  originReceiptId?: string | null;
+}
+
+export interface PatchApplicator {
+  applyPatch(
+    patch: ProposalPatchDraft,
+    item: ProposalItem,
+  ): {
+    outcome: "accepted" | "already_satisfied" | "conflict" | "error";
+    beforeSha256?: string | null;
+    afterSha256?: string | null;
+    errorText?: string | null;
+  };
+}
+
+export interface IthacaStore {
+  close(): void;
+
+  // Identity & Surface bootstrap
+  bootstrapIdentity(input: BootstrapIdentityInput): {
+    identity: IdentityRecord;
+    privateSurface: SurfaceRecord;
+    mainBranch: BranchRecord;
+  };
+  getIdentity(identityId: string): IdentityRecord | null;
+  updateIdentityConfig(identityId: string, config: IdentityConfig): IdentityRecord;
+  revokeScopes(
+    identityId: string,
+    scopes: ScopeTag[],
+    reason?: string,
+  ): { identity: IdentityRecord; revokedCardIds: string[] };
+
+  createSurface(input: CreateSurfaceInput): {
+    surface: SurfaceRecord;
+    foregroundBranch: BranchRecord;
+  };
+  getSurface(surfaceId: string): SurfaceRecord | null;
+  listSurfaces(identityId: string): SurfaceRecord[];
+
+  // Branch & Run Lease Management
+  getBranch(branchId: string): BranchRecord | null;
+  listBranches(identityId: string, filter?: { surfaceId?: string; lifecycleStatus?: BranchLifecycleStatus; role?: BranchRole }): BranchRecord[];
+  acquireRunLease(branchId: string): { branch: BranchRecord; runId: string; executionGeneration: number };
+  updateBranchRunStatus(
+    branchId: string,
+    runStatus: BranchRunStatus,
+    fencing?: { runId: string; executionGeneration: number },
+  ): BranchRecord;
+  updateBranchOverlay(branchId: string, overlay: WorkspaceOverlayMap): BranchRecord;
+  updateBranchTaint(branchId: string, additionalTaint: ScopeTag[]): BranchRecord;
+  cancelBranch(branchId: string, reason?: string): {
+    branch: BranchRecord;
+    closedInvocations: ToolInvocationRecord[];
+  };
+  archiveBranch(branchId: string): BranchRecord;
+  recoverInterruptedRuns(identityId: string): {
+    interruptedBranches: BranchRecord[];
+    closedInvocations: ToolInvocationRecord[];
+  };
+
+  // Anchors & Events (Single-Parent Immutable Tree)
+  createAnchor(branchId: string, recoverability?: AnchorRecoverability): AnchorRecord;
+  getAnchor(anchorId: string): AnchorRecord | null;
+  appendEvent(input: AppendEventInput): EventRecord;
+  getEvent(eventId: string): EventRecord | null;
+  getAncestry(headEventId: string): EventRecord[];
+  isAncestor(ancestorEventId: string, descendantEventId: string): boolean;
+
+  // Atomic Tool Groups (Astra P0.3 + Carbon Deadlock Prevention)
+  openToolGroup(input: OpenToolGroupInput): {
+    assistantEvent: EventRecord;
+    invocations: ToolInvocationRecord[];
+  };
+  completeToolInvocation(input: CompleteToolInvocationInput): {
+    invocation: ToolInvocationRecord;
+    resultEvent: EventRecord;
+    groupClosed: boolean;
+  };
+  listOpenToolInvocations(branchId: string): ToolInvocationRecord[];
+  getToolInvocationsForEvents(assistantEventIds: string[]): Record<string, ToolInvocationRecord[]>;
+
+  // Fork, Split & Checkpoint CAS
+  forkFromAnchor(input: CreateBranchFromAnchorInput): BranchRecord;
+  splitForeground(input: SplitForegroundInput): SplitForegroundResult;
+  commitCheckpoint(input: CommitCheckpointInput): {
+    branch: BranchRecord;
+    checkpointEvent: EventRecord;
+  };
+
+  // Inbox (Steer / Follow-up / Fault Delivery)
+  enqueueInbox(input: EnqueueInboxInput): InboxItemRecord;
+  listQueuedInbox(branchId: string): InboxItemRecord[];
+  drainInboxAtBoundary(
+    branchId: string,
+    kinds?: InboxDeliveryKind[],
+  ): { deliveredItems: InboxItemRecord[]; events: EventRecord[] };
+
+  // Artifacts (Inline <=32KB / Disk Blob >32KB)
+  createArtifact(input: CreateArtifactInput): ArtifactRecord;
+  getArtifact(artifactId: string): ArtifactRecord | null;
+  readArtifactContent(artifactId: string): string | null;
+
+  // Proposals & Receipts (ACID CAS + T06/T07/T12)
+  createProposal(input: CreateProposalInput): ProposalRecord;
+  getProposal(proposalId: string): ProposalRecord | null;
+  listProposals(identityId: string, filter?: { surfaceId?: string; status?: ProposalRecord["status"]; branchId?: string }): ProposalRecord[];
+  joinProposal(request: JoinRequest, options?: {
+    validatePersonalEvidence?: (item: ProposalItem, proposal: ProposalRecord) => void;
+    patchApplicator?: PatchApplicator;
+  }): { receipt: ReceiptRecord; proposal: ProposalRecord; replay: boolean };
+  getReceiptByRequestId(requestId: string): ReceiptRecord | null;
+
+  // Memory Cards (Immutable Supersedes Chain)
+  createMemoryCard(input: CreateMemoryCardInput): MemoryCardRecord;
+  getMemoryCard(cardId: string): MemoryCardRecord | null;
+  listMemoryCards(identityId: string, filter?: { status?: MemoryCardRecord["status"][]; scope?: MemoryScope }): MemoryCardRecord[];
+  markCardStatus(cardId: string, status: MemoryCardRecord["status"]): MemoryCardRecord;
+
+  // Hierarchical Shared Budget (Walks branch -> ancestors -> identity)
+  reserveBudget(branchId: string, estimatedTokens: number): void;
+  settleBudget(branchId: string, reservedTokens: number, actual: {
+    inputTokens: number;
+    outputTokens: number;
+    cacheReadTokens: number;
+    cacheWriteTokens: number;
+    turns: number;
+  }): void;
+
+  // Single-Snapshot Read for Pure Functional Projector
+  getBranchProjectionInput(
+    branchId: string,
+    options: {
+      modelTools: Tool[];
+      suffixInstruction?: BranchProjectionInput["suffixInstruction"];
+      targetModel?: Model<Api>;
+    },
+  ): BranchProjectionInput;
+}
+
+// ============================================================================
+// Worktree 1B Contract: Pure PolicyEngine & Pure Projector (ZERO SQLite / IO)
+// ============================================================================
+
+export interface ForkCardSelectionInput {
+  cards: MemoryCardRecord[];
+  surface: SurfaceRecord;
+  branchSecrecyCeiling: ScopeTag[];
+  revokedScopes: ScopeTag[];
+  goal: string;
+  scopeTags?: ScopeTag[];
+  workspaceBaseline?: Record<string, string>;
+  budgetTokens: number;
+  unsandboxedExec?: boolean;
+}
+
+export interface ForkCardSelectionResult {
+  selectedCards: MemoryCardRecord[];
+  staleWarnings: string[];
+  taintAdded: ScopeTag[];
+  omittedByAudienceCount: number;
+}
+
+export interface PolicyEngine {
+  attenuateCapabilities(
+    parent: Capability[],
+    requested?: Capability[],
+    options?: {
+      role: BranchRole;
+      workspaceMode: WorkspaceMode;
+      revokedScopes?: ScopeTag[];
+    },
+  ): Capability[];
+
+  validateWorkspaceCapabilityCoherence(
+    capabilities: Capability[],
+    workspaceMode: WorkspaceMode,
+  ): { ok: true } | { ok: false; reason: string };
+
+  canFlow(
+    sourceSecrecy: ScopeTag[],
+    targetAllowedScopes: ScopeTag[],
+    revokedScopes?: ScopeTag[],
+  ): boolean;
+
+  unionScopes(...sets: ScopeTag[][]): ScopeTag[];
+
+  canZeroCopyInheritPrefix(
+    parentTaint: ScopeTag[],
+    childClearance: ScopeTag[],
+    revokedScopes?: ScopeTag[],
+  ): boolean;
+
+  authorizeToolCall(input: {
+    branch: BranchRecord;
+    identity: IdentityRecord;
+    surface: SurfaceRecord;
+    toolName: string;
+    arguments: JsonObject;
+  }): TrapDecision;
+
+  validateEvidenceForCard(input: {
+    scope: MemoryScope;
+    evidenceKind: EvidenceKind;
+    evidenceRefs: string[];
+    referencedEvents: EventRecord[];
+  }): { ok: true } | { ok: false; reason: string };
+
+  selectCardsForFork(input: ForkCardSelectionInput): ForkCardSelectionResult;
+
+  isCardValidUnder(
+    card: MemoryCardRecord,
+    currentBaseline?: Record<string, string>,
+  ): { valid: boolean; reason?: string };
+
+  canInspect(
+    resourceSecrecy: ScopeTag[],
+    surfaceAllowedScopes: ScopeTag[],
+    revokedScopes: ScopeTag[],
+  ): boolean;
+}
+
+export interface Projector {
+  projectTurn(input: BranchProjectionInput): ProjectedModelRequest;
+}
+
+// ============================================================================
+// Worktree 1C Contract: WorkspaceView (VirtualOverlayFS), Tools & ModelDriver
+// ============================================================================
+
+export interface WorkspaceReadResult {
+  content: string;
+  sha256: string;
+  byteLength: number;
+  fromOverlay: boolean;
+}
+
+export interface WorkspaceWriteResult {
+  relativePath: string;
+  staged: boolean;
+  overlay: WorkspaceOverlayMap;
+  patchDraft?: ProposalPatchDraft;
+}
+
+export interface WorkspaceView {
+  readonly mode: WorkspaceMode;
+  readonly rootDir: string;
+  readFile(relativePath: string): WorkspaceReadResult;
+  writeFile(relativePath: string, content: string): WorkspaceWriteResult;
+  editFile(relativePath: string, oldText: string, newText: string): WorkspaceWriteResult;
+  getOverlay(): WorkspaceOverlayMap;
+  buildPendingPatchDrafts(): ProposalPatchDraft[];
+  applyPatchToDisk(patch: ProposalPatchDraft): {
+    outcome: "accepted" | "already_satisfied" | "conflict" | "error";
+    beforeSha256: string | null;
+    afterSha256: string | null;
+    errorText?: string | null;
+  };
+}
+
+export interface ToolRuntimeContext {
+  branch: BranchRecord;
+  surface: SurfaceRecord;
+  identity: IdentityRecord;
+  workspace: WorkspaceView;
+  store: Pick<IthacaStore, "createArtifact" | "readArtifactContent" | "getMemoryCard" | "listMemoryCards" | "getAncestry">;
+  onForkRequest?: (args: {
+    goal: string;
+    scopePaths?: string[];
+    mode?: "background" | "foreground";
+  }) => Promise<{ branchId: string; status: string }>;
+}
+
+export interface ToolExecutionResult {
+  text: string;
+  isError: boolean;
+  artifactRefs?: string[];
+  updatedOverlay?: WorkspaceOverlayMap;
+  taintAdded?: ScopeTag[];
+}
+
+export interface ToolDefinition {
+  tool: Tool;
+  replaySafe: boolean;
+  execute(args: JsonObject, ctx: ToolRuntimeContext): Promise<ToolExecutionResult>;
+}
+
+export interface ToolRegistry {
+  getToolsForBranch(input: {
+    role: BranchRole;
+    capabilities: Capability[];
+    forkMode: IdentityConfig["forkMode"];
+    depth: number;
+  }): Tool[];
+  getDefinition(toolName: string): ToolDefinition | null;
+}
+
+export interface ModelCallInput {
+  branch: BranchRecord;
+  modelRef: ModelRef;
+  projected: ProjectedModelRequest;
+  signal?: AbortSignal;
+  onPayload?: (payload: unknown) => void;
+}
+
+export interface ModelCallResult {
+  message: AssistantMessage;
+  capturedPayload?: unknown;
+}
+
+export interface ModelDriver {
+  complete(input: ModelCallInput): Promise<ModelCallResult>;
+}
+
+// ============================================================================
+// Step 3 Contract: IthacaHarness (Orchestrated by Lead)
+// ============================================================================
+
+export interface InspectResult {
+  allowed: boolean;
+  kind?: "event" | "artifact" | "card" | "proposal" | "receipt" | "branch";
+  data?: unknown;
+  reason?: string;
+}
+
+export interface IthacaHarness {
+  readonly store: IthacaStore;
+  readonly policy: PolicyEngine;
+  readonly projector: Projector;
+
+  submitUserMessage(input: {
+    surfaceId: string;
+    text: string;
+    actorId?: string;
+    idempotencyKey?: string;
+  }): Promise<{
+    branchId: string;
+    didSplit: boolean;
+    workerBranchId?: string;
+    assistantEvent: EventRecord | null;
+  }>;
+
+  anchor(branchId: string): AnchorRecord;
+  fork(anchorId: string, opts: {
+    role?: BranchRole;
+    goal: string;
+    requestedCapabilities?: Capability[];
+    workspaceMode?: WorkspaceMode;
+    targetSurfaceId?: string;
+    budgetLimit?: Partial<BudgetLimits>;
+  }): BranchRecord;
+  split(input: SplitForegroundInput): SplitForegroundResult;
+  steer(branchId: string, sourceEventId: string, text: string): InboxItemRecord;
+  propose(branchId: string, input: { summary: string; items: ProposalItem[] }): ProposalRecord;
+  join(request: JoinRequest): { receipt: ReceiptRecord; proposal: ProposalRecord; replay: boolean };
+  cancel(branchId: string, reason?: string): void;
+  archive(branchId: string): void;
+  inspect(ref: string, surfaceId: string): InspectResult;
+  project(branchId: string): ProjectedModelRequest;
+  distill(branchId: string): Promise<ProposalRecord>;
+  compact(branchId: string, opts?: { keepRecentEvents?: number }): Promise<EventRecord>;
+}
