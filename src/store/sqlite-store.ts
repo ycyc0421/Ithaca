@@ -1,0 +1,1564 @@
+import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { DatabaseSync, type SQLOutputValue } from "node:sqlite";
+import { estimateTokens, newId, requestFingerprint, sha256Hex } from "../contracts/ids.ts";
+import {
+  AnchorBoundaryError,
+  BudgetExceededError,
+  CrossIdentityReferenceError,
+  IthacaError,
+  RequestConflictError,
+  StaleEpochError,
+  ToolGroupError,
+  type AppendEventInput,
+  type BootstrapIdentityInput,
+  type CommitCheckpointInput,
+  type CompleteToolInvocationInput,
+  type CreateArtifactInput,
+  type CreateBranchFromAnchorInput,
+  type CreateMemoryCardInput,
+  type CreateProposalInput,
+  type CreateSurfaceInput,
+  type EnqueueInboxInput,
+  type IthacaStore,
+  type OpenToolGroupInput,
+  type SplitForegroundInput,
+  type SplitForegroundResult,
+} from "../contracts/interfaces.ts";
+import type {
+  AnchorRecord,
+  AnchorRecoverability,
+  ArtifactRecord,
+  BranchProjectionInput,
+  BranchRecord,
+  BranchRunStatus,
+  BudgetUsage,
+  CarryEventPayload,
+  CheckpointEventPayload,
+  EventPayload,
+  EventRecord,
+  IdentityConfig,
+  IdentityRecord,
+  InboxDeliveryKind,
+  InboxItemRecord,
+  JoinRequest,
+  MemoryCardRecord,
+  ProposalRecord,
+  ReceiptItemOutcome,
+  ReceiptNotePayload,
+  ReceiptRecord,
+  ScopeTag,
+  SurfaceRecord,
+  ToolInvocationRecord,
+  WorkspaceOverlayMap,
+} from "../contracts/types.ts";
+import { buildInitPragmas, SCHEMA_DDL, SCHEMA_VERSION } from "./schema.ts";
+
+type StoreOptions = { blobDir?: string; durability?: "normal" | "full" };
+type Binding = string | number | boolean | null | undefined;
+type Fencing = AppendEventInput["fencing"];
+type Tables = {
+  identities: IdentityRecord;
+  surfaces: SurfaceRecord;
+  branches: BranchRecord;
+  events: EventRecord;
+  anchors: AnchorRecord;
+  tool_invocations: ToolInvocationRecord;
+  inbox: InboxItemRecord;
+  artifacts: ArtifactRecord;
+  proposals: ProposalRecord;
+  receipts: ReceiptRecord;
+  memory_cards: MemoryCardRecord;
+};
+type Table = keyof Tables;
+type BranchSeed = Pick<
+  BranchRecord,
+  "identityId" | "surfaceId" | "role" | "capabilities" | "secrecyCeiling" | "budgetLimit"
+> &
+  Partial<
+    Pick<
+      BranchRecord,
+      | "id"
+      | "parentBranchId"
+      | "originAnchorId"
+      | "goal"
+      | "headEventId"
+      | "activeCheckpointEventId"
+      | "workspaceMode"
+      | "workspaceRef"
+      | "overlay"
+      | "taint"
+      | "depth"
+    >
+  >;
+
+const emptyUsage: BudgetUsage = {
+  inputTokens: 0,
+  outputTokens: 0,
+  cacheReadTokens: 0,
+  cacheWriteTokens: 0,
+  turns: 0,
+};
+
+function bind(value: Binding) {
+  return typeof value === "boolean" ? Number(value) : (value ?? null);
+}
+
+// The schema uses *_json for every structured field and INTEGER for booleans.
+function decode<T>(row: Record<string, SQLOutputValue>): T {
+  const record: Record<string, unknown> = {};
+  for (const [column, value] of Object.entries(row)) {
+    const key = column.replace(/_json$/, "").replace(/_([a-z])/g, (_, c: string) => c.toUpperCase());
+    if (column.endsWith("_json")) record[key] = JSON.parse(String(value));
+    else if (key === "pinned" || key === "replaySafe") record[key] = value === 1;
+    else record[key] = value;
+  }
+  return record as T;
+}
+
+function union(...sets: string[][]) {
+  return [...new Set(sets.flat())];
+}
+
+function assertOwner<T extends { identityId: string; id: string }>(identityId: string, row: T): T {
+  if (row.identityId !== identityId) {
+    throw new CrossIdentityReferenceError(identityId, row.identityId, row.id);
+  }
+  return row;
+}
+
+function checkFence(branch: BranchRecord, fencing: Fencing) {
+  if (
+    fencing &&
+    (branch.activeRunId !== fencing.runId || branch.executionGeneration !== fencing.executionGeneration)
+  ) {
+    throw new IthacaError("STALE_LEASE", `Stale run lease for ${branch.id}`);
+  }
+}
+
+function eventText(payload: EventPayload): string {
+  if ("text" in payload) return payload.text;
+  if ("message" in payload) {
+    const text = payload.message.content
+      .flatMap((block) => (block.type === "text" ? [block.text] : []))
+      .join("\n");
+    return text || JSON.stringify(payload.message.content);
+  }
+  if ("note" in payload) return payload.note;
+  if ("summary" in payload) return payload.summary;
+  if ("acceptedSummary" in payload && payload.acceptedSummary) return payload.acceptedSummary;
+  if ("goal" in payload) return payload.goal;
+  return JSON.stringify(payload);
+}
+
+export function openSqliteStore(dbPath: string, opts?: StoreOptions): SqliteIthacaStore {
+  return new SqliteIthacaStore(dbPath, opts);
+}
+
+export class SqliteIthacaStore implements IthacaStore {
+  private readonly db: DatabaseSync;
+  private readonly blobDir?: string;
+
+  constructor(dbPath: string, opts: StoreOptions = {}) {
+    this.db = new DatabaseSync(dbPath);
+    this.blobDir = opts.blobDir;
+    try {
+      this.db.exec(buildInitPragmas(opts.durability));
+      this.withImmediateTx(() => {
+        this.db.exec(SCHEMA_DDL);
+        this.run("INSERT OR IGNORE INTO schema_meta(key, value) VALUES ('version', ?)", String(SCHEMA_VERSION));
+        const version = this.db.prepare("SELECT value FROM schema_meta WHERE key = 'version'").get();
+        if (version?.value !== String(SCHEMA_VERSION)) {
+          throw new IthacaError("SCHEMA_VERSION", `Unsupported schema version ${version?.value}`);
+        }
+      });
+    } catch (error) {
+      this.db.close();
+      throw error;
+    }
+  }
+
+  close() {
+    this.db.close();
+  }
+
+  private withImmediateTx<T>(fn: () => T): T {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        this.db.exec("BEGIN IMMEDIATE");
+        break;
+      } catch (error) {
+        const { code, errcode } = error as { code?: string; errcode?: number };
+        if (attempt >= 2 || (code !== "SQLITE_BUSY" && errcode !== 5)) throw error;
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5 * (attempt + 1));
+      }
+    }
+    return this.finishTx(fn);
+  }
+
+  private finishTx<T>(fn: () => T): T {
+    try {
+      const result = fn();
+      this.db.exec("COMMIT");
+      return result;
+    } catch (error) {
+      // A failed COMMIT can leave the write transaction open on this connection.
+      if (this.db.isTransaction) this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  private run(sql: string, ...args: Binding[]) {
+    this.db.prepare(sql).run(...args.map(bind));
+  }
+
+  private insert(table: Table, fields: Record<string, Binding>) {
+    const columns = Object.keys(fields);
+    const placeholders = columns.map(() => "?").join(", ");
+    this.run(`INSERT INTO ${table} (${columns.join(", ")}) VALUES (${placeholders})`, ...Object.values(fields));
+  }
+
+  private find<K extends Table>(table: K, id: string): Tables[K] | null {
+    const row = this.db.prepare(`SELECT * FROM ${table} WHERE id = ?`).get(id);
+    return row ? decode<Tables[K]>(row) : null;
+  }
+
+  private require<K extends Table>(table: K, id: string): Tables[K] {
+    const record = this.find(table, id);
+    if (!record) throw new IthacaError("NOT_FOUND", `Missing ${table} record ${id}`);
+    return record;
+  }
+
+  private rows<K extends Table>(table: K, where: string, ...args: Binding[]): Tables[K][] {
+    return this.db
+      .prepare(`SELECT * FROM ${table} WHERE ${where}`)
+      .all(...args.map(bind))
+      .map(decode<Tables[K]>);
+  }
+
+  private branchFor(identityId: string, branchId: string, surfaceId?: string) {
+    const branch = assertOwner(identityId, this.require("branches", branchId));
+    if (surfaceId !== undefined && surfaceId !== branch.surfaceId) {
+      assertOwner(identityId, this.require("surfaces", surfaceId));
+      throw new RequestConflictError(`Branch ${branchId} belongs to surface ${branch.surfaceId}`);
+    }
+    return branch;
+  }
+
+  private checkRefs(identityId: string, refs: string[]) {
+    // Evidence can also contain external references. Check any local records it names.
+    if (!refs.length) return;
+    const lookup = this.db.prepare(`
+        SELECT identity_id FROM events WHERE id = :id
+        UNION ALL SELECT identity_id FROM artifacts WHERE id = :id
+        UNION ALL SELECT identity_id FROM memory_cards WHERE id = :id
+        UNION ALL SELECT identity_id FROM receipts WHERE id = :id
+        UNION ALL SELECT identity_id FROM proposals WHERE id = :id
+        UNION ALL SELECT identity_id FROM tool_invocations WHERE id = :id
+        UNION ALL SELECT identity_id FROM anchors WHERE id = :id
+        UNION ALL SELECT identity_id FROM branches WHERE id = :id
+      `);
+    for (const id of refs) {
+      const row = lookup.get({ ":id": id });
+      if (row) assertOwner(identityId, { id, identityId: String(row.identity_id) });
+    }
+  }
+
+  getIdentity(id: string) {
+    return this.find("identities", id);
+  }
+  getSurface(id: string) {
+    return this.find("surfaces", id);
+  }
+  getBranch(id: string) {
+    return this.find("branches", id);
+  }
+  getAnchor(id: string) {
+    return this.find("anchors", id);
+  }
+  getEvent(id: string) {
+    return this.find("events", id);
+  }
+  getArtifact(id: string) {
+    return this.find("artifacts", id);
+  }
+  getProposal(id: string) {
+    return this.find("proposals", id);
+  }
+  getMemoryCard(id: string) {
+    return this.find("memory_cards", id);
+  }
+
+  bootstrapIdentity(input: BootstrapIdentityInput) {
+    return this.withImmediateTx(() => {
+      const id = input.id ?? newId("id");
+      const now = Date.now();
+      this.insert("identities", {
+        id,
+        name: input.name,
+        system_prompt: input.systemPrompt,
+        config_json: JSON.stringify(input.config),
+        default_capabilities_json: JSON.stringify(input.defaultCapabilities),
+        budget_limit_json: JSON.stringify(input.budgetLimit),
+        budget_used_json: JSON.stringify(emptyUsage),
+        created_at: now,
+        updated_at: now,
+      });
+      const { surface, foregroundBranch } = this.insertSurface({
+        id: this.getSurface("private") ? `private:${id}` : "private",
+        identityId: id,
+        audienceKind: "private",
+        allowedScopes: ["public", "audience:private"],
+        workspaceRef: input.workspaceRoot,
+      });
+      return { identity: this.require("identities", id), privateSurface: surface, mainBranch: foregroundBranch };
+    });
+  }
+
+  updateIdentityConfig(id: string, config: IdentityConfig) {
+    return this.withImmediateTx(() => {
+      this.run(
+        "UPDATE identities SET config_json = ?, updated_at = ? WHERE id = ?",
+        JSON.stringify(config),
+        Date.now(),
+        id,
+      );
+      return this.require("identities", id);
+    });
+  }
+
+  revokeScopes(identityId: string, scopes: ScopeTag[], reason?: string) {
+    return this.withImmediateTx(() => {
+      const previous = this.require("identities", identityId);
+      const revoked = union(previous.revokedScopes, scopes);
+      this.run(
+        `UPDATE identities SET revoked_scopes_json = ?, policy_version = policy_version + 1,
+        updated_at = ? WHERE id = ?`,
+        JSON.stringify(revoked),
+        Date.now(),
+        identityId,
+      );
+      const identity = this.require("identities", identityId);
+      const revokedCardIds: string[] = [];
+      for (const card of this.listMemoryCards(identityId, { status: ["active"] })) {
+        if (card.secrecy.some((tag) => revoked.includes(tag))) {
+          this.run("UPDATE memory_cards SET status = 'revoked' WHERE id = ?", card.id);
+          revokedCardIds.push(card.id);
+        }
+      }
+      for (const surface of this.listSurfaces(identityId)) {
+        if (!surface.foregroundBranchId) continue;
+        const branch = this.branchFor(identityId, surface.foregroundBranchId, surface.id);
+        if (branch.lifecycleStatus !== "active") continue;
+        this.append({
+          identityId,
+          branchId: branch.id,
+          surfaceId: surface.id,
+          kind: "revocation",
+          payload: { revokedScopes: union(scopes), policyVersion: identity.policyVersion, reason },
+          secrecy: [],
+          audience: surface.allowedScopes,
+          evidenceKind: "execution_receipt",
+        });
+      }
+      return { identity: this.require("identities", identityId), revokedCardIds };
+    });
+  }
+
+  createSurface(input: CreateSurfaceInput) {
+    return this.withImmediateTx(() => this.insertSurface(input));
+  }
+
+  private insertSurface(input: CreateSurfaceInput) {
+    const identity = this.require("identities", input.identityId);
+    const now = Date.now();
+    const branchId = newId("br");
+    this.insert("surfaces", {
+      id: input.id,
+      identity_id: identity.id,
+      audience_kind: input.audienceKind,
+      allowed_scopes_json: JSON.stringify(input.allowedScopes),
+      foreground_branch_id: branchId,
+      created_at: now,
+      updated_at: now,
+    });
+    const foregroundBranch = this.insertBranch({
+      id: branchId,
+      identityId: identity.id,
+      surfaceId: input.id,
+      role: "main",
+      capabilities: input.capabilities ?? identity.defaultCapabilities,
+      workspaceMode: input.workspaceMode,
+      workspaceRef: input.workspaceRef,
+      secrecyCeiling: input.allowedScopes,
+      budgetLimit: identity.budgetLimit,
+    });
+    return { surface: this.require("surfaces", input.id), foregroundBranch };
+  }
+
+  private insertBranch(seed: BranchSeed) {
+    const id = seed.id ?? newId("br");
+    const now = Date.now();
+    this.insert("branches", {
+      id,
+      identity_id: seed.identityId,
+      surface_id: seed.surfaceId,
+      role: seed.role,
+      goal: seed.goal,
+      parent_branch_id: seed.parentBranchId,
+      origin_anchor_id: seed.originAnchorId,
+      head_event_id: seed.headEventId,
+      active_checkpoint_event_id: seed.activeCheckpointEventId,
+      capabilities_json: JSON.stringify(seed.capabilities),
+      workspace_mode: seed.workspaceMode ?? "virtual_overlay",
+      workspace_ref: seed.workspaceRef,
+      overlay_json: JSON.stringify(seed.overlay ?? {}),
+      secrecy_ceiling_json: JSON.stringify(seed.secrecyCeiling),
+      taint_json: JSON.stringify(seed.taint ?? []),
+      budget_limit_json: JSON.stringify(seed.budgetLimit),
+      budget_used_json: JSON.stringify(emptyUsage),
+      depth: seed.depth ?? 0,
+      created_at: now,
+      updated_at: now,
+    });
+    return this.require("branches", id);
+  }
+
+  listSurfaces(identityId: string) {
+    return this.rows("surfaces", "identity_id = ? ORDER BY rowid", identityId);
+  }
+
+  listBranches(identityId: string, filter: Parameters<IthacaStore["listBranches"]>[1] = {}) {
+    return this.rows(
+      "branches",
+      `identity_id = ? AND (? IS NULL OR surface_id = ?)
+      AND (? IS NULL OR lifecycle_status = ?) AND (? IS NULL OR role = ?) ORDER BY rowid`,
+      identityId,
+      filter.surfaceId,
+      filter.surfaceId,
+      filter.lifecycleStatus,
+      filter.lifecycleStatus,
+      filter.role,
+      filter.role,
+    );
+  }
+
+  acquireRunLease(branchId: string) {
+    return this.withImmediateTx(() => {
+      const current = this.require("branches", branchId);
+      if (current.lifecycleStatus !== "active" || current.runStatus === "running") {
+        throw new RequestConflictError(`Branch ${branchId} is inactive or already running`);
+      }
+      const runId = newId("rn");
+      this.run(
+        `UPDATE branches SET attempt_no = attempt_no + 1, execution_generation = execution_generation + 1,
+        active_run_id = ?, run_status = 'running', updated_at = ? WHERE id = ?`,
+        runId,
+        Date.now(),
+        branchId,
+      );
+      const branch = this.require("branches", branchId);
+      return { branch, runId, executionGeneration: branch.executionGeneration };
+    });
+  }
+
+  updateBranchRunStatus(branchId: string, runStatus: BranchRunStatus, fencing?: Fencing) {
+    return this.withImmediateTx(() => {
+      checkFence(this.require("branches", branchId), fencing);
+      this.run(
+        `UPDATE branches SET run_status = ?, updated_at = ?,
+        active_run_id = CASE WHEN ? IN ('idle','interrupted') THEN NULL ELSE active_run_id END WHERE id = ?`,
+        runStatus,
+        Date.now(),
+        runStatus,
+        branchId,
+      );
+      return this.require("branches", branchId);
+    });
+  }
+
+  updateBranchOverlay(branchId: string, overlay: WorkspaceOverlayMap) {
+    return this.withImmediateTx(() => {
+      const branch = this.require("branches", branchId);
+      for (const entry of Object.values(overlay)) {
+        for (const id of [entry.baseArtifactId, entry.stagedArtifactId]) {
+          if (id) this.checkRefs(branch.identityId, [id]);
+        }
+      }
+      this.run(
+        "UPDATE branches SET overlay_json = ?, updated_at = ? WHERE id = ?",
+        JSON.stringify(overlay),
+        Date.now(),
+        branchId,
+      );
+      return this.require("branches", branchId);
+    });
+  }
+
+  updateBranchTaint(branchId: string, additionalTaint: ScopeTag[]) {
+    return this.withImmediateTx(() => {
+      const branch = this.require("branches", branchId);
+      this.run(
+        "UPDATE branches SET taint_json = ?, updated_at = ? WHERE id = ?",
+        JSON.stringify(union(branch.taint, additionalTaint)),
+        Date.now(),
+        branchId,
+      );
+      return this.require("branches", branchId);
+    });
+  }
+
+  cancelBranch(branchId: string, reason?: string) {
+    return this.withImmediateTx(() => {
+      const closedInvocations = this.stopRun(this.require("branches", branchId), "cancelled", reason);
+      this.run("UPDATE inbox SET status = 'cancelled' WHERE target_branch_id = ? AND status = 'queued'", branchId);
+      return { branch: this.require("branches", branchId), closedInvocations };
+    });
+  }
+
+  archiveBranch(branchId: string) {
+    return this.withImmediateTx(() => {
+      this.run(
+        "UPDATE branches SET lifecycle_status = 'archived', updated_at = ? WHERE id = ?",
+        Date.now(),
+        branchId,
+      );
+      return this.require("branches", branchId);
+    });
+  }
+
+  recoverInterruptedRuns(identityId: string) {
+    return this.withImmediateTx(() => {
+      const branches = this.rows(
+        "branches",
+        "identity_id = ? AND run_status IN ('running', 'suspended') ORDER BY depth DESC",
+        identityId,
+      );
+      const closedInvocations = branches.flatMap((branch) => this.stopRun(branch, "interrupted"));
+      return {
+        interruptedBranches: branches.map((branch) => this.require("branches", branch.id)),
+        closedInvocations,
+      };
+    });
+  }
+
+  private stopRun(branch: BranchRecord, status: "cancelled" | "interrupted", reason?: string) {
+    const closed = this.listOpenToolInvocations(branch.id).map((invocation) => {
+      if (status === "interrupted" && invocation.replaySafe) {
+        this.run(
+          "UPDATE tool_invocations SET status = 'interrupted', updated_at = ? WHERE id = ?",
+          Date.now(),
+          invocation.id,
+        );
+        return this.require("tool_invocations", invocation.id);
+      }
+      const assistant = this.require("events", invocation.assistantEventId);
+      return this.finishInvocation(invocation, {
+        invocationId: invocation.id,
+        runId: invocation.runId,
+        executionGeneration: invocation.executionGeneration,
+        status,
+        synthetic: true,
+        reason: status,
+        secrecy: assistant.secrecy,
+        audience: assistant.audience,
+        resultMessage: {
+          role: "toolResult",
+          toolCallId: invocation.toolCallId,
+          toolName: invocation.toolName,
+          content: [{ type: "text", text: reason ?? `Tool execution ${status}` }],
+          isError: true,
+          timestamp: Date.now(),
+        },
+      }).invocation;
+    });
+    // Descendants may have released their reservations earlier in the recovery pass.
+    const current = this.require("branches", branch.id);
+    if (current.budgetReservedTokens) this.adjustBudget(current, -current.budgetReservedTokens, emptyUsage);
+    this.run(
+      `UPDATE branches SET lifecycle_status = ?, run_status = ?, execution_generation = execution_generation + 1,
+      active_run_id = NULL, updated_at = ? WHERE id = ?`,
+      status === "cancelled" ? "cancelled" : branch.lifecycleStatus,
+      status === "cancelled" ? "idle" : "interrupted",
+      Date.now(),
+      branch.id,
+    );
+    return closed;
+  }
+
+  createAnchor(branchId: string, recoverability: AnchorRecoverability = "conversation") {
+    return this.withImmediateTx(() => {
+      const branch = this.require("branches", branchId);
+      if (!branch.headEventId || this.listOpenToolInvocations(branchId).length) {
+        throw new AnchorBoundaryError(`Branch ${branchId} requires a non-empty head and closed tool group`);
+      }
+      const id = newId("an");
+      const cards = this.listMemoryCards(branch.identityId, { status: ["active"] });
+      this.insert("anchors", {
+        id,
+        identity_id: branch.identityId,
+        surface_id: branch.surfaceId,
+        branch_id: branchId,
+        event_id: branch.headEventId,
+        checkpoint_event_id: branch.activeCheckpointEventId,
+        overlay_snapshot_json: JSON.stringify(branch.overlay),
+        capabilities_snapshot_json: JSON.stringify(branch.capabilities),
+        active_card_ids_json: JSON.stringify(cards.map((card) => card.id)),
+        policy_version: this.require("identities", branch.identityId).policyVersion,
+        recoverability,
+        created_at: Date.now(),
+      });
+      return this.require("anchors", id);
+    });
+  }
+
+  appendEvent(input: AppendEventInput) {
+    return this.withImmediateTx(() => this.append(input));
+  }
+
+  private eventByKey(identityId: string, key?: string | null) {
+    if (key == null) return null;
+    return this.rows("events", "identity_id = ? AND idempotency_key = ?", identityId, key)[0] ?? null;
+  }
+
+  private append(input: AppendEventInput) {
+    const { identityId, surfaceId, branchId, payload } = input;
+    const branch = this.branchFor(identityId, branchId, surfaceId);
+    checkFence(branch, input.fencing);
+    const prior = this.eventByKey(identityId, input.idempotencyKey);
+    if (prior) return prior;
+    if (input.sourceEventId != null) assertOwner(identityId, this.require("events", input.sourceEventId));
+    for (const ref of input.artifactRefs ?? []) assertOwner(identityId, this.require("artifacts", ref));
+    if ("sourceBranchId" in payload && payload.sourceBranchId) this.branchFor(identityId, payload.sourceBranchId);
+    if ("branchId" in payload) this.branchFor(identityId, payload.branchId);
+    if ("originalBranchId" in payload) this.branchFor(identityId, payload.originalBranchId);
+    if ("invocationId" in payload) this.checkRefs(identityId, [payload.invocationId]);
+    if ("receiptId" in payload) {
+      this.checkRefs(identityId, [payload.receiptId, payload.proposalId, ...payload.acceptedCardIds]);
+    }
+    if ("injectedCardIds" in payload) {
+      this.checkRefs(identityId, [
+        ...payload.injectedCardIds,
+        ...payload.injectedCardSnippets.flatMap((card) => [card.cardId, ...card.evidenceRefs]),
+      ]);
+    }
+    if ("inputHeadEventId" in payload) {
+      this.checkRefs(identityId, [
+        payload.inputHeadEventId,
+        payload.coveredThroughEventId,
+        ...payload.derivedFromEventIds,
+        ...payload.derivedFromCardIds,
+      ]);
+    }
+    const now = Date.now();
+    const seq = this.db
+      .prepare(
+        `UPDATE identities SET next_event_seq = next_event_seq + 1, updated_at = ?
+      WHERE id = ? RETURNING next_event_seq - 1 AS seq`,
+      )
+      .get(now, identityId);
+    const id = input.id ?? newId("ev");
+    const json = JSON.stringify(payload);
+    this.insert("events", {
+      id,
+      identity_id: identityId,
+      surface_id: surfaceId,
+      branch_id: branchId,
+      parent_event_id: branch.headEventId,
+      seq: Number(seq?.seq),
+      kind: input.kind,
+      payload_json: json,
+      source_event_id: input.sourceEventId,
+      secrecy_json: JSON.stringify(input.secrecy),
+      audience_json: JSON.stringify(input.audience),
+      evidence_kind: input.evidenceKind,
+      artifact_refs_json: JSON.stringify(input.artifactRefs ?? []),
+      token_estimate: input.tokenEstimate ?? estimateTokens(json),
+      idempotency_key: input.idempotencyKey,
+      created_at: now,
+    });
+    this.run(
+      `UPDATE branches SET head_event_id = ?, head_version = head_version + 1,
+      taint_json = ?, updated_at = ? WHERE id = ?`,
+      id,
+      JSON.stringify(union(branch.taint, input.secrecy)),
+      now,
+      branchId,
+    );
+    return this.require("events", id);
+  }
+
+  getAncestry(headEventId: string) {
+    const rows = this.db
+      .prepare(
+        `WITH RECURSIVE path AS (
+      SELECT * FROM events WHERE id = ?
+      UNION ALL SELECT e.* FROM events e JOIN path p ON e.id = p.parent_event_id
+    ) SELECT * FROM path ORDER BY seq`,
+      )
+      .all(headEventId);
+    return rows.map(decode<EventRecord>);
+  }
+
+  isAncestor(ancestorEventId: string, descendantEventId: string) {
+    return !!this.db
+      .prepare(
+        `WITH RECURSIVE path(id, parent_event_id) AS (
+      SELECT id, parent_event_id FROM events WHERE id = ?
+      UNION ALL SELECT e.id, e.parent_event_id FROM events e JOIN path p ON e.id = p.parent_event_id
+    ) SELECT 1 FROM path WHERE id = ? LIMIT 1`,
+      )
+      .get(descendantEventId, ancestorEventId);
+  }
+
+  listOpenToolInvocations(branchId: string) {
+    return this.rows(
+      "tool_invocations",
+      "branch_id = ? AND status IN ('pending','running') ORDER BY call_index",
+      branchId,
+    );
+  }
+
+  private requireBoundary(branchId: string) {
+    if (this.listOpenToolInvocations(branchId).length) {
+      throw new ToolGroupError(`Branch ${branchId} has an open tool group`);
+    }
+  }
+
+  getToolInvocationsForEvents(assistantEventIds: string[]) {
+    const grouped: Record<string, ToolInvocationRecord[]> = {};
+    if (assistantEventIds.length) {
+      const invocations = this.rows(
+        "tool_invocations",
+        "assistant_event_id IN (SELECT value FROM json_each(?)) ORDER BY assistant_event_id, call_index",
+        JSON.stringify(assistantEventIds),
+      );
+      for (const invocation of invocations) {
+        (grouped[invocation.assistantEventId] ??= []).push(invocation);
+      }
+    }
+    return grouped;
+  }
+
+  openToolGroup(input: OpenToolGroupInput) {
+    return this.withImmediateTx(() => {
+      const { identityId, surfaceId, branchId, assistantMessage } = input;
+      checkFence(this.branchFor(identityId, branchId, surfaceId), input);
+      const prior = this.eventByKey(identityId, input.idempotencyKey);
+      if (prior) {
+        const invocations = this.getToolInvocationsForEvents([prior.id])[prior.id];
+        if (prior.branchId !== branchId || !invocations || invocations[0]?.runId !== input.runId) {
+          throw new RequestConflictError("Idempotency key belongs to another event or run");
+        }
+        return { assistantEvent: prior, invocations };
+      }
+      this.requireBoundary(branchId);
+      const calls = assistantMessage.content.filter((block) => block.type === "toolCall");
+      if (!calls.length) throw new ToolGroupError("Assistant message has no tool calls");
+      const assistantEvent = this.append({
+        identityId,
+        surfaceId,
+        branchId,
+        kind: "assistant",
+        payload: { message: assistantMessage },
+        audience: input.audience,
+        secrecy: input.secrecy,
+        evidenceKind: "model_inference",
+        idempotencyKey: input.idempotencyKey,
+      });
+      const invocations = calls.map((call, index) => {
+        const id = newId("ti");
+        const now = Date.now();
+        this.insert("tool_invocations", {
+          id,
+          identity_id: identityId,
+          branch_id: branchId,
+          assistant_event_id: assistantEvent.id,
+          tool_call_id: call.id,
+          call_index: index,
+          tool_name: call.name,
+          arguments_json: JSON.stringify(call.arguments),
+          run_id: input.runId,
+          execution_generation: input.executionGeneration,
+          replay_safe: input.replaySafeByToolName?.[call.name] === true,
+          status: "pending",
+          created_at: now,
+          updated_at: now,
+        });
+        return this.require("tool_invocations", id);
+      });
+      return { assistantEvent, invocations };
+    });
+  }
+
+  completeToolInvocation(input: CompleteToolInvocationInput) {
+    return this.withImmediateTx(() => {
+      const invocation = this.find("tool_invocations", input.invocationId);
+      if (
+        !invocation ||
+        invocation.runId !== input.runId ||
+        invocation.executionGeneration !== input.executionGeneration ||
+        !["pending", "running"].includes(invocation.status) ||
+        input.resultMessage.toolCallId !== invocation.toolCallId ||
+        input.resultMessage.toolName !== invocation.toolName
+      ) {
+        throw new ToolGroupError(`Invalid or closed invocation ${input.invocationId}`);
+      }
+      checkFence(this.require("branches", invocation.branchId), input);
+      return this.finishInvocation(invocation, input);
+    });
+  }
+
+  private finishInvocation(invocation: ToolInvocationRecord, input: CompleteToolInvocationInput) {
+    const { identityId, branchId, assistantEventId } = invocation;
+    const resultEvent = this.append({
+      identityId,
+      branchId,
+      surfaceId: this.require("branches", branchId).surfaceId,
+      kind: "tool_result",
+      payload: {
+        message: input.resultMessage,
+        invocationId: invocation.id,
+        synthetic: input.synthetic,
+        reason: input.reason,
+      },
+      secrecy: input.secrecy,
+      audience: input.audience,
+      evidenceKind: "tool_observation",
+      artifactRefs: input.artifactRefs,
+    });
+    this.run(
+      "UPDATE tool_invocations SET status = ?, result_event_id = ?, updated_at = ? WHERE id = ?",
+      input.status,
+      resultEvent.id,
+      Date.now(),
+      invocation.id,
+    );
+    const groupClosed = !this.listOpenToolInvocations(branchId).some(
+      (row) => row.assistantEventId === assistantEventId,
+    );
+    return { invocation: this.require("tool_invocations", invocation.id), resultEvent, groupClosed };
+  }
+
+  forkFromAnchor(input: CreateBranchFromAnchorInput) {
+    return this.withImmediateTx(() => {
+      const { identityId, surfaceId } = input;
+      const anchor = assertOwner(identityId, this.require("anchors", input.anchorId));
+      const surface = assertOwner(identityId, this.require("surfaces", surfaceId));
+      const parent = this.branchFor(identityId, anchor.branchId);
+      const child = this.insertBranch({
+        ...input,
+        parentBranchId: parent.id,
+        originAnchorId: anchor.id,
+        depth: parent.depth + 1,
+        workspaceRef: input.workspaceRef === undefined ? parent.workspaceRef : input.workspaceRef,
+        overlay: { ...anchor.overlaySnapshot },
+        headEventId: input.declassifiedStart ? null : anchor.eventId,
+        activeCheckpointEventId: input.declassifiedStart ? null : anchor.checkpointEventId,
+      });
+      if (input.forkContext) {
+        this.append({
+          identityId,
+          surfaceId,
+          branchId: child.id,
+          kind: "fork_context",
+          payload: input.forkContext,
+          secrecy: input.taint,
+          audience: surface.allowedScopes,
+          evidenceKind: "execution_receipt",
+        });
+      }
+      return this.require("branches", child.id);
+    });
+  }
+
+  splitForeground(input: SplitForegroundInput): SplitForegroundResult {
+    return this.withImmediateTx(() => {
+      const { surfaceId, oldBranchId } = input;
+      const surface = this.require("surfaces", surfaceId);
+      const { identityId, allowedScopes } = surface;
+      const old = this.branchFor(identityId, oldBranchId, surfaceId);
+      if (
+        surface.foregroundBranchId !== old.id ||
+        (input.expectedHeadVersion !== undefined && input.expectedHeadVersion !== old.headVersion)
+      ) {
+        throw new RequestConflictError("Foreground branch or head version changed");
+      }
+      const anchor = assertOwner(identityId, this.require("anchors", input.anchorId));
+      const path = old.headEventId ? this.getAncestry(old.headEventId) : [];
+      const cut = path.findIndex((event) => event.id === anchor.eventId);
+      if (cut < 0) throw new AnchorBoundaryError("Split anchor is outside the foreground ancestry");
+      const suffix = path.slice(cut + 1);
+      const keep = new Set(input.keepEventIds);
+      const ids = new Set(suffix.map((event) => event.id));
+      for (const id of keep) {
+        if (!ids.has(id)) {
+          const event = this.getEvent(id);
+          if (event) assertOwner(identityId, event);
+          throw new AnchorBoundaryError(`Event ${id} is outside the split suffix`);
+        }
+      }
+      const main = this.insertBranch({
+        identityId,
+        surfaceId,
+        role: "main",
+        originAnchorId: anchor.id,
+        headEventId: anchor.eventId,
+        activeCheckpointEventId: anchor.checkpointEventId,
+        overlay: { ...anchor.overlaySnapshot },
+        capabilities: anchor.capabilitiesSnapshot,
+        workspaceMode: old.workspaceMode,
+        workspaceRef: old.workspaceRef,
+        secrecyCeiling: old.secrecyCeiling,
+        budgetLimit: old.budgetLimit,
+        taint: union(path.slice(0, cut + 1).flatMap((event) => event.secrecy)),
+      });
+      const workerGoal = input.workerGoal === undefined ? old.goal : input.workerGoal;
+      this.run(
+        "UPDATE branches SET role = 'work', goal = ?, updated_at = ? WHERE id = ?",
+        workerGoal,
+        Date.now(),
+        old.id,
+      );
+      const workerBranch = this.require("branches", old.id);
+      const target = { identityId, surfaceId, branchId: main.id, audience: allowedScopes };
+      const carriedEvents: EventRecord[] = [];
+      for (const event of suffix) {
+        if (event.kind !== "receipt_note" && event.kind !== "revocation" && !keep.has(event.id)) continue;
+        const source = event.branchId === old.id ? old : this.branchFor(identityId, event.branchId);
+        const payload: CarryEventPayload = {
+          text: eventText(event.payload),
+          originalKind: event.kind,
+          originalBranchId: event.branchId,
+          originalGoal: source.goal,
+          originalActorId: "actorId" in event.payload ? event.payload.actorId : undefined,
+        };
+        carriedEvents.push(
+          this.append({
+            ...target,
+            kind: "carry",
+            payload,
+            sourceEventId: event.id,
+            secrecy: event.secrecy,
+            evidenceKind: event.evidenceKind,
+            artifactRefs: event.artifactRefs,
+          }),
+        );
+      }
+      for (const item of this.listQueuedInbox(old.id)) {
+        if (item.deliveryKind === "user_input") this.deliver(item, main, surface);
+      }
+      if (input.workerStatusNote !== undefined) {
+        this.append({
+          ...target,
+          kind: "status",
+          secrecy: [],
+          evidenceKind: "execution_receipt",
+          payload: { branchId: old.id, goal: workerGoal, status: old.runStatus, note: input.workerStatusNote },
+        });
+      }
+      let newUserEvent: EventRecord | null = null;
+      if (input.newUserMessage) {
+        const { text, actorId, idempotencyKey } = input.newUserMessage;
+        newUserEvent = this.append({
+          ...target,
+          kind: "user",
+          payload: { text, actorId },
+          idempotencyKey,
+          secrecy: allowedScopes,
+          evidenceKind: "user_statement",
+        });
+      }
+      this.run(
+        "UPDATE surfaces SET foreground_branch_id = ?, updated_at = ? WHERE id = ?",
+        main.id,
+        Date.now(),
+        surfaceId,
+      );
+      return { newForegroundBranch: this.require("branches", main.id), workerBranch, carriedEvents, newUserEvent };
+    });
+  }
+
+  commitCheckpoint(input: CommitCheckpointInput) {
+    return this.withImmediateTx(() => {
+      const { branchId, payload } = input;
+      const branch = this.require("branches", branchId);
+      const { identityId, surfaceId } = branch;
+      const { inputHeadEventId, coveredThroughEventId } = payload;
+      this.checkRefs(identityId, [inputHeadEventId, coveredThroughEventId]);
+      if (
+        !branch.headEventId ||
+        !this.isAncestor(inputHeadEventId, branch.headEventId) ||
+        !this.isAncestor(coveredThroughEventId, inputHeadEventId)
+      ) {
+        throw new StaleEpochError("Checkpoint boundaries are outside the current ancestry");
+      }
+      const identity = this.require("identities", identityId);
+      if (
+        payload.policyVersion !== identity.policyVersion ||
+        (input.expectedPolicyVersion !== undefined && input.expectedPolicyVersion !== identity.policyVersion)
+      ) {
+        throw new StaleEpochError("Checkpoint policy changed");
+      }
+      if (branch.activeCheckpointEventId) {
+        const current = this.require("events", branch.activeCheckpointEventId).payload as CheckpointEventPayload;
+        if (
+          current.coveredThroughEventId === coveredThroughEventId ||
+          !this.isAncestor(current.coveredThroughEventId, coveredThroughEventId)
+        ) {
+          throw new StaleEpochError("Checkpoint cut must advance");
+        }
+      }
+      this.requireBoundary(branchId);
+      const checkpointEvent = this.append({
+        identityId,
+        surfaceId,
+        branchId,
+        kind: "checkpoint",
+        payload,
+        audience: input.audience,
+        secrecy: input.secrecy,
+        evidenceKind: "model_inference",
+      });
+      this.run("UPDATE branches SET active_checkpoint_event_id = ? WHERE id = ?", checkpointEvent.id, branchId);
+      return { branch: this.require("branches", branchId), checkpointEvent };
+    });
+  }
+
+  enqueueInbox(input: EnqueueInboxInput) {
+    return this.withImmediateTx(() => this.enqueue(input));
+  }
+
+  private enqueue(input: EnqueueInboxInput) {
+    const { identityId, targetBranchId, deliveryKind, sourceEventId } = input;
+    this.branchFor(identityId, targetBranchId);
+    if (sourceEventId != null) {
+      assertOwner(identityId, this.require("events", sourceEventId));
+      const prior = this.rows(
+        "inbox",
+        "target_branch_id = ? AND delivery_kind = ? AND source_event_id = ?",
+        targetBranchId,
+        deliveryKind,
+        sourceEventId,
+      )[0];
+      if (prior) return prior;
+    }
+    const id = newId("ib");
+    this.insert("inbox", {
+      id,
+      identity_id: identityId,
+      target_branch_id: targetBranchId,
+      delivery_kind: deliveryKind,
+      source_event_id: sourceEventId,
+      payload_json: JSON.stringify(input.payload),
+      secrecy_json: JSON.stringify(input.secrecy),
+      idempotency_key: input.idempotencyKey,
+      created_at: Date.now(),
+    });
+    return this.require("inbox", id);
+  }
+
+  listQueuedInbox(branchId: string) {
+    return this.rows("inbox", "target_branch_id = ? AND status = 'queued' ORDER BY created_at, rowid", branchId);
+  }
+
+  drainInboxAtBoundary(branchId: string, kinds?: InboxDeliveryKind[]) {
+    return this.withImmediateTx(() => {
+      this.requireBoundary(branchId);
+      const branch = this.require("branches", branchId);
+      const surface = this.require("surfaces", branch.surfaceId);
+      const items = this.listQueuedInbox(branchId).filter((item) => !kinds || kinds.includes(item.deliveryKind));
+      const events = items.map((item) => this.deliver(item, branch, surface));
+      return { deliveredItems: items.map((item) => this.require("inbox", item.id)), events };
+    });
+  }
+
+  private deliver(item: InboxItemRecord, branch: BranchRecord, surface: SurfaceRecord) {
+    assertOwner(branch.identityId, item);
+    const { deliveryKind, payload } = item;
+    const target = {
+      identityId: branch.identityId,
+      branchId: branch.id,
+      surfaceId: surface.id,
+      audience: surface.allowedScopes,
+      secrecy: item.secrecy,
+      sourceEventId: item.sourceEventId,
+      idempotencyKey: item.idempotencyKey,
+    };
+    let event: EventRecord;
+    if (
+      deliveryKind === "fault_result" &&
+      typeof payload.receiptId === "string" &&
+      item.idempotencyKey === `receipt:${payload.receiptId}`
+    ) {
+      const receipt = assertOwner(branch.identityId, this.require("receipts", payload.receiptId));
+      if (receipt.targetBranchId !== branch.id) throw new RequestConflictError("Receipt delivery target changed");
+      event = this.append({
+        ...target,
+        kind: "receipt_note",
+        payload: payload as unknown as ReceiptNotePayload,
+        evidenceKind: "execution_receipt",
+      });
+      this.run("UPDATE receipts SET applied_event_id = ? WHERE id = ?", event.id, receipt.id);
+    } else if (deliveryKind === "fault_result") {
+      event = this.append({
+        ...target,
+        kind: "status",
+        evidenceKind: "execution_receipt",
+        payload: {
+          branchId: branch.id,
+          goal: branch.goal,
+          status: String(payload.status ?? "fault_result"),
+          note: String(payload.note ?? payload.text ?? JSON.stringify(payload)),
+        },
+      });
+    } else {
+      const text = String(payload.text ?? "");
+      if (deliveryKind === "steer") {
+        const sourceBranchId = typeof payload.sourceBranchId === "string" ? payload.sourceBranchId : undefined;
+        event = this.append({
+          ...target,
+          kind: "steer",
+          payload: { text, sourceBranchId },
+          evidenceKind: "user_statement",
+        });
+      } else {
+        const actorId = typeof payload.actorId === "string" ? payload.actorId : undefined;
+        event = this.append({
+          ...target,
+          kind: "user",
+          payload: { text, actorId },
+          evidenceKind: "user_statement",
+        });
+      }
+    }
+    this.run("UPDATE inbox SET status = 'delivered', delivered_event_id = ? WHERE id = ?", event.id, item.id);
+    return event;
+  }
+
+  createArtifact(input: CreateArtifactInput) {
+    return this.withImmediateTx(() => {
+      const { identityId, branchId, content } = input;
+      this.branchFor(identityId, branchId);
+      if (input.eventId != null) assertOwner(identityId, this.require("events", input.eventId));
+      const { config } = this.require("identities", identityId);
+      const id = input.id ?? newId("ar");
+      const byteLength = Buffer.byteLength(content);
+      const sha256 = sha256Hex(content);
+      let blobPath: string | null = null;
+      if (byteLength > (config.artifactInlineMaxBytes ?? 32768)) {
+        const dir = resolve(this.blobDir ?? config.blobDir);
+        mkdirSync(dir, { recursive: true });
+        blobPath = join(dir, `${sha256}.blob`);
+        const temporary = join(dir, `${newId("ar")}.tmp`);
+        try {
+          writeFileSync(temporary, content, { flag: "wx" });
+          renameSync(temporary, blobPath);
+        } finally {
+          rmSync(temporary, { force: true });
+        }
+      }
+      this.insert("artifacts", {
+        id,
+        identity_id: identityId,
+        branch_id: branchId,
+        event_id: input.eventId,
+        kind: input.kind,
+        path: input.path,
+        inline_text: blobPath ? null : content,
+        blob_path: blobPath,
+        byte_length: byteLength,
+        sha256,
+        secrecy_json: JSON.stringify(input.secrecy),
+        evidence_kind: input.evidenceKind,
+        created_at: Date.now(),
+      });
+      return this.require("artifacts", id);
+    });
+  }
+
+  readArtifactContent(id: string) {
+    const artifact = this.getArtifact(id);
+    if (!artifact) return null;
+    return artifact.blobPath ? readFileSync(artifact.blobPath, "utf8") : artifact.inlineText;
+  }
+
+  createProposal(input: CreateProposalInput) {
+    return this.withImmediateTx(() => {
+      const { identityId, surfaceId, branchId, sourceHeadEventId, items } = input;
+      this.branchFor(identityId, branchId, surfaceId);
+      assertOwner(identityId, this.require("events", sourceHeadEventId));
+      if (new Set(items.map((item) => item.itemId)).size !== items.length) {
+        throw new RequestConflictError("Duplicate proposal item ID");
+      }
+      for (const item of items) {
+        this.checkRefs(identityId, [...item.evidenceRefs, ...(item.cardDraft?.derivedFrom ?? [])]);
+        const artifactId = item.patchDraft?.stagedArtifactId;
+        if (artifactId) this.checkRefs(identityId, [artifactId]);
+        const cardId = item.cardDraft?.supersedesCardId;
+        if (cardId) assertOwner(identityId, this.require("memory_cards", cardId));
+      }
+      const prior = this.db
+        .prepare("SELECT MAX(revision) AS revision FROM proposals WHERE branch_id = ?")
+        .get(branchId);
+      this.run("UPDATE proposals SET status = 'superseded' WHERE branch_id = ? AND status = 'open'", branchId);
+      const id = newId("pr");
+      this.insert("proposals", {
+        id,
+        identity_id: identityId,
+        surface_id: surfaceId,
+        branch_id: branchId,
+        revision: Number(prior?.revision ?? 0) + 1,
+        source_head_event_id: sourceHeadEventId,
+        policy_version: input.policyVersion,
+        summary: input.summary,
+        items_json: JSON.stringify(items),
+        secrecy_json: JSON.stringify(input.secrecy),
+        created_at: Date.now(),
+      });
+      return this.require("proposals", id);
+    });
+  }
+
+  listProposals(identityId: string, filter: Parameters<IthacaStore["listProposals"]>[1] = {}) {
+    return this.rows(
+      "proposals",
+      `identity_id = ? AND (? IS NULL OR surface_id = ?) AND
+      (? IS NULL OR status = ?) AND (? IS NULL OR branch_id = ?) ORDER BY rowid`,
+      identityId,
+      filter.surfaceId,
+      filter.surfaceId,
+      filter.status,
+      filter.status,
+      filter.branchId,
+      filter.branchId,
+    );
+  }
+
+  getReceiptByRequestId(requestId: string) {
+    return this.rows("receipts", "request_id = ?", requestId)[0] ?? null;
+  }
+
+  joinProposal(request: JoinRequest, options: Parameters<IthacaStore["joinProposal"]>[1] = {}) {
+    return this.withImmediateTx(() => {
+      const { requestId, proposalId, selections, expectedHeadVersion, targetBranchId } = request;
+      const fingerprint = requestFingerprint({ proposalId, selections, expectedHeadVersion, targetBranchId });
+      const previous = this.getReceiptByRequestId(requestId);
+      if (previous) {
+        if (previous.requestFingerprint !== fingerprint) {
+          throw new RequestConflictError(
+            `Request ${requestId} was already used with different selections or target`,
+          );
+        }
+        return { receipt: previous, proposal: this.require("proposals", previous.proposalId), replay: true };
+      }
+      const proposal = this.require("proposals", proposalId);
+      const { identityId } = proposal;
+      const targetId = targetBranchId ?? this.require("surfaces", proposal.surfaceId).foregroundBranchId;
+      if (!targetId) throw new RequestConflictError("Missing foreground branch");
+      const target = this.branchFor(identityId, targetId);
+      const surface = this.require("surfaces", target.surfaceId);
+      if (expectedHeadVersion !== undefined && target.headVersion !== expectedHeadVersion) {
+        throw new RequestConflictError("Join target head changed");
+      }
+      if (proposal.status === "superseded" || proposal.status === "withdrawn") {
+        throw new RequestConflictError(`Proposal is ${proposal.status}`);
+      }
+      const selected = selections.map((selection) => {
+        const item = proposal.items.find((row) => row.itemId === selection.itemId);
+        if (!item) throw new RequestConflictError(`Unknown proposal item ${selection.itemId}`);
+        if (item.decision === "pending" && selection.action === "accept" && item.kind === "memory_card") {
+          if (!item.cardDraft) throw new RequestConflictError("Missing card draft");
+          options.validatePersonalEvidence?.(item, proposal);
+        }
+        return { item, selection };
+      });
+
+      // Cards have an immediate FK to this receipt. Complete the row before committing.
+      const receiptId = newId("rc");
+      this.insert("receipts", {
+        id: receiptId,
+        identity_id: identityId,
+        surface_id: target.surfaceId,
+        request_id: requestId,
+        request_fingerprint: fingerprint,
+        proposal_id: proposalId,
+        proposal_revision: proposal.revision,
+        target_branch_id: targetId,
+        decisions_json: "[]",
+        created_at: Date.now(),
+      });
+      const summaries: string[] = [];
+      const acceptedCardIds: string[] = [];
+      const appliedPatchPaths: string[] = [];
+      const decisions: ReceiptItemOutcome[] = [];
+      const scopes = new Set<string>();
+      for (const { selection, item } of selected) {
+        const decision: ReceiptItemOutcome = {
+          itemId: item.itemId,
+          requestedAction: selection.action,
+          outcome: "already_adopted",
+        };
+        decisions.push(decision);
+        if (item.decision !== "pending") continue;
+        if (selection.action === "reject") {
+          item.decision = decision.outcome = "rejected";
+          continue;
+        }
+        const secrecy = selection.declassifyTo ?? union(proposal.secrecy, item.scopeTags);
+        if (item.kind === "patch") {
+          const patch = item.patchDraft;
+          if (!patch || !options.patchApplicator) {
+            decision.outcome = "error";
+            item.errorText = decision.errorText = patch ? "No patch applicator provided" : "Missing patch draft";
+            continue;
+          }
+          let result;
+          try {
+            result = options.patchApplicator.applyPatch(patch, item);
+          } catch (error) {
+            decision.outcome = "error";
+            item.errorText = decision.errorText = error instanceof Error ? error.message : String(error);
+            continue;
+          }
+          Object.assign(decision, result);
+          item.errorText = result.errorText ?? null;
+          item.decision = result.outcome === "error" ? "pending" : result.outcome;
+          if (result.outcome !== "accepted" && result.outcome !== "already_satisfied") continue;
+          appliedPatchPaths.push(patch.relativePath);
+        } else {
+          if (item.kind === "memory_card") {
+            const draft = item.cardDraft!;
+            const card = this.insertCard({
+              ...draft,
+              identityId,
+              lineageId: draft.lineageId ?? undefined,
+              status: "active",
+              evidenceKind: selection.endorseAsUserConfirmation ? "user_confirmation" : item.evidenceKind,
+              evidenceRefs: item.evidenceRefs,
+              secrecy,
+              originProposalId: proposal.id,
+              originReceiptId: receiptId,
+            });
+            decision.createdCardId = card.id;
+            acceptedCardIds.push(card.id);
+          } else {
+            summaries.push(selection.editedSummary ?? item.summary);
+          }
+          item.decision = decision.outcome = "accepted";
+        }
+        item.adoptedReceiptId = receiptId;
+        for (const scope of secrecy) scopes.add(scope);
+      }
+
+      let appliedEventId: string | null = null;
+      if (summaries.length || acceptedCardIds.length || appliedPatchPaths.length) {
+        const note: ReceiptNotePayload = {
+          receiptId,
+          proposalId,
+          sourceBranchId: proposal.branchId,
+          acceptedSummary: summaries.length ? summaries.join("\n") : null,
+          acceptedCardIds,
+          appliedPatchPaths,
+          rejectedCount: decisions.filter((decision) => decision.outcome === "rejected").length,
+        };
+        if (this.listOpenToolInvocations(targetId).length) {
+          this.enqueue({
+            identityId,
+            targetBranchId: targetId,
+            deliveryKind: "fault_result",
+            payload: { ...note },
+            secrecy: [...scopes],
+            idempotencyKey: `receipt:${receiptId}`,
+          });
+        } else {
+          appliedEventId = this.append({
+            identityId,
+            surfaceId: target.surfaceId,
+            branchId: targetId,
+            kind: "receipt_note",
+            payload: note,
+            secrecy: [...scopes],
+            audience: surface.allowedScopes,
+            evidenceKind: "execution_receipt",
+          }).id;
+        }
+      }
+      const status = proposal.items.some((item) => item.decision === "pending") ? "open" : "resolved";
+      this.run(
+        "UPDATE proposals SET items_json = ?, status = ? WHERE id = ?",
+        JSON.stringify(proposal.items),
+        status,
+        proposal.id,
+      );
+      this.run(
+        "UPDATE receipts SET decisions_json = ?, applied_event_id = ? WHERE id = ?",
+        JSON.stringify(decisions),
+        appliedEventId,
+        receiptId,
+      );
+      return {
+        receipt: this.require("receipts", receiptId),
+        proposal: this.require("proposals", proposalId),
+        replay: false,
+      };
+    });
+  }
+
+  createMemoryCard(input: CreateMemoryCardInput) {
+    return this.withImmediateTx(() => this.insertCard(input));
+  }
+
+  private insertCard(input: CreateMemoryCardInput) {
+    const { identityId, supersedesCardId, originProposalId, originReceiptId } = input;
+    if (originProposalId) assertOwner(identityId, this.require("proposals", originProposalId));
+    if (originReceiptId) assertOwner(identityId, this.require("receipts", originReceiptId));
+    this.checkRefs(identityId, [...input.evidenceRefs, ...(input.derivedFrom ?? [])]);
+    const previous = supersedesCardId
+      ? assertOwner(identityId, this.require("memory_cards", supersedesCardId))
+      : null;
+    if (previous && input.status === "active") {
+      this.run("UPDATE memory_cards SET status = 'superseded' WHERE id = ?", previous.id);
+    }
+    const lineageId = previous?.lineageId ?? input.lineageId ?? newId("ln");
+    if (input.lineageId && !previous) {
+      const existing = this.rows("memory_cards", "lineage_id = ? LIMIT 1", lineageId)[0];
+      if (existing) assertOwner(identityId, existing);
+    }
+    const id = input.id ?? newId("mc");
+    this.insert("memory_cards", {
+      id,
+      identity_id: identityId,
+      lineage_id: lineageId,
+      version_no: (previous?.versionNo ?? 0) + 1,
+      supersedes_card_id: supersedesCardId,
+      scope: input.scope,
+      audience_id: input.audienceId,
+      title: input.title,
+      body: input.body,
+      pinned: input.pinned ?? false,
+      status: input.status,
+      evidence_kind: input.evidenceKind,
+      evidence_refs_json: JSON.stringify(input.evidenceRefs),
+      derived_from_json: JSON.stringify(input.derivedFrom ?? []),
+      valid_under_json: JSON.stringify(input.validUnder ?? {}),
+      tags_json: JSON.stringify(input.tags ?? []),
+      secrecy_json: JSON.stringify(input.secrecy),
+      origin_proposal_id: originProposalId,
+      origin_receipt_id: originReceiptId,
+      created_at: Date.now(),
+    });
+    return this.require("memory_cards", id);
+  }
+
+  listMemoryCards(identityId: string, filter: Parameters<IthacaStore["listMemoryCards"]>[1] = {}) {
+    const cards = this.rows(
+      "memory_cards",
+      "identity_id = ? AND (? IS NULL OR scope = ?) ORDER BY rowid",
+      identityId,
+      filter.scope,
+      filter.scope,
+    );
+    return filter.status ? cards.filter((card) => filter.status?.includes(card.status)) : cards;
+  }
+
+  markCardStatus(cardId: string, status: MemoryCardRecord["status"]) {
+    return this.withImmediateTx(() => {
+      this.run("UPDATE memory_cards SET status = ? WHERE id = ?", status, cardId);
+      return this.require("memory_cards", cardId);
+    });
+  }
+
+  reserveBudget(branchId: string, estimatedTokens: number) {
+    this.withImmediateTx(() => {
+      this.validateUsage(estimatedTokens);
+      this.adjustBudget(this.require("branches", branchId), estimatedTokens);
+    });
+  }
+
+  settleBudget(branchId: string, reservedTokens: number, actual: BudgetUsage) {
+    this.withImmediateTx(() => {
+      this.validateUsage(reservedTokens);
+      for (const key of Object.keys(emptyUsage) as (keyof BudgetUsage)[]) this.validateUsage(actual[key]);
+      this.adjustBudget(this.require("branches", branchId), -reservedTokens, actual);
+    });
+  }
+
+  private validateUsage(amount: number) {
+    if (!Number.isSafeInteger(amount) || amount < 0) throw new BudgetExceededError("Invalid budget amount");
+  }
+
+  private adjustBudget(branch: BranchRecord, delta: number, actual?: BudgetUsage) {
+    const chain: (BranchRecord | IdentityRecord)[] = [branch];
+    let parentId = branch.parentBranchId;
+    while (parentId) {
+      const parent = this.branchFor(branch.identityId, parentId);
+      chain.push(parent);
+      parentId = parent.parentBranchId;
+    }
+    chain.push(this.require("identities", branch.identityId));
+    const now = Date.now();
+    for (const row of chain) {
+      const { budgetLimit: limit, budgetUsed: used, budgetReservedTokens: reserved } = row;
+      if (
+        !actual &&
+        (used.inputTokens + used.outputTokens + reserved + delta > limit.maxTokens ||
+          used.turns >= limit.maxTurns ||
+          (limit.deadlineAt != null && limit.deadlineAt <= now))
+      ) {
+        throw new BudgetExceededError(`Budget exceeded for ${row.id}`);
+      }
+      if (actual) {
+        for (const key of Object.keys(emptyUsage) as (keyof BudgetUsage)[]) used[key] += actual[key];
+      }
+      const table = "identityId" in row ? "branches" : "identities";
+      this.run(
+        `UPDATE ${table} SET budget_reserved_tokens = ?, budget_used_json = ?, updated_at = ? WHERE id = ?`,
+        Math.max(0, reserved + delta),
+        JSON.stringify(used),
+        now,
+        row.id,
+      );
+    }
+  }
+
+  getBranchProjectionInput(
+    branchId: string,
+    options: Parameters<IthacaStore["getBranchProjectionInput"]>[1],
+  ): BranchProjectionInput {
+    this.db.exec("BEGIN");
+    return this.finishTx(() => {
+      const branch = this.require("branches", branchId);
+      const identity = this.require("identities", branch.identityId);
+      const surface = assertOwner(identity.id, this.require("surfaces", branch.surfaceId));
+      const ancestryEvents = branch.headEventId ? this.getAncestry(branch.headEventId) : [];
+      const assistantIds = ancestryEvents.filter((event) => event.kind === "assistant").map((event) => event.id);
+      const activeBackgroundBranches = this.rows(
+        "branches",
+        `surface_id = ? AND identity_id = ? AND id <> ?
+        AND role = 'work' AND lifecycle_status = 'active' AND run_status IN ('running','suspended') ORDER BY rowid`,
+        surface.id,
+        identity.id,
+        branchId,
+      );
+      return {
+        ...options,
+        identity,
+        surface,
+        branch,
+        ancestryEvents,
+        activeCheckpoint: branch.activeCheckpointEventId
+          ? this.require("events", branch.activeCheckpointEventId)
+          : null,
+        toolInvocationsByAssistantEvent: this.getToolInvocationsForEvents(assistantIds),
+        cards: this.listMemoryCards(identity.id, { status: ["active", "stale"] }),
+        activeBackgroundBranches: activeBackgroundBranches.map((work) => ({
+          branchId: work.id,
+          goal: work.goal,
+          runStatus: work.runStatus,
+          startedAt: work.createdAt,
+        })),
+      };
+    });
+  }
+}
