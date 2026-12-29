@@ -186,9 +186,16 @@ export function buildTurnManifest(events: EventRecord[], groups: Record<string, 
   const pending = new Set<string>();
   let start = 0;
   let tokens = 0;
-  const forkIdx = events.findLastIndex(event => event.kind === "fork_context");
-  const splitWorkToolRounds =
-    forkIdx >= 0 && !events.slice(forkIdx + 1).some(event => event.kind === "user");
+  const anchorIdx = Math.max(
+    events.findLastIndex(event => event.kind === "fork_context"),
+    events.findLastIndex(event => event.kind === "user"),
+  );
+  const trailingToolResults =
+    anchorIdx >= 0 ? events.slice(anchorIdx + 1).filter(event => event.kind === "tool_result").length : 0;
+  const splitAutonomousToolRounds =
+    anchorIdx >= 0 &&
+    (events[anchorIdx]!.kind === "fork_context" || trailingToolResults >= 2) &&
+    !events.slice(anchorIdx + 1).some(event => event.kind === "user");
   for (const [index, event] of events.entries()) {
     tokens += eventTokenCost(event);
     if (event.kind === "assistant") {
@@ -199,7 +206,10 @@ export function buildTurnManifest(events: EventRecord[], groups: Record<string, 
     if (event.kind === "tool_result") pending.delete(event.id);
     const next = events[index + 1];
     const workRoundBoundary =
-      splitWorkToolRounds && index >= forkIdx && (event.kind === "fork_context" || event.kind === "tool_result") && next?.kind === "assistant";
+      splitAutonomousToolRounds &&
+      index >= anchorIdx &&
+      (event.kind === "fork_context" || event.kind === "user" || event.kind === "tool_result") &&
+      next?.kind === "assistant";
     if (pending.size || (next && !isStandaloneBoundaryKind(next.kind) && !workRoundBoundary)) continue;
     const first = events[start]!;
     turns.push({ fromEventId: first.id, toEventId: event.id });
@@ -293,9 +303,18 @@ export function selectSafeCompactionCut(input: {
   });
   const unanswered = indices.find(index => index > lastAnswer && ancestry[index]!.kind === "user");
   const safe: number[] = [];
-  const forkIdx = ancestry.findLastIndex(event => event.kind === "fork_context");
-  const splitWorkToolRounds =
-    forkIdx >= 0 && !indices.some(index => index > forkIdx && ancestry[index]!.kind === "user");
+  const anchorIdx = Math.max(
+    ancestry.findLastIndex(event => event.kind === "fork_context"),
+    ancestry.findLastIndex(event => event.kind === "user"),
+  );
+  const trailingToolResults =
+    anchorIdx >= 0
+      ? indices.filter(index => index > anchorIdx && ancestry[index]!.kind === "tool_result").length
+      : 0;
+  const splitAutonomousToolRounds =
+    anchorIdx >= 0 &&
+    (ancestry[anchorIdx]!.kind === "fork_context" || trailingToolResults >= 2) &&
+    !indices.some(index => index > anchorIdx && ancestry[index]!.kind === "user");
   let requiredEnd = -1;
   for (const [pos, index] of indices.entries()) {
     if (unanswered !== undefined && index >= unanswered) break;
@@ -318,9 +337,9 @@ export function selectSafeCompactionCut(input: {
     }
     const next = indices[pos + 1];
     const workRoundBoundary =
-      splitWorkToolRounds &&
-      index >= forkIdx &&
-      (event.kind === "fork_context" || event.kind === "tool_result") &&
+      splitAutonomousToolRounds &&
+      index >= anchorIdx &&
+      (event.kind === "fork_context" || event.kind === "user" || event.kind === "tool_result") &&
       next !== undefined &&
       ancestry[next]!.kind === "assistant";
     if (

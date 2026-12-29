@@ -138,6 +138,7 @@ export interface BootstrapIdentityInput {
   config: IdentityConfig;
   defaultCapabilities: Capability[];
   budgetLimit: BudgetLimits;
+  workspaceMode?: WorkspaceMode;
   workspaceRoot?: string | null;
 }
 

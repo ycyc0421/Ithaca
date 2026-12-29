@@ -549,7 +549,7 @@ export function loadIthacaConfig(opts: {
         projectCfg.forkContextBudgetTokens ?? globalCfg.forkContextBudgetTokens ?? 800,
       maxConcurrentWork: projectCfg.maxConcurrentWork ?? globalCfg.maxConcurrentWork ?? 4,
       inlineReadMaxRounds: projectCfg.inlineReadMaxRounds ?? globalCfg.inlineReadMaxRounds ?? 1,
-      inlineReadMaxBytes: projectCfg.inlineReadMaxBytes ?? globalCfg.inlineReadMaxBytes ?? 4096,
+      inlineReadMaxBytes: projectCfg.inlineReadMaxBytes ?? globalCfg.inlineReadMaxBytes ?? 24_576,
       artifactInlineMaxBytes:
         projectCfg.artifactInlineMaxBytes ?? globalCfg.artifactInlineMaxBytes ?? 32_768,
       blobDir: opts.paths.blobDir,

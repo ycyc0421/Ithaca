@@ -352,6 +352,16 @@ async function main(): Promise<void> {
     defaultModel,
   };
 
+  const foregroundDirect =
+    task !== undefined &&
+    loadedConfig.foregroundWriteMode === "auto_fold" &&
+    loadedConfig.workWorkspaceMode === "direct";
+  const effectiveCapabilities = foregroundDirect
+    ? loadedConfig.defaultCapabilities.map((cap) =>
+        cap.kind === "fs.write" ? { ...cap, mode: "direct" as const } : cap,
+      )
+    : loadedConfig.defaultCapabilities;
+
   // Single living Personal Agent Identity across workspaces & restarts ("弱化会话概念")!
   const identityId = "id_self";
   let identity = store.getIdentity(identityId);
@@ -362,8 +372,9 @@ async function main(): Promise<void> {
       name: loadedConfig.name,
       systemPrompt: loadedConfig.systemPrompt,
       config: fullIdentityConfig,
-      defaultCapabilities: loadedConfig.defaultCapabilities,
+      defaultCapabilities: effectiveCapabilities,
       budgetLimit: loadedConfig.budgetLimit,
+      ...(foregroundDirect ? { workspaceMode: "direct" as const } : {}),
       workspaceRoot: paths.workspaceRoot,
     });
     identity = boot.identity;
@@ -373,7 +384,7 @@ async function main(): Promise<void> {
     identity = store.updateIdentityConfig(identity.id, {
       ...identity.config,
       ...fullIdentityConfig,
-    }, loadedConfig.defaultCapabilities);
+    }, effectiveCapabilities);
     const surfaces = store.listSurfaces(identity.id);
     activeSurfaceId = surfaces.find((s) => s.audienceKind === "private")?.id ?? surfaces[0]?.id ?? "private";
   }

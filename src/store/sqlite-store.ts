@@ -388,6 +388,7 @@ export class SqliteIthacaStore implements IthacaStore {
         identityId: id,
         audienceKind: "private",
         allowedScopes: ["public", "audience:private"],
+        workspaceMode: input.workspaceMode,
         workspaceRef: input.workspaceRoot,
       });
       return { identity: this.require("identities", id), privateSurface: surface, mainBranch: foregroundBranch };

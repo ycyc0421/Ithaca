@@ -25,7 +25,7 @@ function buildReadPathFilter(ctx: ToolRuntimeContext): (relativePath: string) =>
 }
 
 function output(ctx: ToolRuntimeContext, text: string, isError: boolean, path?: string): ToolExecutionResult {
-  const max = ctx.identity.config.inlineReadMaxBytes ?? 4096;
+  const max = ctx.identity.config.inlineReadMaxBytes ?? 24_576;
   const bytes = Buffer.from(text);
   if (bytes.length <= max) return { text, isError };
 
@@ -33,7 +33,7 @@ function output(ctx: ToolRuntimeContext, text: string, isError: boolean, path?: 
     identityId: ctx.identity.id, branchId: ctx.branch.id, kind: "tool_output",
     path, content: text, secrecy: ctx.branch.taint, evidenceKind: "tool_observation",
   });
-  const size = Math.min(512, Math.max(1, Math.floor(max / 2)));
+  const size = Math.max(1, Math.floor(max / 2));
   // Keep both cuts on UTF-8 boundaries.
   let end = size;
   let start = bytes.length - size;

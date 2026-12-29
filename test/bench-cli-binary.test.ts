@@ -365,13 +365,20 @@ test("hotfix: reasoningEffort wire forwarding, absolute scopePaths normalization
     }
     workStep++;
     if (workStep === 1) {
-      return assistantToolCalls([{
-        name: "edit",
-        arguments: { path: "sub/target.txt", oldText: "initial", newText: "updated-" + "x".repeat(3200) },
-      }]);
+      // Pass absolute workspace-contained path directly to edit & ls (previously failed with "Policy denied edit/ls")
+      return assistantToolCalls([
+        { name: "ls", arguments: { path: root } },
+        {
+          name: "edit",
+          arguments: { path: join(root, "sub", "target.txt"), oldText: "initial", newText: "updated-" + "x".repeat(3200) },
+        },
+      ]);
     }
     if (workStep === 2) {
-      return assistantToolCalls([{ name: "read", arguments: { path: "sub/target.txt" } }]);
+      return assistantToolCalls([
+        { name: "read", arguments: { path: join(root, "sub", "target.txt") } },
+        { name: "ls", arguments: { path: join(base, "external-results") } },
+      ]);
     }
     return assistantText("Root cause fixed in sub/target.txt and verified with 12/12 passing checks.");
   });
@@ -404,6 +411,12 @@ test("hotfix: reasoningEffort wire forwarding, absolute scopePaths normalization
   assert.ok(wb.capabilities.some((c) => c.kind === "fs.read" && c.roots.includes("sub")));
   assert.ok(wb.capabilities.some((c) => c.kind === "fs.write" && c.roots.includes("sub")));
   assert.ok(wb.activeCheckpointEventId, "Expected long work branch to trigger ContextView compaction");
+  const wbEvents = store.getAncestry(wb.headEventId!);
+  const extErr = wbEvents
+    .filter((e) => e.kind === "tool_result")
+    .map((e) => JSON.stringify(e.payload))
+    .find((s) => s.includes("external-results"));
+  assert.ok(extErr && extErr.includes("Use bash for paths outside"), `Expected bash guidance for external path, got: ${extErr}`);
 
   // External scopePaths (e.g. ["/results"]) fall back cleanly to workspace root "." instead of wiping fs.read/fs.write
   scripted.enqueueForRole("main",

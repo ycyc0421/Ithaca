@@ -191,6 +191,29 @@ function foregroundForkSummary(text: string, maxChars = 2400): string {
  *   return `undefined` so capability attenuation inherits the parent's workspace roots cleanly instead
  *   of intersecting `.` with an external absolute path and accidentally stripping `fs.read`/`fs.write`.
  */
+const FILE_PATH_TOOLS = new Set(["read", "write", "edit", "ls", "find", "grep"]);
+
+function normalizeFileToolArgs(
+  toolName: string,
+  args: JsonObject,
+  branchRoot: string,
+): { effectiveArgs: JsonObject; externalAbsolutePath?: string } {
+  if (!FILE_PATH_TOOLS.has(toolName) || typeof args.path !== "string") {
+    return { effectiveArgs: args };
+  }
+  const trimmed = args.path.trim();
+  if (!trimmed || !isAbsolute(trimmed)) return { effectiveArgs: args };
+  const root = resolve(branchRoot);
+  const rel = relative(root, resolve(trimmed));
+  if (!rel || rel === ".") {
+    return { effectiveArgs: { ...args, path: "." } };
+  }
+  if (!rel.startsWith("..") && !isAbsolute(rel)) {
+    return { effectiveArgs: { ...args, path: rel.split("\\").join("/") } };
+  }
+  return { effectiveArgs: args, externalAbsolutePath: trimmed };
+}
+
 function normalizeScopePathsForWorkspace(scopePaths: string[] | undefined, branchRoot: string): string[] | undefined {
   if (!scopePaths?.length) return undefined;
   const root = resolve(branchRoot);
@@ -1644,20 +1667,26 @@ export class DefaultIthacaHarness implements IthacaHarness {
       resultText = `Tool ${inv.toolName} is not available for role ${branch.role}`;
       isError = true;
     } else {
+      const branchRoot = resolve(this.workspaceRootFor(branch));
+      const { effectiveArgs, externalAbsolutePath } = normalizeFileToolArgs(inv.toolName, inv.arguments, branchRoot);
       const policyDecision = this.policy.authorizeToolCall({
         branch,
         identity,
         surface,
         toolName: inv.toolName,
-        arguments: inv.arguments,
+        arguments: effectiveArgs,
       });
       const hookDecision =
         policyDecision.kind === "allow" && this.hooks.beforeTool
-          ? await this.hooks.beforeTool({ branch, toolName: inv.toolName, arguments: inv.arguments })
+          ? await this.hooks.beforeTool({ branch, toolName: inv.toolName, arguments: effectiveArgs })
           : policyDecision;
 
       if (hookDecision.kind === "block") {
-        resultText = hookDecision.reason;
+        resultText = externalAbsolutePath
+          ? allowedTools.includes("bash")
+            ? `Path "${externalAbsolutePath}" is outside workspace root (${branchRoot}); file tool "${inv.toolName}" only accepts paths inside ${branchRoot}. Use bash for paths outside ${branchRoot}.`
+            : `Path "${externalAbsolutePath}" is outside workspace root (${branchRoot}).`
+          : hookDecision.reason;
         isError = true;
       } else if (hookDecision.kind === "defer_to_branch") {
         resultText = `Action deferred to ${hookDecision.role} branch: ${hookDecision.request.query}`;
@@ -1725,7 +1754,7 @@ export class DefaultIthacaHarness implements IthacaHarness {
           },
         };
         signal.throwIfAborted();
-        const execResult = await def.execute(inv.arguments, ctx);
+        const execResult = await def.execute(effectiveArgs, ctx);
         signal.throwIfAborted();
         resultText = execResult.text;
         isError = execResult.isError;
