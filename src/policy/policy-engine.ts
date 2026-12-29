@@ -112,6 +112,15 @@ export class DefaultPolicyEngine implements PolicyEngine {
           return allowed;
         }
         break;
+      case "ls":
+      case "find":
+      case "grep": {
+        const targetPath = args.path === undefined ? "." : args.path;
+        if (capabilities.some(cap => cap.kind === "fs.read" && allowsPath(targetPath, cap.roots, cap.deny ?? []))) {
+          return allowed;
+        }
+        break;
+      }
       case "write":
       case "edit": {
         const deny = [

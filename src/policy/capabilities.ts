@@ -137,7 +137,10 @@ export function allowsPath(path: unknown, roots: string[], deny: string[]): bool
   if (!normalizedRoots.some(root => contains(root, target))) return false;
   return !deny.some(pattern => {
     const prefix = normalize(pattern);
-    return prefix && (contains(prefix, target) || (prefix.includes("*") && matchesGlob(target, prefix)));
+    if (!prefix) return false;
+    if (contains(prefix, target)) return true;
+    if (prefix.endsWith("/**") && prefix.length > 3 && contains(prefix.slice(0, -3), target)) return true;
+    return prefix.includes("*") && matchesGlob(target, prefix);
   });
 }
 

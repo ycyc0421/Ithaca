@@ -24,7 +24,7 @@ Ithaca 选择了第三条路径：
 2. **原生上下文 Fork 与 KV Cache 友好**：`distill`（工作摘要提纯）与 `compact`（主线压缩检查点）是两个独立行为，均采用 **Suffix-Only 前缀保活投影**——保持父分支前序消息与静态提示词逐字节一致，只在末尾追加单条整理指令并禁用工具（`toolChoice: "none"`）。
 3. **非对称选择性 `join` + CoW `VirtualOverlayFS`**：后台 `work` 分支的文件修改仅写入每分支独立的 Copy-on-Write 虚拟覆盖层（读己所写，绝不直接污染真实磁盘）。完成后以结构化 `Proposal` 投递至审查收件箱，用户可在 `/review` 中**逐项决定**接受结论、采纳记忆卡或应用/拒绝带 3-way 哈希核验的文件补丁。
 4. **弱化“会话”概念，强化受众边界（`1 Identity -> N Surfaces`）**：跨工作区、跨重启延续同一个长期 `Identity`；私聊（`private`）与群聊/共享屏幕（`group:*`）通过平面 IFC（Information Flow Control）隔离墙严格隔离，确保私密记忆与对话绝不串台泄漏（T10 / T11）。
-5. **极度干净的 LLM 暴露面**：静态系统提示词严格控制在 `<500` tokens；前台主线按需仅暴露极简工具（强模型 `model_assisted` 暴露 `read/write/edit/fork`；弱模型 `harness_driven` 彻底隐藏 `fork`，全由 Harness 接管）；随时通过 `/inspect` 透视发往 LLM 的精确上下文与 `prefixDigest`。
+5. **极度干净的 LLM 暴露面**：静态系统提示词严格控制在 `<500` tokens；前台主线按需仅暴露极简基础工具（`read / ls / find / grep / write / edit`；强模型 `model_assisted` 额外开放 `fork`，弱模型 `harness_driven` 彻底隐藏 `fork` 由 Harness 接管）；随时通过 `/inspect` 透视发往 LLM 的精确上下文与 `prefixDigest`。
 
 ---
 
@@ -59,7 +59,7 @@ git clone git@github.com:ycyc0421/Ithaca.git
 cd Ithaca
 pnpm install
 
-# 1. 运行双运行时全量测试（tsc + Node 24 + Bun 1.4，共 76 项测试含 T01–T14 验收矩阵）
+# 1. 运行双运行时全量测试（tsc + Node 24 + Bun 1.4，含 T01–T14 验收矩阵）
 pnpm run test
 
 # 2. 零 API Key 立即体验 Pi 风格本地 TUI（内置 §01 剧本，独立使用 ~/.ithaca/data/demo.sqlite）
@@ -172,7 +172,7 @@ src/
 ├── policy/          # 纯函数 6 原语 Capability 衰减、平面 IFC 污点/受众墙与 EvidenceKind 门控
 ├── projector/       # 纯函数三区 Context 投影、闭合工具组与 Suffix-Only 前缀保活
 ├── workspace/       # 每分支 CoW VirtualOverlayFS（读己所写 + 3-way 哈希补丁核验）
-├── tools/           # 角色裁剪极简工具面（read/write/edit/bash/fork 与内核只读/整理工具）
+├── tools/           # 角色裁剪极简工具面（read/ls/find/grep/write/edit/bash/fork 与内部整理/检索工具）
 ├── model/           # @earendil-works/pi-ai 适配层 + 确定性 ScriptedModelDriver
 ├── config/          # ~/.ithaca 配置分层合并、0600 auth.json 存储与自定义 Provider 注册
 ├── harness/         # 核心编排核（挂起+按需 Split、Trap 门控、异步事件流、distill/compact/join）

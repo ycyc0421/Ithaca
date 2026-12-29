@@ -12,7 +12,7 @@ Ithaca 用 **七条核心公理** 解决这些问题。
 
 - **直接暴露给 LLM 的 Context 和 Tool List 必须极度干净。**
   - System Prompt 保持精简（< 500 tokens），零隐藏提示词墙。
-  - 主线只暴露极少数基础原语（`read` / `write` / `edit` / `bash` / `fork`），绝不把 `anchor`、`split`、`steer`、`join`、`memory_*` 等运行时管理原语倾倒进主线工具面。
+  - 主线只暴露极少数基础原语（`read` / `ls` / `find` / `grep` / `write` / `edit` / `bash` / `fork`），绝不把 `anchor`、`split`、`steer`、`join`、`memory_*` 等运行时管理原语倾倒进主线工具面。
 - **零黑盒**：任何一轮实际送入模型的精确报文（`systemPrompt`、`tools`、`messages`、`prefixDigest`）都可以随时通过 `inspect` 原样透视。
 - **一切非必需复杂度延后**：能用 11 张 `STRICT` SQLite 表加同步事务 `BEGIN IMMEDIATE` 严谨保证的，绝不引入重型多租户数据库、分布式消息队列或提前绑定未验证的 OS/VM 依赖。
 

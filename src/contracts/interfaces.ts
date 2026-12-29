@@ -538,10 +538,62 @@ export interface WorkspaceWriteResult {
   patchDraft?: ProposalPatchDraft;
 }
 
+export interface WorkspaceListEntry {
+  name: string;
+  relativePath: string;
+  kind: "file" | "dir";
+  staged?: boolean;
+}
+
+export interface WorkspaceListResult {
+  relativePath: string;
+  entries: WorkspaceListEntry[];
+  truncated: boolean;
+}
+
+export interface WorkspaceFindResult {
+  files: string[];
+  truncated: boolean;
+}
+
+export interface WorkspaceGrepMatch {
+  relativePath: string;
+  lineNumber: number;
+  line: string;
+  fromOverlay: boolean;
+}
+
+export interface WorkspaceGrepResult {
+  matches: WorkspaceGrepMatch[];
+  truncated: boolean;
+  filesSearched: number;
+}
+
 export interface WorkspaceView {
   readonly mode: WorkspaceMode;
   readonly rootDir: string;
   readFile(relativePath: string): WorkspaceReadResult;
+  listDir(relativePath?: string, opts?: {
+    limit?: number;
+    showHidden?: boolean;
+    filterPath?: (relativePath: string) => boolean;
+  }): WorkspaceListResult;
+  findFiles(opts?: {
+    path?: string;
+    pattern?: string;
+    limit?: number;
+    showHidden?: boolean;
+    filterPath?: (relativePath: string) => boolean;
+  }): WorkspaceFindResult;
+  grepFiles(opts: {
+    pattern: string;
+    path?: string;
+    glob?: string;
+    ignoreCase?: boolean;
+    literal?: boolean;
+    limit?: number;
+    filterPath?: (relativePath: string) => boolean;
+  }): WorkspaceGrepResult;
   writeFile(relativePath: string, content: string): WorkspaceWriteResult;
   editFile(relativePath: string, oldText: string, newText: string): WorkspaceWriteResult;
   getOverlay(): WorkspaceOverlayMap;

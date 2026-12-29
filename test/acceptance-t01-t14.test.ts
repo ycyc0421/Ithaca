@@ -810,7 +810,7 @@ describe("Ithaca M1 Full Acceptance Matrix (T01–T14 + §01 Walkthrough)", () =
   });
 
   it("T14: nested forks share root budget; cancelling one child does not wipe sibling reservations", async () => {
-    const { harness, model, store, privateSurface, mainBranch } = setupEnv({ maxTokens: 500 });
+    const { harness, model, store, privateSurface, mainBranch } = setupEnv({ maxTokens: 1000 });
     model.enqueueForBranch(mainBranch.id, assistantText("Ok"));
     await harness.submitUserMessage({ surfaceId: privateSurface.id, text: "Start" });
     const anchor = harness.anchor(mainBranch.id);
@@ -818,18 +818,18 @@ describe("Ithaca M1 Full Acceptance Matrix (T01–T14 + §01 Walkthrough)", () =
     const w1 = harness.fork(anchor.id, { goal: "Child 1" });
     const w2 = harness.fork(anchor.id, { goal: "Child 2" });
 
-    store.reserveBudget(w1.id, 200);
-    store.reserveBudget(w2.id, 200);
-    // Combined reserved (400) + used (~10) + 150 > 500 -> BudgetExceededError!
-    assert.throws(() => store.reserveBudget(w2.id, 150), BudgetExceededError);
+    store.reserveBudget(w1.id, 400);
+    store.reserveBudget(w2.id, 400);
+    // Combined reserved (800) + used (~10) + 300 > 1000 -> BudgetExceededError!
+    assert.throws(() => store.reserveBudget(w2.id, 300), BudgetExceededError);
 
-    // Cancelling w1 releases ONLY w1's 200, preserving w2's 200 on mainBranch & identity!
+    // Cancelling w1 releases ONLY w1's 400, preserving w2's 400 on mainBranch & identity!
     harness.cancel(w1.id, "Cancel child 1");
-    assert.equal(store.getBranch(mainBranch.id)!.budgetReservedTokens, 200);
-    assert.equal(store.getBranch(w2.id)!.budgetReservedTokens, 200);
-    // Now 150 fits cleanly (200 + 150 <= 500)!
-    store.reserveBudget(w2.id, 150);
-    assert.equal(store.getBranch(mainBranch.id)!.budgetReservedTokens, 350);
+    assert.equal(store.getBranch(mainBranch.id)!.budgetReservedTokens, 400);
+    assert.equal(store.getBranch(w2.id)!.budgetReservedTokens, 400);
+    // Now 300 fits cleanly (400 + 300 <= 1000)!
+    store.reserveBudget(w2.id, 300);
+    assert.equal(store.getBranch(mainBranch.id)!.budgetReservedTokens, 700);
   });
 
   it("Weak-model harness_driven mode hides fork from Main AND offline PiAiModelDriver works E2E via fauxProvider", async () => {

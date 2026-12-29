@@ -194,6 +194,19 @@ test("T11 tool authorization rechecks live revocations, path boundaries, shell p
       assert.equal(trap(tool, { path }), "block");
     }
   }
+  for (const tool of ["ls", "find", "grep"]) {
+    assert.equal(trap(tool, { path: "src" }), "allow");
+    assert.equal(trap(tool, {}), "block"); // root "." is outside fs.read.roots ["src", "/repo"]
+    assert.equal(trap(tool, { path: "src/secrets" }), "block");
+    assert.equal(trap(tool, { path: "../outside" }), "block");
+  }
+  const rootRead = snapshot();
+  rootRead.identity.defaultCapabilities = [{ kind: "fs.read", roots: ["."], deny: [".private"] }];
+  rootRead.branch.capabilities = [{ kind: "fs.read", roots: ["."], deny: [".private"] }];
+  for (const tool of ["ls", "find", "grep"]) {
+    assert.equal(policy.authorizeToolCall({ ...rootRead, toolName: tool, arguments: {} }).kind, "allow");
+    assert.equal(policy.authorizeToolCall({ ...rootRead, toolName: tool, arguments: { path: ".private" } }).kind, "block");
+  }
   assert.equal(trap("read", { path: "/repo/ok" }), "allow");
   assert.equal(trap("bash", { command: "git status" }), "allow");
   assert.equal(trap("bash", { command: "git status && cat .env" }), "block");

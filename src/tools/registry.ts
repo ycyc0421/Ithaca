@@ -26,7 +26,7 @@ export class DefaultToolRegistry implements ToolRegistry {
     if (role === "main" || role === "work") {
       names = [];
       const kinds = new Set(capabilities.map(cap => cap.kind));
-      if (kinds.has("fs.read")) names.push("read");
+      if (kinds.has("fs.read")) names.push("read", "ls", "find", "grep");
       if (kinds.has("fs.write")) names.push("write", "edit");
       if (kinds.has("exec.bash")) names.push("bash");
       const canFork = capabilities.some(cap => cap.kind === "branch.fork" && cap.maxDepth > 0);

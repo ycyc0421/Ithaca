@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import {
-  existsSync, mkdtempSync, readdirSync, readFileSync,
+  existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync,
   rmSync, statSync, symlinkSync, writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -258,22 +258,119 @@ describe("role-scoped tools", () => {
     function names(role: BranchRole, caps = capabilities, forkMode: "harness_driven" | "model_assisted" = "harness_driven") {
       return registry.getToolsForBranch({ role, capabilities: caps, forkMode, depth: 0 }).map(t => t.name);
     }
-    assert.deepEqual(names("main"), ["read", "write", "edit"]);
-    assert.deepEqual(names("main", capabilities, "model_assisted"), ["read", "write", "edit", "fork"]);
+    assert.deepEqual(names("main"), ["read", "ls", "find", "grep", "write", "edit"]);
+    assert.deepEqual(names("main", capabilities, "model_assisted"), ["read", "ls", "find", "grep", "write", "edit", "fork"]);
     assert.deepEqual(names("main", [{ kind: "branch.fork", allowedRoles: ["work"], maxDepth: 0 }], "model_assisted"), []);
-    assert.deepEqual(names("work"), ["read", "write", "edit", "fork"]);
+    assert.deepEqual(names("work"), ["read", "ls", "find", "grep", "write", "edit", "fork"]);
     assert.deepEqual(names("work", [{ kind: "exec.bash", network: false }]), ["bash"]);
     assert.deepEqual(names("distill"), ["emit_digest", "inspect_artifact"]);
     assert.deepEqual(names("compact"), ["emit_compact"]);
     assert.deepEqual(names("recall"), ["search_history", "read_card", "inspect_artifact"]);
     assert.deepEqual(names("audit"), ["inspect_artifact", "read_card"]);
     assert.equal(registry.getDefinition("unknown"), null);
-    for (const name of ["read", "inspect_artifact", "read_card", "search_history"]) {
+    for (const name of ["read", "ls", "find", "grep", "inspect_artifact", "read_card", "search_history"]) {
       assert.equal(registry.getDefinition(name)!.replaySafe, true);
     }
     for (const name of ["write", "edit", "bash", "fork", "emit_digest", "emit_compact"]) {
       assert.equal(registry.getDefinition(name)!.replaySafe, false);
     }
+  });
+
+  it("ls, find and grep reflect CoW staged overlay edits, enforce deny/T11 revocations, and avoid overlay bloat", async () => {
+    const ctx = runtime();
+    ctx.identity.config.inlineReadMaxBytes = 4096;
+    ctx.identity.defaultCapabilities = [
+      { kind: "fs.read", roots: ["."], deny: [".private", "**/.env", "**/.env.*"] },
+      { kind: "fs.write", roots: ["."], mode: "stage_patch" },
+    ];
+    ctx.branch.capabilities = [...ctx.identity.defaultCapabilities];
+
+    const root = ctx.workspace.rootDir;
+    mkdirSync(join(root, "src"), { recursive: true });
+    mkdirSync(join(root, ".private"), { recursive: true });
+    mkdirSync(join(root, "secrets"), { recursive: true });
+    mkdirSync(join(root, "node_modules/pkg"), { recursive: true });
+    writeFileSync(join(root, "src/app.ts"), "export const TOKEN = 'old_value';\n");
+    writeFileSync(join(root, "src/notes.txt"), "hello world\n");
+    writeFileSync(join(root, "src/bin.dat"), Buffer.from([0x00, 0x01, 0x02, 0x6f, 0x6c, 0x64]));
+    writeFileSync(join(root, ".env"), "SECRET_KEY=top_secret_env\n");
+    writeFileSync(join(root, ".private/draft.md"), "SECRET_KEY=top_secret_private\n");
+    writeFileSync(join(root, "secrets/key.txt"), "SECRET_KEY=top_secret_revoked\n");
+    writeFileSync(join(root, "node_modules/pkg/index.js"), "old_value in deps\n");
+    // Symlink cycle & external symlink escape must be skipped safely without looping or leaking.
+    symlinkSync("..", join(root, "src/loop"));
+    const outside = directory();
+    writeFileSync(join(outside, "leak.txt"), "old_value outside\n");
+    symlinkSync(join(outside, "leak.txt"), join(root, "src/escape.txt"));
+
+    // Stage a new file in a staged-only directory + edit an existing file in CoW overlay!
+    await registry.getDefinition("write")!.execute(
+      { path: "virtualdir/feature.ts", content: "export const MAGIC = 'staged_only_value';\n" },
+      ctx,
+    );
+    await registry.getDefinition("edit")!.execute(
+      { path: "src/app.ts", oldText: "old_value", newText: "new_staged_value" },
+      ctx,
+    );
+    const overlayKeysBefore = Object.keys(ctx.workspace.getOverlay()).sort();
+
+    // Live T11 revocation on secrets/**
+    ctx.identity.revokedScopes = ["path:secrets/**"];
+
+    const ls = registry.getDefinition("ls")!;
+    const find = registry.getDefinition("find")!;
+    const grep = registry.getDefinition("grep")!;
+
+    // 1. ls shows real + virtual staged dirs/files, hides denied/revoked paths even with showHidden: true
+    const rootLs = await ls.execute({ showHidden: true }, ctx);
+    assert.equal(rootLs.isError, false);
+    assert.match(rootLs.text, /src\//);
+    assert.match(rootLs.text, /virtualdir\/ \[staged\]/);
+    assert.doesNotMatch(rootLs.text, /\.private/);
+    assert.doesNotMatch(rootLs.text, /\.env/);
+    assert.doesNotMatch(rootLs.text, /secrets/);
+
+    const virtualLs = await ls.execute({ path: "virtualdir" }, ctx);
+    assert.equal(virtualLs.isError, false);
+    assert.equal(virtualLs.text, "feature.ts [staged]");
+
+    // 2. find matches staged + real .ts files, skips node_modules, denied, revoked, and symlink escapes
+    const tsFiles = await find.execute({ pattern: "*.ts" }, ctx);
+    assert.equal(tsFiles.isError, false);
+    assert.deepEqual(tsFiles.text.split("\n"), ["src/app.ts", "virtualdir/feature.ts"]);
+
+    // 3. grep sees staged edit + staged new file, never sees stale disk value, binary, deps, escape, or secrets
+    const grepStaged = await grep.execute({ pattern: "new_staged_value|staged_only_value" }, ctx);
+    assert.equal(grepStaged.isError, false);
+    assert.match(grepStaged.text, /src\/app\.ts:1: export const TOKEN = 'new_staged_value';/);
+    assert.match(grepStaged.text, /virtualdir\/feature\.ts:1: export const MAGIC = 'staged_only_value';/);
+
+    const grepOld = await grep.execute({ pattern: "old_value", literal: true }, ctx);
+    assert.equal(grepOld.isError, false);
+    assert.match(grepOld.text, /no matches/);
+
+    const grepSecrets = await grep.execute({ pattern: "SECRET_KEY" }, ctx);
+    assert.equal(grepSecrets.isError, false);
+    assert.match(grepSecrets.text, /no matches/);
+
+    // 4. grep single-file and glob filter + case-insensitive matching
+    const grepNotes = await grep.execute({ pattern: "HELLO", glob: "*.txt", ignoreCase: true }, ctx);
+    assert.equal(grepNotes.text, "src/notes.txt:1: hello world");
+
+    // 5. Scanning/grepping unmodified files MUST NOT pin extra baselines into overlay!
+    assert.deepEqual(Object.keys(ctx.workspace.getOverlay()).sort(), overlayKeysBefore);
+
+    // 6. Deletion tombstones hide deleted files from ls, find, and grep without touching disk!
+    ctx.workspace.readFile("src/notes.txt");
+    const overlayWithDelete = ctx.workspace.getOverlay();
+    overlayWithDelete["src/notes.txt"]!.deleted = true;
+    const childCtx: ToolRuntimeContext = {
+      ...ctx,
+      workspace: createWorkspaceView({ rootDir: root, mode: "virtual_overlay", overlay: overlayWithDelete }),
+    };
+    assert.doesNotMatch((await ls.execute({ path: "src" }, childCtx)).text, /notes\.txt/);
+    assert.doesNotMatch((await find.execute({ path: "src", pattern: "*.txt" }, childCtx)).text, /notes\.txt/);
+    assert.match((await grep.execute({ pattern: "hello", path: "src" }, childCtx)).text, /no matches/);
   });
 
   it("stages coding tools, slices lines and offloads large reads with both ends (T02)", async () => {
