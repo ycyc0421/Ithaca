@@ -1,6 +1,7 @@
 import { existsSync } from "node:fs";
 import { resolve } from "node:path";
 import {
+  compactionUntrustedTokens,
   eligibleCard,
   recentMemoryWindow,
   scanUncompactedUserConstraints,
@@ -1741,6 +1742,9 @@ export class DefaultIthacaHarness implements IthacaHarness {
       signal: opts?.signal,
     }, "compact");
     opts?.signal?.throwIfAborted();
+    if (message.content.some(block => block.type === "toolCall")) {
+      throw new RequestConflictError("Unexpected tool call in compaction response");
+    }
     const rawText = extractAssistantText(message);
     const parsed = parseCompactionOutput(
       rawText,
@@ -1751,7 +1755,7 @@ export class DefaultIthacaHarness implements IthacaHarness {
     const coveredSlice = cutIdx >= 0 ? ancestry.slice(0, cutIdx + 1) : ancestry;
     const taintCeiling = this.policy.unionScopes(
       ...coveredSlice.map((e) => e.secrecy),
-      branch.taint,
+      this.requireBranch(branchId).taint,
     );
 
     const view = this.memoryView(branch);
@@ -1762,15 +1766,16 @@ export class DefaultIthacaHarness implements IthacaHarness {
     const latestFacts = new Map<string, { index: number; fact: AutoFactInput }>();
     if (branch.role === "main" && parsed.memoryCandidates?.length) {
       const previousSeq = coveredSlice.find(event => event.id === plan.previousBoundary)?.seq ?? -1;
+      const untrustedTokens = compactionUntrustedTokens(authorized);
       for (const claim of parsed.memoryCandidates) {
         if (!claim || typeof claim !== "object" || !("quote" in claim)) continue;
         const { quote } = claim;
-        if (typeof quote !== "string" || quote.length < 6) continue;
+        if (typeof quote !== "string" || quote.length < 6 || quote.length > 280) continue;
         const index = authorized.findLastIndex(event => event.seq > previousSeq && event.branchId === branchId &&
           event.kind === "user" && "text" in event.payload && event.payload.text.includes(quote));
         if (index < 0) continue;
         const fact = verifyAutoFactClaim(claim, {
-          ...view, event: authorized[index]!, role: branch.role, prior: authorized.slice(0, index),
+          ...view, event: authorized[index]!, role: branch.role, prior: authorized.slice(0, index), untrustedTokens,
         });
         if (fact && index > (latestFacts.get(fact.canonicalKey)?.index ?? -1)) {
           latestFacts.set(fact.canonicalKey, { index, fact });

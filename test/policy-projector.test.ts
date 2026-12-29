@@ -339,12 +339,15 @@ test("T10 and T11 reject inaccessible cards, events and checkpoint taint before 
     assert.deepEqual(output.activeCardIds, ["safe"]);
     assert.equal(output.omittedByAudienceCount, 5);
     assert.doesNotMatch(JSON.stringify(output.context), /summary data|secret|wrong audience/);
-    assert.deepEqual(output.context.messages.slice(0, -1).map(m => m.content), ["E80", "E82"]);
-    assert.match(String(output.context.messages.at(-1)?.content), /\[safe\]/);
+    assert.equal(output.context.messages[0]?.content, "E80");
+    assert.match(String(output.context.messages[1]?.content), /\[safe\]/);
+    assert.equal(output.context.messages[2]?.content, "E82");
     input.suffixInstruction = { kind: "compact", instruction: buildCompactInstruction({ prevEpoch: 0, keptEventCount: 3 }) };
     const compact = projector.projectTurn(input);
     assert.equal(compact.omittedByAudienceCount, 5);
-    assert.doesNotMatch(JSON.stringify(compact.context), /secret|wrong audience|memory_index/);
+    assert.doesNotMatch(JSON.stringify(compact.context), /secret|wrong audience/);
+    assert.deepEqual(compact.context.messages.slice(0, -1), output.context.messages);
+    assert.deepEqual(compact.checkpointCardIds, ["safe"]);
     assert.match(String(compact.context.messages.at(-1)?.content), /user event E82/);
   }
 });
@@ -512,13 +515,15 @@ test("unpinned additions, edits and live revocation preserve every byte before t
       added.title = title;
       const next = projector.projectTurn(input);
       assert.equal(next.prefixDigest, before.prefixDigest);
-      assert.deepEqual(next.context.messages.slice(0, -1), before.context.messages);
-      assert.match(String(next.context.messages.at(-1)?.content), title === "initial" ? /initial/ : /edited &lt;/);
+      assert.deepEqual(next.context.messages.slice(0, -2), before.context.messages.slice(0, -1));
+      assert.deepEqual(next.context.messages.at(-1), before.context.messages.at(-1));
+      assert.match(String(next.context.messages.at(-2)?.content), title === "initial" ? /initial/ : /edited &lt;/);
       for (const kind of ["compact", "distill"] as const) {
         const suffix = projector.projectTurn({ ...input, suffixInstruction: { kind, instruction: "Summarize" } });
-        assert.deepEqual(suffix.activeCardIds, before.activeCardIds);
+        const expected = kind === "compact" ? next : before;
+        assert.deepEqual(suffix.activeCardIds, expected.activeCardIds);
         assert.equal(suffix.prefixDigest, before.prefixDigest);
-        assert.deepEqual(suffix.context.messages.slice(0, -1), before.context.messages);
+        assert.deepEqual(suffix.context.messages.slice(0, -1), expected.context.messages);
       }
     }
     input.identity.revokedScopes = [project];
@@ -596,7 +601,7 @@ test("compact and distill append only one instruction and preserve the exact par
     input.suffixInstruction = { kind, instruction: "Return structured " + kind };
     const suffix = projector.projectTurn(input);
     assert.equal(suffix.suffixOnly, true);
-    assert.equal(suffix.toolChoice, "none");
+    assert.equal(suffix.toolChoice, kind === "distill" ? "none" : parent.toolChoice);
     assert.equal(parent.prefixDigest, suffix.prefixDigest);
     assert.equal(JSON.stringify({ ...suffix.context, messages: suffix.context.messages.slice(0, -1) }),
       JSON.stringify(parent.context));

@@ -156,9 +156,11 @@ export function buildCompactInstruction(opts: {
     'Produce a high-fidelity compaction checkpoint as a single JSON object (no markdown prose outside JSON): {"summary": string, "userIntentVerbatim": string[], "activeConstraints": string[], "keyDecisions": string[], "openQuestions": string[]}.',
   ];
   parts.push(
-    'Optional "memoryCandidates": [{"key":string,"title":string,"body":string,"scope":"personal"|"project","cues":string[],"quote":string}].',
-    "For each durable owner preference or project decision, cite a self-contained verbatim excerpt (6+ characters) from a covered user statement.",
-    "Reuse the stable key for changes and report only the latest decision. Limit key/title/body to 64/80/280 characters and cues to 12.",
+    "Respond directly without calling tools.",
+    'Optional "memoryCandidates": [{"key":string,"title":string,"scope":"personal"|"project","cues":string[],"quote":string}].',
+    "Quote a complete verbatim clause (6–280 characters) from a covered owner statement, including conditions and negations. The quote becomes the entire memory.",
+    "Use a stable dotted key (64 characters max) only for the same topic. Report only the latest durable preference or project decision.",
+    "Ground the optional title (80 characters max) and up to 12 cues in the quote. At most two cues may be plain-word translations.",
   );
   if (opts.keptSlice) {
     parts.push(compactBoundary(opts.keptSlice));

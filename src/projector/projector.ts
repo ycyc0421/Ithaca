@@ -171,12 +171,10 @@ function attachRecall(
   removed: Set<string>,
   removedById: Map<string, MemoryCardRecord>,
   visible: EventRecord[],
+  turn: EventRecord,
   stream: ReturnType<typeof replay>,
 ) {
   const { branch } = input;
-  if (branch.role !== "main" && branch.role !== "work") return [];
-  const turn = visible.findLast(event => event.branchId === branch.id && stream.userMessages.has(event.id));
-  if (!turn) return [];
   const message = stream.userMessages.get(turn.id)!;
   const query = turn.kind === "fork_context" ? (turn.payload as ForkContextPayload).goal : (turn.payload as UserEventPayload).text;
   const stale = new Map<string, number>();
@@ -237,7 +235,7 @@ export class DefaultProjector implements Projector {
     const { context } = parent;
     return {
       ...parent,
-      toolChoice: suffixInstruction && input.providerCapabilities?.supportsToolChoiceNoneInSuffix !== false
+      toolChoice: suffixInstruction?.kind === "distill" && input.providerCapabilities?.supportsToolChoiceNoneInSuffix !== false
         ? "none" : undefined,
       suffixOnly: !!suffixInstruction,
       tokenEstimate: estimateWireTokens(context),
@@ -313,10 +311,29 @@ export class DefaultProjector implements Projector {
       return false;
     });
     const stream = replay(visible, input.toolInvocationsByAssistantEvent);
+    const activeCardIds = new Set(memory.ids);
+    let recalledCardIds: string[] = [];
+    if (input.suffixInstruction?.kind !== "distill") {
+      const turn = visible.findLast(event => event.branchId === branch.id && stream.userMessages.has(event.id));
+      const transient = explicit.filter(card => !card.pinned &&
+        (!card.evidenceRefs.length || !card.evidenceRefs.every(id => stream.replayedIds.has(id))));
+      const index = memoryIndex(transient, budget - memory.cost);
+      if (index.header) {
+        // Keep the index fixed as assistant replies and tool results extend this turn.
+        const position = turn ? stream.messages.indexOf(stream.userMessages.get(turn.id)!)
+          : stream.messages.length - stream.trailingReceipts;
+        stream.messages.splice(position, 0, index.header);
+        for (const id of index.ids) activeCardIds.add(id);
+      }
+      if (turn && (role === "main" || role === "work")) {
+        recalledCardIds = attachRecall(input, view, cards, removed, removedById, visible, turn, stream);
+        for (const id of recalledCardIds) activeCardIds.add(id);
+      }
+    }
     if (compact) {
       // Capture dependencies from the exact snapshot shown to the compactor,
       // before any concurrent revocation can change the set of active cards.
-      const dependencies = new Set(checkpointCardIds);
+      const dependencies = new Set([...checkpointCardIds, ...activeCardIds]);
       for (const event of visible) {
         if (!stream.replayedIds.has(event.id) || !("recalledCardIds" in event.payload)) continue;
         for (const id of event.payload.recalledCardIds ?? []) dependencies.add(id);
@@ -327,18 +344,6 @@ export class DefaultProjector implements Projector {
         }
       }
       checkpointCardIds = [...dependencies];
-    }
-    const activeCardIds = memory.ids;
-    const recalledCardIds = input.suffixInstruction ? [] : attachRecall(input, view, cards, removed, removedById, visible, stream);
-    if (!input.suffixInstruction) {
-      const transient = explicit.filter(card => !card.pinned &&
-        (!card.evidenceRefs.length || !card.evidenceRefs.every(id => stream.replayedIds.has(id))));
-      const index = memoryIndex(transient, budget - memory.cost);
-      if (index.header) {
-        // Keep pending receipt notifications at the very end of the event stream.
-        stream.messages.splice(stream.messages.length - stream.trailingReceipts, 0, index.header);
-        activeCardIds.push(...index.ids);
-      }
     }
     messages.push(...stream.messages);
 
@@ -377,7 +382,7 @@ export class DefaultProjector implements Projector {
     return {
       context: { systemPrompt, tools, messages: projected },
       prefixDigest: sha256Hex(canonicalJson({ systemPrompt, tools, memoryHeader: memory.header })),
-      activeCardIds: [...new Set([...activeCardIds, ...recalledCardIds])],
+      activeCardIds: [...activeCardIds],
       recalledCardIds,
       checkpointCardIds,
       policyVersion: identity.policyVersion,

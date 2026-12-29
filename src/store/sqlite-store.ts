@@ -2,7 +2,7 @@ import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node
 import { join, resolve } from "node:path";
 import { DatabaseSync, type SQLOutputValue, type StatementSync } from "node:sqlite";
 import { threadId } from "node:worker_threads";
-import { forbiddenMemoryDomain } from "../policy/auto-memory.ts";
+import { forbiddenMemoryDomain, sharesAutoFactTopic } from "../policy/auto-memory.ts";
 import { createWorkspaceView } from "../workspace/index.ts";
 import { canonicalJson, estimateTokens, newId, requestFingerprint, sha256Hex } from "../contracts/ids.ts";
 import {
@@ -1811,17 +1811,6 @@ export class SqliteIthacaStore implements IthacaStore {
         (active && active.id !== previous.id))) {
       throw new RequestConflictError("Invalid auto-fact supersession");
     }
-    // An old compact callback or a retried user event must never revive a forgotten value.
-    if (input.evidenceKind === "user_statement") {
-      const root = this.require("events", input.evidenceRefs[0]!);
-      assertOwner(identityId, root);
-      const latest = this.rows("memory_cards",
-        "identity_id = ? AND canonical_key = ? ORDER BY rowid DESC LIMIT 1", identityId, canonicalKey)[0];
-      if (latest?.evidenceKind === "user_statement" && latest.evidenceRefs[0]) {
-        const prior = this.getEvent(latest.evidenceRefs[0]);
-        if (prior && prior.seq >= root.seq) return { card: latest, changed: false };
-      }
-    }
     if (previous && previous.body === input.body && previous.title === input.title &&
         previous.canonicalKey === canonicalKey && previous.expiresAt === (input.expiresAt ?? null) &&
         canonicalJson(previous.secrecy) === canonicalJson(input.secrecy) &&
@@ -1829,6 +1818,20 @@ export class SqliteIthacaStore implements IthacaStore {
         canonicalJson(previous.cues) === canonicalJson(boundedCues(input.cues)) &&
         canonicalJson(previous.tags) === canonicalJson(input.tags ?? [])) {
       return { card: previous, changed: false };
+    }
+    // Compare evidence inside the write transaction, including late callbacks
+    // that arrive after a newer decision or a retraction.
+    if (previous || input.evidenceKind === "user_statement") {
+      const [rootId] = input.evidenceRefs;
+      if (!rootId) throw new RequestConflictError("Missing auto-fact evidence event");
+      const root = assertOwner(identityId, this.require("events", rootId));
+      const latest = previous ?? this.rows("memory_cards",
+        "identity_id = ? AND canonical_key = ? ORDER BY rowid DESC LIMIT 1", identityId, canonicalKey)[0];
+      if (latest) {
+        const prior = latest.evidenceRefs[0] && this.getEvent(latest.evidenceRefs[0]);
+        if (!prior || prior.seq >= root.seq || latest.evidenceKind !== input.evidenceKind ||
+            !sharesAutoFactTopic(latest, input)) return { card: latest, changed: false };
+      }
     }
     const card = this.insertCard({
       ...input, supersedesCardId: previous?.id, status: "active", memoryTier: "auto_fact", pinned: false,
