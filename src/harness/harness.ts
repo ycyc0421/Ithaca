@@ -81,7 +81,7 @@ export type HarnessEvent =
   | { type: "foreground_split"; surfaceId: string; workerBranchId: string; newForegroundBranchId: string }
   | { type: "assistant_stream"; branchId: string; kind: "text_delta" | "thinking_delta" | "toolcall_start"; delta?: string; toolName?: string; isForeground: boolean }
   | { type: "assistant_message"; branchId: string; eventId: string; text: string; isForeground: boolean }
-  | { type: "model_usage"; branchId: string; role: BranchRole; prefixDigest: string; inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheWriteTokens: number }
+  | { type: "model_usage"; branchId: string; role: BranchRole; prefixDigest: string; inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheWriteTokens: number; costUsd?: number }
   | { type: "turn_interrupted"; branchId: string; reason: string }
   | { type: "proposal_created"; surfaceId: string; proposalId: string; branchId: string; summary: string; itemCount: number; autoJoin: boolean }
   | { type: "proposal_held"; surfaceId: string; proposalId: string; reason: string }
@@ -269,6 +269,7 @@ export class DefaultIthacaHarness implements IthacaHarness {
   }
 
   private workPatches(branch: BranchRecord) {
+    if (branch.workspaceMode === "direct") return [];
     if (branch.workspaceMode !== "worktree_copy") return this.makeWorkspace(branch).buildPendingPatchDrafts();
     const manifest = this.store.getWorktreeManifest(branch.id);
     if (!manifest || !branch.workspaceRef || !existsSync(branch.workspaceRef)) return [];
@@ -511,7 +512,9 @@ export class DefaultIthacaHarness implements IthacaHarness {
   }
 
   async waitForBackgroundWork(): Promise<void> {
-    await Promise.allSettled([...this.activeBackgroundTasks.values(), ...this.activeCompactions.values()]);
+    while (this.activeBackgroundTasks.size || this.activeCompactions.size) {
+      await Promise.allSettled([...this.activeBackgroundTasks.values(), ...this.activeCompactions.values()]);
+    }
   }
 
   anchor(branchId: string): AnchorRecord {
@@ -679,6 +682,7 @@ export class DefaultIthacaHarness implements IthacaHarness {
             baseSha256: patch.baseSha256, baseArtifactId: null,
             stagedSha256: patch.targetSha256, stagedArtifactId: patch.stagedArtifactId,
             deleted: patch.operation === "delete",
+            binary: patch.binary, baseExecutable: patch.baseExecutable, executable: patch.executable,
           };
         }
         created = this.store.updateBranchOverlay(id, overlay);
@@ -845,13 +849,11 @@ export class DefaultIthacaHarness implements IthacaHarness {
         if (checked.has(path)) throw new RequestConflictError("Duplicate patch path");
         checked.add(path);
         commitWorkspace.checkPatchParent(path);
-        const bytes = commitWorkspace.readPatchBase(path);
-        const hash = bytes === null ? null : sha256Hex(bytes);
-        if (hash !== patch.baseSha256 && hash !== patch.targetSha256) {
+        if (commitWorkspace.inspectPatch(patch).conflict) {
           throw new RequestConflictError("has concurrent file changes");
         }
         if (patch.operation !== "delete") {
-          const content = patch.stagedArtifactId && this.store.readArtifactContent(patch.stagedArtifactId);
+          const content = patch.stagedArtifactId && this.store.readArtifactBytes(patch.stagedArtifactId);
           if (content == null || sha256Hex(content) !== patch.targetSha256) {
             throw new RequestConflictError("Invalid staged artifact");
           }
@@ -1253,7 +1255,10 @@ export class DefaultIthacaHarness implements IthacaHarness {
       }
       this.store.settleBudget(branch.id, reserved, { ...usage, turns: message ? 1 : 0 });
       if (message) {
-        this.emit({ type: "model_usage", branchId: branch.id, role, prefixDigest: projected.prefixDigest, ...usage });
+        this.emit({
+          type: "model_usage", branchId: branch.id, role, prefixDigest: projected.prefixDigest,
+          ...usage, costUsd: message.usage?.cost?.total,
+        });
       }
     }
     signal?.throwIfAborted();

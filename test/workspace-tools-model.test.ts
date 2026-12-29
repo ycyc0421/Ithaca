@@ -31,7 +31,7 @@ function memoryStore() {
     createArtifact(input) {
       const record: ArtifactRecord = {
         ...input, id: `ar_${artifacts.size}`, path: input.path ?? null, eventId: null,
-        sha256: sha256Hex(input.content), inlineText: input.content, blobPath: null,
+        sha256: sha256Hex(input.content), inlineText: Buffer.from(input.content).toString("utf8"), blobPath: null,
         byteLength: Buffer.byteLength(input.content), createdAt: 1,
       };
       artifacts.set(record.id, record);

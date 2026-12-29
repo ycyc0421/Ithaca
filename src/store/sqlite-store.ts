@@ -1474,7 +1474,7 @@ export class SqliteIthacaStore implements IthacaStore {
       const byteLength = Buffer.byteLength(content);
       const sha256 = sha256Hex(content);
       let blobPath: string | null = null;
-      if (byteLength > (config.artifactInlineMaxBytes ?? 32768)) {
+      if (typeof content !== "string" || content.includes("\0") || byteLength > (config.artifactInlineMaxBytes ?? 32768)) {
         const dir = resolve(this.blobDir ?? config.blobDir);
         mkdirSync(dir, { recursive: true });
         blobPath = join(dir, `${sha256}.blob`);
@@ -1493,7 +1493,7 @@ export class SqliteIthacaStore implements IthacaStore {
         event_id: input.eventId,
         kind: input.kind,
         path: input.path,
-        inline_text: blobPath ? null : content,
+        inline_text: !blobPath && typeof content === "string" ? content : null,
         blob_path: blobPath,
         byte_length: byteLength,
         sha256,
@@ -1505,10 +1505,17 @@ export class SqliteIthacaStore implements IthacaStore {
     });
   }
 
-  readArtifactContent(id: string) {
+  readArtifactBytes(id: string) {
     const artifact = this.getArtifact(id);
     if (!artifact) return null;
-    return artifact.blobPath ? readFileSync(artifact.blobPath, "utf8") : artifact.inlineText;
+    const bytes = artifact.blobPath ? readFileSync(artifact.blobPath)
+      : artifact.inlineText === null ? null : Buffer.from(artifact.inlineText, "utf8");
+    if (bytes && sha256Hex(bytes) !== artifact.sha256) throw new Error("Artifact hash mismatch: " + id);
+    return bytes;
+  }
+
+  readArtifactContent(id: string) {
+    return this.readArtifactBytes(id)?.toString("utf8") ?? null;
   }
 
   createProposal(input: CreateProposalInput) {
@@ -1722,11 +1729,10 @@ export class SqliteIthacaStore implements IthacaStore {
 
   private inspectPatch(rootDir: string, patch: ProposalPatchDraft): PatchResult | undefined {
     const workspace = createWorkspaceView({ mode: "direct", rootDir });
-    const bytes = workspace.readPatchBase(patch.relativePath);
-    const hash = bytes === null ? null : sha256Hex(bytes);
+    const { hash, satisfied, conflict } = workspace.inspectPatch(patch);
     const hashes = { beforeSha256: hash, afterSha256: hash };
-    if (hash === patch.targetSha256) return { ...hashes, outcome: "already_satisfied" };
-    if (hash === patch.baseSha256) return undefined;
+    if (satisfied) return { ...hashes, outcome: "already_satisfied" };
+    if (!conflict) return undefined;
     return { ...hashes, outcome: "conflict", errorText: "File changed on disk since baseline" };
   }
 
