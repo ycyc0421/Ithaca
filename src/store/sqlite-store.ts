@@ -2035,6 +2035,7 @@ export class SqliteIthacaStore implements IthacaStore {
         ...options,
         nowMs: Date.now(),
         removedCardIds: removed.map(card => card.id),
+        removedCards: removed,
         identity,
         surface,
         branch,

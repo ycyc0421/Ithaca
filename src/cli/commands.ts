@@ -490,6 +490,9 @@ export async function executeSlashCommand(
       if (matches.length > 1) return { output: "Multiple matching memories. Use a short ID from /memory." };
       const card = matches[0];
       if (!card || !harness.forgetMemoryCard(surface.id, card.id)) return { output: "No matching memory." };
+      if (state.config?.memoryNotices === false) {
+        return { output: ansi.gray(`· forgotten: ${card.title} (${shortId(card.id)})`) };
+      }
       return {};
     }
     case "memory":

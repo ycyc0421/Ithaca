@@ -41,15 +41,23 @@ export interface RecallView {
   unsandboxedExec?: boolean;
 }
 
-export function eligibleCard(card: MemoryCardRecord, view: RecallView): boolean {
-  return card.identityId === view.identityId && card.status === "active" &&
+export function isCardIfcAllowed(card: MemoryCardRecord, view: RecallView): boolean {
+  return card.identityId === view.identityId &&
     matchesAudience(card.audienceId, view.surface) &&
     view.policy.canFlow(card.secrecy, view.clearance, view.revokedScopes) &&
-    (card.workspaceKey == null || card.workspaceKey === view.workspaceKey) &&
-    (card.expiresAt == null || card.expiresAt > view.nowMs) &&
-    Object.entries(card.validUnder).every(([key, value]) => view.workspaceBaseline?.[key] === value) &&
     !(view.unsandboxedExec && (card.scope === "personal" || card.audienceId === "private" ||
       [card.audienceId, ...card.secrecy, ...card.tags].some(tag => /^(audience:private|audience:dm:|private:)/.test(tag))));
+}
+
+export function eligibleCard(card: MemoryCardRecord, view: RecallView): boolean {
+  const validBaseline = card.memoryTier === "auto_fact"
+    ? Object.entries(card.validUnder).every(([key, value]) => view.workspaceBaseline?.[key] === value)
+    : view.policy.isCardValidUnder(card, view.workspaceBaseline).valid;
+  return card.status === "active" &&
+    isCardIfcAllowed(card, view) &&
+    (card.workspaceKey == null || card.workspaceKey === view.workspaceKey) &&
+    (card.expiresAt == null || card.expiresAt > view.nowMs) &&
+    validBaseline;
 }
 
 export function escapeMemory(text: string): string {

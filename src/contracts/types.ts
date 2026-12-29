@@ -594,6 +594,7 @@ export interface BranchProjectionInput {
   workspaceKey?: string;
   workspaceBaseline?: Record<string, string>;
   removedCardIds?: string[];
+  removedCards?: MemoryCardRecord[];
   identity: IdentityRecord;
   surface: SurfaceRecord;
   branch: BranchRecord;

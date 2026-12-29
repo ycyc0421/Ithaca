@@ -17,7 +17,7 @@ import type {
   UserEventPayload,
 } from "../contracts/types.ts";
 import { detectAutoFactRetraction } from "../policy/auto-memory.ts";
-import { eligibleCard, escapeMemory, selectPassiveRecallCards, type RecallView } from "../policy/passive-recall.ts";
+import { eligibleCard, escapeMemory, isCardIfcAllowed, selectPassiveRecallCards, type RecallView } from "../policy/passive-recall.ts";
 import { resolveCompactBoundary } from "../harness/compaction.ts";
 
 function user(content: string, timestamp = 0): UserMessage {
@@ -170,6 +170,7 @@ function attachRecall(
   view: RecallView,
   cards: MemoryCardRecord[],
   removed: Set<string>,
+  removedById: Map<string, MemoryCardRecord>,
   visible: EventRecord[],
   stream: ReturnType<typeof replay>,
 ) {
@@ -179,24 +180,43 @@ function attachRecall(
   if (!turn) return [];
   const message = stream.userMessages.get(turn.id)!;
   const query = turn.kind === "fork_context" ? (turn.payload as ForkContextPayload).goal : (turn.payload as UserEventPayload).text;
-  const prior = input.ancestryEvents.slice(0, input.ancestryEvents.indexOf(turn))
+  const turnIdx = input.ancestryEvents.indexOf(turn);
+  const prior = input.ancestryEvents.slice(0, turnIdx)
     .filter(event => view.policy.canFlow(event.secrecy, view.clearance, view.revokedScopes));
-  const reversal = detectAutoFactRetraction({ ...view, event: turn, role: branch.role, prior }, cards);
+  const afterEventIds = new Set(input.ancestryEvents.slice(turnIdx).map(event => event.id));
+  const reversal = detectAutoFactRetraction({ ...view, event: turn, role: branch.role, prior, afterEventIds }, cards);
 
   const stale = new Map<string, number>();
+  const assistantNumberAfterEvent = new Map<string, number>();
   let assistantNumber = 0;
+  let pendingEventIds: string[] = [];
   let turnCardIds: string[] | undefined;
   for (const event of visible) {
-    if (event.kind !== "assistant" || !stream.replayedIds.has(event.id)) continue;
+    if (event.kind !== "assistant") {
+      if (stream.replayedIds.has(event.id)) pendingEventIds.push(event.id);
+      continue;
+    }
+    if (!stream.replayedIds.has(event.id)) continue;
     assistantNumber++;
+    for (const id of pendingEventIds) assistantNumberAfterEvent.set(id, assistantNumber);
+    pendingEventIds = [];
     const { recalledCardIds } = event.payload as AssistantEventPayload;
     if (event.seq > turn.seq && event.branchId === branch.id) turnCardIds ??= recalledCardIds;
     for (const id of recalledCardIds ?? []) if (removed.has(id)) stale.set(id, assistantNumber);
   }
+  for (const rc of removedById.values()) {
+    if (stale.has(rc.id)) continue;
+    const hitRef = rc.evidenceRefs.find(ref => ref !== turn.id && stream.replayedIds.has(ref));
+    if (hitRef) stale.set(rc.id, assistantNumberAfterEvent.get(hitRef) ?? 0);
+  }
   const overrides = [...stale].reverse().map(([id, number]) => {
-    const next = cards.find(card => card.supersedesCardId === id);
+    const rc = removedById.get(id);
+    const next = cards.find(card =>
+      card.supersedesCardId === id ||
+      (rc?.canonicalKey != null && card.canonicalKey === rc.canonicalKey));
     const tag = next ? "supersedes" : "memory_retraction";
-    return '<' + tag + ' id="' + escapeMemory(id) + '" assistant="' + number + '">Disregard earlier preference.</' + tag + '>';
+    const detail = rc ? " (" + escapeMemory(rc.title + " — " + rc.body) + ")" : "";
+    return '<' + tag + ' id="' + escapeMemory(id) + '" assistant="' + number + '">Disregard earlier preference' + detail + ".</" + tag + ">";
   });
   const { selected, text } = selectPassiveRecallCards({
     ...view, query, cards, replayedIds: stream.replayedIds, overrides, turnCardIds,
@@ -245,15 +265,23 @@ export class DefaultProjector implements Projector {
       unsandboxedExec: role === "work" && branch.capabilities.some(cap => cap.kind === "exec.bash"),
     };
     const removed = new Set(input.removedCardIds);
-    for (const card of input.cards) {
-      if (card.status === "revoked" || card.status === "superseded") removed.add(card.id);
+    const removedById = new Map<string, MemoryCardRecord>();
+    for (const card of [...(input.removedCards ?? []), ...input.cards]) {
+      if (card.status === "revoked" || card.status === "superseded") {
+        removed.add(card.id);
+        if (isCardIfcAllowed(card, view) && (card.workspaceKey == null || card.workspaceKey === view.workspaceKey)) {
+          removedById.set(card.id, card);
+        }
+      }
     }
     let omittedByAudienceCount = 0;
     const cards = input.cards.filter(card => {
       if (card.status !== "active") return false;
-      if (eligibleCard(card, view)) return true;
-      omittedByAudienceCount++;
-      return false;
+      if (!isCardIfcAllowed(card, view)) {
+        omittedByAudienceCount++;
+        return false;
+      }
+      return eligibleCard(card, view);
     });
     const explicit = cards.filter(card => card.memoryTier !== "auto_fact");
     const budget = identity.config.zone0MemoryBudgetTokens;
@@ -309,7 +337,7 @@ export class DefaultProjector implements Projector {
       checkpointCardIds = [...dependencies];
     }
     const activeCardIds = memory.ids;
-    const recalledCardIds = input.suffixInstruction ? [] : attachRecall(input, view, cards, removed, visible, stream);
+    const recalledCardIds = input.suffixInstruction ? [] : attachRecall(input, view, cards, removed, removedById, visible, stream);
     if (!input.suffixInstruction) {
       const transient = explicit.filter(card => !card.pinned &&
         (!card.evidenceRefs.length || !card.evidenceRefs.every(id => stream.replayedIds.has(id))));
@@ -336,9 +364,23 @@ export class DefaultProjector implements Projector {
     const projected = forTargetModel(messages, input.targetModel);
     if (input.suffixInstruction) {
       const { kind, instruction } = input.suffixInstruction;
-      projected.push(user(kind === "compact"
+      let resolvedInstruction = kind === "compact"
         ? resolveCompactBoundary(instruction, input.ancestryEvents, stream.replayedIds)
-        : instruction));
+        : instruction;
+      if (kind === "compact" && instruction.includes("<compaction_boundary")) {
+        const retractedNotes: string[] = [];
+        for (const rc of removedById.values()) {
+          if (rc.memoryTier !== "auto_fact") continue;
+          const activeSame = cards.some(card => card.canonicalKey === rc.canonicalKey && card.body === rc.body);
+          if (!activeSame && rc.evidenceRefs.some(ref => stream.replayedIds.has(ref))) {
+            retractedNotes.push(`${rc.title} (${rc.body})`);
+          }
+        }
+        if (retractedNotes.length) {
+          resolvedInstruction += ` Retracted/forgotten preferences to EXCLUDE from summary, activeConstraints, keyDecisions, and userIntentVerbatim: ${JSON.stringify(retractedNotes)}.`;
+        }
+      }
+      projected.push(user(resolvedInstruction));
     }
     return {
       context: { systemPrompt, tools, messages: projected },

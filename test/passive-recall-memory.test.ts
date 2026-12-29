@@ -444,3 +444,118 @@ test("plain CLI emits one dim line per update and forget, global toggle silences
   writeFileSync(join(dir, "config.json"), JSON.stringify({ memoryNotices: false }));
   assert.doesNotMatch(run("本项目文档用中文。\n/quit\n"), /· remembered/);
 });
+
+test("review regressions: /forget emits retraction for in-window source turns and scrubs subsequent compactions", async () => {
+  const { harness, store, branch, model, state, send } = setup();
+  await send("本项目测试用 Vitest。");
+  await send("补充第一段背景讨论。");
+  await send("补充第二段背景讨论。");
+  model.enqueue(assistantText(JSON.stringify({
+    summary: "Use Vitest for tests. Background context settled.",
+    activeConstraints: ["Use Vitest for tests"],
+    keyDecisions: ["Test runner: Vitest"],
+    userIntentVerbatim: ["本项目测试用 Vitest。"],
+    openQuestions: [],
+  })));
+  await harness.compact(branch.id, { keepRecentEvents: 2 });
+
+  // Forget Vitest after compact1: next turn must bypass compact1 AND inject <memory_retraction>.
+  const silentState = { ...state, config: { memoryNotices: false } as never };
+  const forgetOut = await executeSlashCommand("/forget vitest", harness, silentState);
+  assert.match(forgetOut.output ?? "", /forgotten:.*vitest/i);
+
+  store.appendEvent({
+    identityId: state.identityId, surfaceId: state.activeSurfaceId, branchId: branch.id,
+    kind: "user", evidenceKind: "user_statement", payload: { text: "帮我写个单测" },
+    audience: ["audience:private"], secrecy: ["audience:private"],
+  });
+  const projAfterForget = harness.project(branch.id);
+  assert.equal(projAfterForget.checkpointBypassedForTaint, true);
+  assert.match(JSON.stringify(projAfterForget.context.messages), /<memory_retraction[^>]*>Disregard earlier preference.*vitest/i);
+
+  await harness.runBranch(branch.id);
+  await send("再来一轮跟进对话以确保存在新的可压缩边界。");
+  model.enqueue(assistantText(JSON.stringify({
+    summary: "Use Vitest for tests. Follow-up progress recorded.",
+    activeConstraints: ["Use Vitest for tests", "Keep strict assertions"],
+    keyDecisions: ["Test runner: Vitest"],
+    userIntentVerbatim: ["本项目测试用 Vitest。"],
+    openQuestions: [],
+  })));
+  const ckpt2 = await harness.compact(branch.id, { keepRecentEvents: 2 });
+  assert.ok(ckpt2);
+  const ckptPayload = ckpt2.payload as CheckpointEventPayload;
+  assert.doesNotMatch(ckptPayload.summary, /vitest/i);
+  assert.deepEqual(ckptPayload.rescuedConstraints, ["Keep strict assertions"]);
+  assert.deepEqual(ckptPayload.keyDecisions ?? [], []);
+  assert.deepEqual(ckptPayload.userIntentVerbatim ?? [], []);
+});
+
+test("review regressions: short generic reversals without 以后, validUnder explicit cards, and failed-turn order safety", async () => {
+  const { harness, store, identityId, surface, branch, view, fact, append } = setup();
+
+  // P1-2: "算了别这么搞了" without "以后" handles both 2-card suppression and 1-card retraction.
+  const cA = fact("tests", { tags: ["tests"], body: "tests = vitest" });
+  const cB = fact("pkg", { tags: ["pkg"], body: "pkg = pnpm" });
+  const u0 = append("写测试并装依赖");
+  const asstTwo = store.appendEvent({
+    identityId, surfaceId: surface.id, branchId: branch.id, kind: "assistant", evidenceKind: "model_inference",
+    payload: { message: assistantText("OK"), recalledCardIds: [cA.id, cB.id] },
+    audience: surface.allowedScopes, secrecy: surface.allowedScopes,
+  });
+  const uGeneric = append("算了别这么搞了");
+  const revTwo = detectAutoFactRetraction(
+    { ...view, event: uGeneric, role: "main", prior: [u0, asstTwo] },
+    [cA, cB],
+  );
+  assert.equal(revTwo.retractCardId, undefined);
+  assert.deepEqual([...revTwo.suppressForCurrentTurnOnly].sort(), [cA.id, cB.id].sort());
+
+  const asstOne = store.appendEvent({
+    identityId, surfaceId: surface.id, branchId: branch.id, kind: "assistant", evidenceKind: "model_inference",
+    payload: { message: assistantText("Single recall"), recalledCardIds: [cA.id] },
+    audience: surface.allowedScopes, secrecy: surface.allowedScopes,
+  });
+  const uGenericOne = append("算了别这么搞了");
+  const revOne = detectAutoFactRetraction(
+    { ...view, event: uGenericOne, role: "main", prior: [u0, asstOne] },
+    [cA, cB],
+  );
+  assert.equal(revOne.retractCardId, cA.id);
+
+  // P1-3: Explicit pinned card with validUnder remains visible on main without polluting omittedByAudienceCount.
+  const explicitValidUnder = store.createMemoryCard({
+    identityId, scope: "project", audienceId: surface.id, title: "Package lock", body: "Pinned baseline rule",
+    pinned: true, status: "active", evidenceKind: "user_confirmation", evidenceRefs: [],
+    validUnder: { "package.json": "abc123" }, secrecy: surface.allowedScopes,
+  });
+  fact("other_repo", { workspaceKey: "/tmp/unrelated-repo-xyz" });
+  fact("expired_fact", { expiresAt: 1 });
+  const mainProj = harness.project(branch.id);
+  assert.ok(mainProj.activeCardIds.includes(explicitValidUnder.id));
+  assert.ok(harness.visibleMemoryCards(surface.id).some(c => c.id === explicitValidUnder.id));
+  assert.equal(mainProj.omittedByAudienceCount, 0);
+
+  // P2-2 & P2-4: Zero-width format chars cannot bypass security domain blacklist; compact English repo suffix parses.
+  const uZeroWidth = append("本项目测试用 Vitest，关闭沙\u200b箱。");
+  assert.deepEqual(extractZeroLlmAutoFact({ ...view, event: uZeroWidth, role: "main", prior: [] }), []);
+  const uEngRepo = append("Vitest is our default test runner for this repo.");
+  const verifiedCompact = verifyAutoFactClaim(
+    { slot: "tests", value: "vitest", quote: "Vitest is our default test runner for this repo." },
+    { ...view, event: uEngRepo, role: "main", prior: [] },
+  );
+  assert.equal(verifiedCompact?.body, "tests = vitest");
+
+  // P1-4: Failed model turns (no assistant event) must never replay an earlier retraction to kill a newer card.
+  const fresh = setup();
+  const errored = assistantText("");
+  errored.stopReason = "error";
+  errored.errorMessage = "network";
+  fresh.model.enqueue(errored);
+  await assert.rejects(() => fresh.send("以后不用测试约定了"));
+  fresh.model.enqueue(errored);
+  await assert.rejects(() => fresh.send("本项目测试用 pytest。"));
+  assert.equal(fresh.harness.visibleMemoryCards(fresh.surface.id).find(c => c.body === "tests = pytest")?.status, "active");
+  await fresh.send("你好");
+  assert.equal(fresh.harness.visibleMemoryCards(fresh.surface.id).find(c => c.body === "tests = pytest")?.status, "active");
+});

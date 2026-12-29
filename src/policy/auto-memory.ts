@@ -32,11 +32,11 @@ const repo = /仓库|项目|这库|这边|\b(repo|repository|project)\b/i;
 const decision = /以后|一直|所有项目|统一|一律|改用|改成|固定|从今往后|一般选|喜欢|偏好|默认|总是|习惯|\b(always|prefer|default|switch|from now on)\b/i;
 
 function normalize(text: string) {
-  return text.normalize("NFKC").toLowerCase().replace(/\s+/g, " ").trim();
+  return text.normalize("NFKC").replace(/\p{Cf}/gu, "").toLowerCase().replace(/\s+/g, " ").trim();
 }
 
 export function forbiddenMemoryDomain(text: string) {
-  return security.test(text.normalize("NFKC"));
+  return security.test(text.normalize("NFKC").replace(/\p{Cf}/gu, ""));
 }
 
 function directOwner(event: EventRecord, role: BranchRole, view: RecallView): event is EventRecord & { payload: UserEventPayload } {
@@ -92,6 +92,7 @@ export interface AutoFactContext extends RecallView {
   event: EventRecord;
   role: BranchRole;
   prior: EventRecord[];
+  afterEventIds?: Set<string>;
 }
 
 // Compile anchored, closed-vocabulary forms once. No untrusted string
@@ -120,7 +121,7 @@ function parseClause(clause: string, forCompact: boolean) {
     .replace(/ (?:in|for) this (?:repo|project|repository)$/, "");
   for (const rule of grammar) {
     const match = rule.zh.exec(zh) ?? rule.forward.exec(english) ?? rule.reverse.exec(english) ??
-      (forCompact ? rule.compact.exec(text) : null);
+      (forCompact ? rule.compact.exec(english) : null);
     const candidate = match?.[1]?.replaceAll(" ", "");
     const usePackage = rule.slot === "pkg" && (repo.test(text) || /always/.test(text));
     const value = rule.fields.values.find(option =>
@@ -176,20 +177,22 @@ export function verifyAutoFactClaim(claim: unknown, context: AutoFactContext): A
 }
 
 export function detectAutoFactRetraction(context: AutoFactContext, cards: MemoryCardRecord[]) {
-  const { event, role, prior } = context;
+  const { event, role, prior, afterEventIds } = context;
   const suppressForCurrentTurnOnly = new Set<string>();
   if (!directOwner(event, role, context)) return { suppressForCurrentTurnOnly };
   const text = normalize(event.payload.text);
   if (/别忘|不要忘|don't forget/.test(text)) return { suppressForCurrentTurnOnly };
-  if (!/忘掉|忘记|撤回|取消|不再|以后别|以后不用|别再|别用|以后不要|\b(forget|retract|stop using|no longer|don't do that)\b/.test(text)) {
+  const generic = /^(?:算了)?[,， ]*(?:以后)?(?:别|不要|不用|别再)(?:再)?(?:这么|这样|那么)(?:搞|做|配|弄)了?[。.!！]*$|^(?:forget (?:that|it)|don't do that(?: again)?)[.!]*$/.test(text);
+  if (!generic && !/忘掉|忘记|撤回|取消|不再|以后别|以后不用|别再|别用|以后不要|不要用|不用了|\b(forget|retract|stop using|no longer|don't do that)\b/.test(text)) {
     return { suppressForCurrentTurnOnly };
   }
   const { recalled, tokens } = recentMemoryWindow(prior);
-  const active = cards.filter(card => eligibleCard(card, context));
+  const active = cards.filter(card =>
+    eligibleCard(card, context) &&
+    !card.evidenceRefs.some(ref => afterEventIds?.has(ref)));
   const named = active.filter(card => [card.title, ...card.tags, ...(card.cues ?? []), card.body.split(" = ")[1]]
     .some(term => term && matchesValue(text, normalize(term))));
   const hot = active.filter(card => recalled.has(card.id));
-  const generic = /^(?:算了)?[, ]*(?:以后)?(?:别|不要|不用|别再)(?:再)?(?:这么|这样|那么)(?:搞|做|配|弄)了?[。.!]*$|^(?:forget (?:that|it)|don't do that again)[.!]*$/.test(text);
   const targets = named.length || !generic ? named : hot;
   const ambiguous = generic && !named.length && recalled.size > 1;
   const target = !ambiguous && targets.length === 1 ? targets[0] : undefined;
@@ -210,6 +213,54 @@ export function detectAutoFactRetraction(context: AutoFactContext, cards: Memory
   }
   for (const card of [...hot, ...named]) suppressForCurrentTurnOnly.add(card.id);
   return { suppressForCurrentTurnOnly };
+}
+
+export function scrubRetractedAutoFacts<
+  T extends {
+    summary: string;
+    rescuedConstraints: string[];
+    keyDecisions: string[];
+    userIntentVerbatim: string[];
+  },
+>(parsed: T, removedCards: MemoryCardRecord[], activeCards: MemoryCardRecord[]): T {
+  const activeValues = new Set(
+    activeCards
+      .filter(card => card.status === "active" && card.memoryTier === "auto_fact")
+      .map(card => `${card.canonicalKey ?? ""}|${normalize(card.body.split(" = ")[1] ?? "")}`),
+  );
+  const retiredValues = new Set<string>();
+  for (const card of removedCards) {
+    if (card.memoryTier !== "auto_fact") continue;
+    const rawVal = normalize(card.body.split(" = ")[1] ?? "");
+    if (!rawVal) continue;
+    if (activeValues.has(`${card.canonicalKey ?? ""}|${rawVal}`)) continue;
+    retiredValues.add(rawVal);
+  }
+  if (!retiredValues.size) return parsed;
+
+  const mentionsRetired = (line: string) => {
+    const norm = normalize(line);
+    for (const val of retiredValues) {
+      if (matchesValue(norm, val)) return true;
+    }
+    return false;
+  };
+
+  const keptSentences = parsed.summary
+    .split(/(?<=[。.!！;\n])\s*/)
+    .map(part => part.trim())
+    .filter(part => part.length > 0 && !mentionsRetired(part));
+  const summary = keptSentences.length > 0
+    ? keptSentences.join(" ")
+    : "Earlier retracted preferences omitted from checkpoint summary.";
+
+  return {
+    ...parsed,
+    summary,
+    rescuedConstraints: parsed.rescuedConstraints.filter(item => !mentionsRetired(item)),
+    keyDecisions: parsed.keyDecisions.filter(item => !mentionsRetired(item)),
+    userIntentVerbatim: parsed.userIntentVerbatim.filter(item => !mentionsRetired(item)),
+  };
 }
 
 export function scanUncompactedUserConstraints(events: EventRecord[], goal: string, view: RecallView) {
