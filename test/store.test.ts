@@ -392,7 +392,7 @@ test("cancellation closes every tool, releases reserves, cancels inbox and fence
   );
 });
 
-test("startup recovery handles suspended and running leases, leaving only safe calls replayable", () => {
+test("startup recovery closes interrupted groups including replay-safe calls so the next turn can start", () => {
   const path = join(tempDir(), "test.db");
   const { store, main, identity } = fixture(open(path));
   user(store, main, "root");
@@ -416,7 +416,7 @@ test("startup recovery handles suspended and running leases, leaving only safe c
   assert.deepEqual(
     closedInvocations.map((row) => [row.status, !!row.resultEventId]),
     [
-      ["interrupted", false],
+      ["interrupted", true],
       ["interrupted", true],
     ],
   );
@@ -425,7 +425,9 @@ test("startup recovery handles suspended and running leases, leaving only safe c
     "synthetic" in payload && payload.synthetic && payload.reason === "interrupted" && payload.message.isError,
   );
   assert.equal(recovered.recoverInterruptedRuns(identity.id).interruptedBranches.length, 0);
-  assert.equal(recovered.acquireRunLease(child.id).executionGeneration, input.executionGeneration + 2);
+  assert.deepEqual(recovered.listOpenToolInvocations(child.id), []);
+  recovered.createAnchor(child.id);
+  assert.equal(group(recovered, child).input.executionGeneration, input.executionGeneration + 2);
 });
 
 test("split carries mandatory and selected events in order, partitions inbox and isolates live worker", () => {

@@ -1,6 +1,8 @@
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { DatabaseSync, type SQLOutputValue } from "node:sqlite";
+import { DatabaseSync, type SQLOutputValue, type StatementSync } from "node:sqlite";
+import { threadId } from "node:worker_threads";
+import { createWorkspaceView } from "../workspace/index.ts";
 import { estimateTokens, newId, requestFingerprint, sha256Hex } from "../contracts/ids.ts";
 import {
   AnchorBoundaryError,
@@ -22,6 +24,7 @@ import {
   type EnqueueInboxInput,
   type IthacaStore,
   type OpenToolGroupInput,
+  type PatchApplicator,
   type SplitForegroundInput,
   type SplitForegroundResult,
 } from "../contracts/interfaces.ts";
@@ -43,6 +46,8 @@ import type {
   InboxItemRecord,
   JoinRequest,
   MemoryCardRecord,
+  ProposalItem,
+  ProposalPatchDraft,
   ProposalRecord,
   ReceiptItemOutcome,
   ReceiptNotePayload,
@@ -57,6 +62,65 @@ import { buildInitPragmas, SCHEMA_DDL, SCHEMA_VERSION } from "./schema.ts";
 type StoreOptions = { blobDir?: string; durability?: "normal" | "full" };
 type Binding = string | number | boolean | null | undefined;
 type Fencing = AppendEventInput["fencing"];
+type JoinOptions = NonNullable<Parameters<IthacaStore["joinProposal"]>[1]>;
+type PatchResult = ReturnType<PatchApplicator["applyPatch"]>;
+
+// Stored once on the first applying patch. Each patch's immutable draft holds
+// its base and target hashes. The original selections preserve edits and IFC.
+interface JoinIntent {
+  requestId: string;
+  fingerprint: string;
+  receiptId: string;
+  targetBranchId: string;
+  targetWorkspaceRoot: string | null;
+  policyVersion: number;
+  selections: JoinRequest["selections"];
+  decisions: ReceiptItemOutcome[];
+  owner: string;
+}
+
+type StoredItem = ProposalItem & { joinIntent?: JoinIntent };
+
+function pendingJoin(proposal: ProposalRecord) {
+  return (proposal.items as StoredItem[]).find(item => item.joinIntent)?.joinIntent;
+}
+
+function removeResolvedPatches(overlay: WorkspaceOverlayMap, patches: ProposalPatchDraft[]) {
+  let changed = false;
+  for (const patch of patches) {
+    const entry = overlay[patch.relativePath];
+    if (
+      entry && entry.baseSha256 === patch.baseSha256 &&
+      entry.stagedArtifactId === patch.stagedArtifactId && entry.stagedSha256 === patch.targetSha256 &&
+      entry.deleted === (patch.operation === "delete")
+    ) {
+      delete overlay[patch.relativePath];
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+// SQLite has no lease expiry column. Record the local process and a unique
+// lifetime token so closing one connection doesn't invalidate another's work.
+const localOwners = new Set<string>();
+
+function newOwner() {
+  return `${process.pid}:${threadId}:${newId("rn")}`;
+}
+
+function ownerAlive(owner: string) {
+  const [pid, thread] = owner.split(":").map(Number);
+  if (pid === process.pid) return thread !== threadId || localOwners.has(owner);
+  if (!pid || !Number.isSafeInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code !== "ESRCH";
+  }
+}
+
 type Tables = {
   identities: IdentityRecord;
   surfaces: SurfaceRecord;
@@ -146,7 +210,6 @@ function eventText(payload: EventPayload): string {
   }
   if ("note" in payload) return payload.note;
   if ("summary" in payload) return payload.summary;
-  if ("acceptedSummary" in payload && payload.acceptedSummary) return payload.acceptedSummary;
   if ("goal" in payload) return payload.goal;
   return JSON.stringify(payload);
 }
@@ -158,6 +221,8 @@ export function openSqliteStore(dbPath: string, opts?: StoreOptions): SqliteItha
 export class SqliteIthacaStore implements IthacaStore {
   private readonly db: DatabaseSync;
   private readonly blobDir?: string;
+  private readonly owner = newOwner();
+  private refLookup?: StatementSync;
 
   constructor(dbPath: string, opts: StoreOptions = {}) {
     this.db = new DatabaseSync(dbPath);
@@ -172,6 +237,7 @@ export class SqliteIthacaStore implements IthacaStore {
           throw new IthacaError("SCHEMA_VERSION", `Unsupported schema version ${version?.value}`);
         }
       });
+      localOwners.add(this.owner);
     } catch (error) {
       this.db.close();
       throw error;
@@ -180,6 +246,7 @@ export class SqliteIthacaStore implements IthacaStore {
 
   close() {
     this.db.close();
+    localOwners.delete(this.owner);
   }
 
   private withImmediateTx<T>(fn: () => T): T {
@@ -249,7 +316,7 @@ export class SqliteIthacaStore implements IthacaStore {
   private checkRefs(identityId: string, refs: string[]) {
     // Evidence can also contain external references. Check any local records it names.
     if (!refs.length) return;
-    const lookup = this.db.prepare(`
+    this.refLookup ??= this.db.prepare(`
         SELECT identity_id FROM events WHERE id = :id
         UNION ALL SELECT identity_id FROM artifacts WHERE id = :id
         UNION ALL SELECT identity_id FROM memory_cards WHERE id = :id
@@ -260,7 +327,7 @@ export class SqliteIthacaStore implements IthacaStore {
         UNION ALL SELECT identity_id FROM branches WHERE id = :id
       `);
     for (const id of refs) {
-      const row = lookup.get({ ":id": id });
+      const row = this.refLookup.get({ ":id": id });
       if (row) assertOwner(identityId, { id, identityId: String(row.identity_id) });
     }
   }
@@ -447,10 +514,10 @@ export class SqliteIthacaStore implements IthacaStore {
   acquireRunLease(branchId: string) {
     return this.withImmediateTx(() => {
       const current = this.require("branches", branchId);
-      if (current.lifecycleStatus !== "active" || current.runStatus === "running") {
-        throw new RequestConflictError(`Branch ${branchId} is inactive or already running`);
+      if (current.lifecycleStatus !== "active" || !["idle", "interrupted"].includes(current.runStatus)) {
+        throw new RequestConflictError(`Cannot acquire lease on ${current.lifecycleStatus} ${current.runStatus} branch ${branchId}`);
       }
-      const runId = newId("rn");
+      const runId = `${newId("rn")}:${this.owner}`;
       this.run(
         `UPDATE branches SET attempt_no = attempt_no + 1, execution_generation = execution_generation + 1,
         active_run_id = ?, run_status = 'running', updated_at = ? WHERE id = ?`,
@@ -544,12 +611,24 @@ export class SqliteIthacaStore implements IthacaStore {
   }
 
   recoverInterruptedRuns(identityId: string) {
+    this.reconcileJoins(identityId);
     return this.withImmediateTx(() => {
       const branches = this.rows(
         "branches",
-        "identity_id = ? AND run_status IN ('running', 'suspended') ORDER BY depth DESC",
+        `identity_id = ? AND (run_status IN ('running', 'suspended') OR
+          (run_status = 'interrupted' AND EXISTS (
+            SELECT 1 FROM tool_invocations WHERE branch_id = branches.id AND result_event_id IS NULL
+          ))) ORDER BY depth DESC`,
         identityId,
-      );
+      ).filter(branch => {
+        const owner = branch.activeRunId?.split(":").slice(1).join(":");
+        // An explicit recover on the owning connection can abandon its own
+        // suspended tool group. Startup on another connection cannot.
+        if (owner === this.owner && branch.runStatus === "suspended") {
+          return this.listOpenToolInvocations(branch.id).length > 0;
+        }
+        return !owner || !ownerAlive(owner);
+      });
       const closedInvocations = branches.flatMap((branch) => this.stopRun(branch, "interrupted"));
       return {
         interruptedBranches: branches.map((branch) => this.require("branches", branch.id)),
@@ -560,14 +639,8 @@ export class SqliteIthacaStore implements IthacaStore {
 
   private stopRun(branch: BranchRecord, status: "cancelled" | "interrupted", reason?: string) {
     const closed = this.listOpenToolInvocations(branch.id).map((invocation) => {
-      if (status === "interrupted" && invocation.replaySafe) {
-        this.run(
-          "UPDATE tool_invocations SET status = 'interrupted', updated_at = ? WHERE id = ?",
-          Date.now(),
-          invocation.id,
-        );
-        return this.require("tool_invocations", invocation.id);
-      }
+      // The normal next turn has no replay executor. Every call needs a
+      // terminal result before the group can cross an anchor/inbox boundary.
       const assistant = this.require("events", invocation.assistantEventId);
       return this.finishInvocation(invocation, {
         invocationId: invocation.id,
@@ -618,7 +691,7 @@ export class SqliteIthacaStore implements IthacaStore {
         throw new AnchorBoundaryError(`Branch ${branchId} requires a non-empty head and closed tool group`);
       }
       const id = newId("an");
-      const cards = this.listMemoryCards(branch.identityId, { status: ["active"] });
+      const cards = this.branchCards(branch, this.listMemoryCards(branch.identityId, { status: ["active"] }));
       this.insert("anchors", {
         id,
         identity_id: branch.identityId,
@@ -897,6 +970,23 @@ export class SqliteIthacaStore implements IthacaStore {
     return { invocation: this.require("tool_invocations", invocation.id), resultEvent, groupClosed };
   }
 
+  private inheritedOverlay(anchor: AnchorRecord) {
+    const overlay = { ...anchor.overlaySnapshot };
+    if (!Object.values(overlay).some(entry => entry.stagedArtifactId || entry.deleted)) return overlay;
+    // Anchors are immutable. A decision made after the anchor was created
+    // retires that exact staged revision, including one proposed by a child.
+    const rows = this.db.prepare(`
+      SELECT json_extract(item.value, '$.patchDraft') AS draft
+      FROM proposals p, json_each(p.items_json) item
+      WHERE (p.branch_id = ? OR p.branch_id IN (SELECT id FROM branches WHERE parent_branch_id = ?))
+        AND json_extract(item.value, '$.kind') = 'patch'
+        AND json_extract(item.value, '$.decision') IN ('accepted', 'already_satisfied', 'rejected')
+        AND json_extract(item.value, '$.patchDraft') IS NOT NULL
+    `).all(anchor.branchId, anchor.branchId);
+    removeResolvedPatches(overlay, rows.map(row => JSON.parse(String(row.draft))));
+    return overlay;
+  }
+
   forkFromAnchor(input: CreateBranchFromAnchorInput) {
     return this.withImmediateTx(() => {
       const { identityId, surfaceId } = input;
@@ -912,7 +1002,7 @@ export class SqliteIthacaStore implements IthacaStore {
         originAnchorId: anchor.id,
         depth: parent.depth + 1,
         workspaceRef: input.workspaceRef === undefined ? parent.workspaceRef : input.workspaceRef,
-        overlay: input.declassifiedStart ? {} : { ...anchor.overlaySnapshot },
+        overlay: input.declassifiedStart ? {} : this.inheritedOverlay(anchor),
         headEventId: input.declassifiedStart ? null : anchor.eventId,
         activeCheckpointEventId: input.declassifiedStart ? null : anchor.checkpointEventId,
       });
@@ -968,7 +1058,7 @@ export class SqliteIthacaStore implements IthacaStore {
         originAnchorId: anchor.id,
         headEventId: anchor.eventId,
         activeCheckpointEventId: anchor.checkpointEventId,
-        overlay: { ...anchor.overlaySnapshot },
+        overlay: this.inheritedOverlay(anchor),
         capabilities: anchor.capabilitiesSnapshot,
         workspaceMode: old.workspaceMode,
         workspaceRef: old.workspaceRef,
@@ -1003,6 +1093,7 @@ export class SqliteIthacaStore implements IthacaStore {
         const origPayload = event.kind === "carry" ? (event.payload as CarryEventPayload) : null;
         const payload: CarryEventPayload = {
           text: eventText(event.payload),
+          ...("appliedPatchPaths" in event.payload ? { appliedPatchPaths: event.payload.appliedPatchPaths } : {}),
           originalKind: origPayload ? origPayload.originalKind : event.kind,
           originalBranchId: origPayload ? origPayload.originalBranchId : event.branchId,
           originalGoal: origPayload ? origPayload.originalGoal : source.goal,
@@ -1106,6 +1197,14 @@ export class SqliteIthacaStore implements IthacaStore {
       ) {
         throw new StaleEpochError("Checkpoint policy changed");
       }
+      const expectedCheckpoint = ancestry.slice(0, inputIdx + 1).findLast(event => event.kind === "checkpoint");
+      if ((expectedCheckpoint?.id ?? null) !== branch.activeCheckpointEventId) {
+        throw new StaleEpochError("Active checkpoint changed since compaction started");
+      }
+      const previousEpoch = (expectedCheckpoint?.payload as CheckpointEventPayload | undefined)?.epochNo ?? 0;
+      if (!Number.isSafeInteger(payload.epochNo) || payload.epochNo !== previousEpoch + 1) {
+        throw new StaleEpochError("Checkpoint epoch must advance by one");
+      }
       if (branch.activeCheckpointEventId) {
         const current = this.require("events", branch.activeCheckpointEventId).payload as CheckpointEventPayload;
         if (
@@ -1126,7 +1225,10 @@ export class SqliteIthacaStore implements IthacaStore {
         secrecy: input.secrecy,
         evidenceKind: "model_inference",
       });
-      this.run("UPDATE branches SET active_checkpoint_event_id = ? WHERE id = ?", checkpointEvent.id, branchId);
+      const updated = this.db.prepare(
+        "UPDATE branches SET active_checkpoint_event_id = ? WHERE id = ? AND active_checkpoint_event_id IS ?",
+      ).run(checkpointEvent.id, branchId, branch.activeCheckpointEventId);
+      if (!updated.changes) throw new StaleEpochError("Active checkpoint changed");
       return { branch: this.require("branches", branchId), checkpointEvent };
     });
   }
@@ -1306,6 +1408,12 @@ export class SqliteIthacaStore implements IthacaStore {
       if (new Set(items.map((item) => item.itemId)).size !== items.length) {
         throw new RequestConflictError("Duplicate proposal item ID");
       }
+      if (items.some(item => item.decision === "applying" || "joinIntent" in item)) {
+        throw new RequestConflictError("Only a join can prepare a patch");
+      }
+      if (this.listProposals(identityId, { branchId, status: "open" }).some(pendingJoin)) {
+        throw new RequestConflictError("Cannot supersede a proposal while applying patches");
+      }
       for (const item of items) {
         this.checkRefs(identityId, [...item.evidenceRefs, ...(item.cardDraft?.derivedFrom ?? [])]);
         const artifactId = item.patchDraft?.stagedArtifactId;
@@ -1354,173 +1462,276 @@ export class SqliteIthacaStore implements IthacaStore {
     return this.rows("receipts", "request_id = ?", requestId)[0] ?? null;
   }
 
-  joinProposal(request: JoinRequest, options: Parameters<IthacaStore["joinProposal"]>[1] = {}) {
-    return this.withImmediateTx(() => {
-      const { requestId, proposalId, selections, expectedHeadVersion, targetBranchId } = request;
-      const fingerprint = requestFingerprint({ proposalId, selections, expectedHeadVersion, targetBranchId });
+  joinProposal(request: JoinRequest, options: JoinOptions = {}) {
+    const { requestId, proposalId, selections, expectedHeadVersion, targetBranchId } = request;
+    const fingerprint = requestFingerprint({ proposalId, selections, expectedHeadVersion, targetBranchId });
+    const owner = newOwner();
+    const prepared = this.withImmediateTx(() => {
       const previous = this.getReceiptByRequestId(requestId);
       if (previous) {
         if (previous.requestFingerprint !== fingerprint) {
-          throw new RequestConflictError(
-            `Request ${requestId} was already used with different selections or target`,
-          );
+          throw new RequestConflictError(`Request ${requestId} was already used with different selections or target`);
         }
-        return { receipt: previous, proposal: this.require("proposals", previous.proposalId), replay: true };
+        return { receipt: previous, proposal: this.require("proposals", proposalId), replay: true };
       }
       const proposal = this.require("proposals", proposalId);
-      const { identityId } = proposal;
       const targetId = targetBranchId ?? this.require("surfaces", proposal.surfaceId).foregroundBranchId;
+      const policyVersion = this.require("identities", proposal.identityId).policyVersion;
+      const pending = pendingJoin(proposal);
+      if (pending) {
+        if (pending.requestId !== requestId || pending.fingerprint !== fingerprint || ownerAlive(pending.owner)) {
+          throw new RequestConflictError("Proposal already has a join in progress");
+        }
+        pending.owner = owner;
+        this.saveJoin(proposal);
+        const canRetry = pending.targetBranchId === targetId && pending.policyVersion === policyVersion;
+        return { proposal, intent: pending, retry: true, canRetry };
+      }
+      // Reserve request IDs across proposals until the final receipt exists.
+      const reserved = this.db.prepare(`
+        SELECT 1 FROM proposals, json_each(items_json) item
+        WHERE status = 'open' AND json_extract(item.value, '$.joinIntent.requestId') = ? LIMIT 1
+      `).get(requestId);
+      if (reserved) throw new RequestConflictError(`Request ${requestId} is already in progress`);
       if (!targetId) throw new RequestConflictError("Missing foreground branch");
-      const target = this.branchFor(identityId, targetId);
-      const surface = this.require("surfaces", target.surfaceId);
+      const target = this.branchFor(proposal.identityId, targetId);
       if (expectedHeadVersion !== undefined && target.headVersion !== expectedHeadVersion) {
         throw new RequestConflictError("Join target head changed");
       }
       if (proposal.status === "superseded" || proposal.status === "withdrawn") {
         throw new RequestConflictError(`Proposal is ${proposal.status}`);
       }
-      const selected = selections.map((selection) => {
-        const item = proposal.items.find((row) => row.itemId === selection.itemId);
-        if (!item) throw new RequestConflictError(`Unknown proposal item ${selection.itemId}`);
-        if (item.decision === "pending" && selection.action === "accept" && item.kind === "memory_card") {
-          if (!item.cardDraft) throw new RequestConflictError("Missing card draft");
-          const effectiveItem = selection.endorseAsUserConfirmation
-            ? { ...item, evidenceKind: "user_confirmation" as const }
-            : item;
-          options.validatePersonalEvidence?.(effectiveItem, proposal);
-        }
-        return { item, selection };
-      });
-
-      // Cards have an immediate FK to this receipt. Complete the row before committing.
-      const receiptId = newId("rc");
-      this.insert("receipts", {
-        id: receiptId,
-        identity_id: identityId,
-        surface_id: target.surfaceId,
-        request_id: requestId,
-        request_fingerprint: fingerprint,
-        proposal_id: proposalId,
-        proposal_revision: proposal.revision,
-        target_branch_id: targetId,
-        decisions_json: "[]",
-        created_at: Date.now(),
-      });
-      const summaries: string[] = [];
-      const acceptedCardIds: string[] = [];
-      const appliedPatchPaths: string[] = [];
-      const decisions: ReceiptItemOutcome[] = [];
-      const scopes = new Set<string>();
-      for (const { selection, item } of selected) {
-        const decision: ReceiptItemOutcome = {
-          itemId: item.itemId,
-          requestedAction: selection.action,
-          outcome: "already_adopted",
-        };
-        decisions.push(decision);
-        if (item.decision !== "pending") continue;
-        if (selection.action === "reject") {
-          item.decision = decision.outcome = "rejected";
-          continue;
-        }
-        const secrecy = selection.declassifyTo ?? union(proposal.secrecy, item.scopeTags);
-        if (item.kind === "patch") {
-          const patch = item.patchDraft;
-          if (!patch || !options.patchApplicator) {
-            decision.outcome = "error";
-            item.errorText = decision.errorText = patch ? "No patch applicator provided" : "Missing patch draft";
-            continue;
-          }
-          let result;
-          try {
-            result = options.patchApplicator.applyPatch(patch, item);
-          } catch (error) {
-            decision.outcome = "error";
-            item.errorText = decision.errorText = error instanceof Error ? error.message : String(error);
-            continue;
-          }
-          Object.assign(decision, result);
-          item.errorText = result.errorText ?? null;
-          item.decision = result.outcome === "error" ? "pending" : result.outcome;
-          if (result.outcome !== "accepted" && result.outcome !== "already_satisfied") continue;
-          appliedPatchPaths.push(patch.relativePath);
-        } else {
-          if (item.kind === "memory_card") {
-            const draft = item.cardDraft!;
-            const card = this.insertCard({
-              ...draft,
-              identityId,
-              lineageId: draft.lineageId ?? undefined,
-              status: "active",
-              evidenceKind: selection.endorseAsUserConfirmation ? "user_confirmation" : item.evidenceKind,
-              evidenceRefs: item.evidenceRefs,
-              secrecy,
-              originProposalId: proposal.id,
-              originReceiptId: receiptId,
-            });
-            decision.createdCardId = card.id;
-            acceptedCardIds.push(card.id);
-          } else {
-            summaries.push(selection.editedSummary ?? item.summary);
-          }
-          item.decision = decision.outcome = "accepted";
-        }
-        item.adoptedReceiptId = receiptId;
-        for (const scope of secrecy) scopes.add(scope);
-      }
-
-      let appliedEventId: string | null = null;
-      if (summaries.length || acceptedCardIds.length || appliedPatchPaths.length) {
-        const note: ReceiptNotePayload = {
-          receiptId,
-          proposalId,
-          sourceBranchId: proposal.branchId,
-          acceptedSummary: summaries.length ? summaries.join("\n") : null,
-          acceptedCardIds,
-          appliedPatchPaths,
-          rejectedCount: decisions.filter((decision) => decision.outcome === "rejected").length,
-        };
-        if (this.listOpenToolInvocations(targetId).length) {
-          this.enqueue({
-            identityId,
-            targetBranchId: targetId,
-            deliveryKind: "fault_result",
-            payload: { ...note },
-            secrecy: [...scopes],
-            idempotencyKey: `receipt:${receiptId}`,
-          });
-        } else {
-          appliedEventId = this.append({
-            identityId,
-            surfaceId: target.surfaceId,
-            branchId: targetId,
-            kind: "receipt_note",
-            payload: note,
-            secrecy: [...scopes],
-            audience: surface.allowedScopes,
-            evidenceKind: "execution_receipt",
-          }).id;
-        }
-      }
-      const status = proposal.items.some((item) => item.decision === "pending") ? "open" : "resolved";
-      this.run(
-        "UPDATE proposals SET items_json = ?, status = ? WHERE id = ?",
-        JSON.stringify(proposal.items),
-        status,
-        proposal.id,
-      );
-      this.run(
-        "UPDATE receipts SET decisions_json = ?, applied_event_id = ? WHERE id = ?",
-        JSON.stringify(decisions),
-        appliedEventId,
-        receiptId,
-      );
-      return {
-        receipt: this.require("receipts", receiptId),
-        proposal: this.require("proposals", proposalId),
-        replay: false,
+      const intent: JoinIntent = {
+        requestId, fingerprint, owner, receiptId: newId("rc"), targetBranchId: targetId,
+        targetWorkspaceRoot: target.workspaceRef ? resolve(target.workspaceRef) : null,
+        policyVersion, selections, decisions: [],
       };
+      this.prepareItems(proposal, intent, options);
+      const firstPatch: StoredItem | undefined = proposal.items.find(item => item.decision === "applying");
+      if (!firstPatch) return this.finishJoin(proposal, intent, new Map());
+      firstPatch.joinIntent = intent;
+      this.saveJoin(proposal);
+      return { proposal, intent, retry: false, canRetry: true };
     });
+    if (prepared.receipt) return prepared;
+
+    // No SQLite transaction spans patch application. A failed Tx2
+    // leaves the entire intent available to retry, including committed card IDs.
+    localOwners.add(owner);
+    try {
+      const { proposal, intent, retry } = prepared;
+      const results = this.applyPatches(proposal, intent, retry, prepared.canRetry ? options.patchApplicator : undefined);
+      return this.withImmediateTx(() => {
+        const current = this.require("proposals", proposalId);
+        const saved = pendingJoin(current);
+        if (saved?.owner !== owner) throw new RequestConflictError("Join ownership changed");
+        return this.finishJoin(current, saved, results);
+      });
+    } finally {
+      localOwners.delete(owner);
+    }
+  }
+
+  private saveJoin(proposal: ProposalRecord) {
+    this.run("UPDATE proposals SET items_json = ? WHERE id = ?", JSON.stringify(proposal.items), proposal.id);
+  }
+
+  private prepareItems(proposal: ProposalRecord, intent: JoinIntent, options: JoinOptions) {
+    const selected = new Set<string>();
+    for (const selection of intent.selections) {
+      const item = proposal.items.find(row => row.itemId === selection.itemId);
+      if (!item || selected.has(selection.itemId)) {
+        throw new RequestConflictError(`Unknown or duplicate proposal item ${selection.itemId}`);
+      }
+      selected.add(item.itemId);
+      const decision: ReceiptItemOutcome = {
+        itemId: item.itemId, requestedAction: selection.action, outcome: "already_adopted",
+      };
+      intent.decisions.push(decision);
+      if (item.decision !== "pending") continue;
+      if (selection.action === "reject") {
+        item.decision = decision.outcome = "rejected";
+        continue;
+      }
+      if (item.kind === "patch") {
+        if (!item.patchDraft || !options.patchApplicator) {
+          decision.outcome = "error";
+          item.errorText = decision.errorText = item.patchDraft ? "No patch applicator provided" : "Missing patch draft";
+        } else {
+          item.decision = "applying";
+        }
+        continue;
+      }
+      if (item.kind === "memory_card") {
+        const draft = item.cardDraft;
+        if (!draft) throw new RequestConflictError("Missing card draft");
+        const evidenceKind = selection.endorseAsUserConfirmation ? "user_confirmation" : item.evidenceKind;
+        options.validatePersonalEvidence?.({ ...item, evidenceKind }, proposal);
+        // Claim the lineage now. The nullable receipt FK is linked in Tx2.
+        const card = this.insertCard({
+          ...draft,
+          identityId: proposal.identityId,
+          lineageId: draft.lineageId ?? undefined,
+          status: "active",
+          evidenceKind,
+          evidenceRefs: item.evidenceRefs,
+          secrecy: selection.declassifyTo ?? union(proposal.secrecy, item.scopeTags),
+          originProposalId: proposal.id,
+        });
+        decision.createdCardId = card.id;
+      }
+      item.decision = decision.outcome = "accepted";
+    }
+  }
+
+  private applyPatches(proposal: ProposalRecord, intent: JoinIntent, retry: boolean, applicator?: PatchApplicator) {
+    const results = new Map<string, PatchResult>();
+    for (const selection of intent.selections) {
+      const item = proposal.items.find(row => row.itemId === selection.itemId)!;
+      if (item.decision !== "applying") continue;
+      const patch = item.patchDraft!;
+      try {
+        const observed = retry && intent.targetWorkspaceRoot
+          ? this.inspectPatch(intent.targetWorkspaceRoot, patch)
+          : undefined;
+        const result = observed ?? applicator?.applyPatch(patch, item) ?? {
+          outcome: "error", errorText: "Interrupted before patch application, retry required",
+        };
+        results.set(item.itemId, result);
+      } catch (error) {
+        results.set(item.itemId, { outcome: "error", errorText: error instanceof Error ? error.message : String(error) });
+      }
+    }
+    return results;
+  }
+
+  private inspectPatch(rootDir: string, patch: ProposalPatchDraft): PatchResult | undefined {
+    const workspace = createWorkspaceView({ mode: "direct", rootDir });
+    let hash: string | null;
+    try {
+      hash = workspace.readFile(patch.relativePath).sha256;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      hash = null;
+    }
+    const hashes = { beforeSha256: hash, afterSha256: hash };
+    if (hash === patch.targetSha256) return { ...hashes, outcome: "already_satisfied" };
+    if (hash === patch.baseSha256) return undefined;
+    return { ...hashes, outcome: "conflict", errorText: "File changed on disk since baseline" };
+  }
+
+  private reconcileJoins(identityId: string) {
+    for (const proposal of this.listProposals(identityId, { status: "open" })) {
+      const intent = pendingJoin(proposal);
+      if (!intent || ownerAlive(intent.owner)) continue;
+      const results = this.applyPatches(proposal, intent, true);
+      this.withImmediateTx(() => {
+        const current = this.require("proposals", proposal.id);
+        if (pendingJoin(current)?.owner !== intent.owner) return;
+        // With no committed decisions or observed disk changes, release the
+        // request ID too. A caller can safely repeat the original request.
+        if (intent.decisions.every(decision => results.get(decision.itemId)?.outcome === "error")) {
+          for (const item of current.items as StoredItem[]) {
+            if (item.decision === "applying") item.decision = "pending";
+            delete item.joinIntent;
+          }
+          this.saveJoin(current);
+          return;
+        }
+        this.finishJoin(current, intent, results);
+      });
+    }
+  }
+
+  private finishJoin(proposal: ProposalRecord, intent: JoinIntent, results: Map<string, PatchResult>) {
+    const { receiptId, requestId, fingerprint, targetBranchId, decisions, selections } = intent;
+    const { identityId, id: proposalId } = proposal;
+    const target = this.branchFor(identityId, targetBranchId);
+    const summaries: string[] = [];
+    const acceptedCardIds: string[] = [];
+    const appliedPatchPaths: string[] = [];
+    const resolved: ProposalPatchDraft[] = [];
+    const scopes = new Set<string>();
+    for (const [index, decision] of decisions.entries()) {
+      const selection = selections[index]!;
+      const item: StoredItem = proposal.items.find(row => row.itemId === decision.itemId)!;
+      delete item.joinIntent;
+      const result = results.get(item.itemId);
+      if (result) {
+        Object.assign(decision, result);
+        item.errorText = result.errorText ?? null;
+        item.decision = result.outcome === "error" ? "pending" : result.outcome;
+      }
+      const adopted = decision.outcome === "accepted" || decision.outcome === "already_satisfied";
+      if (item.kind === "patch" && item.patchDraft && (adopted || decision.outcome === "rejected")) {
+        resolved.push(item.patchDraft);
+      }
+      if (!adopted) continue;
+      if (item.kind === "patch") appliedPatchPaths.push(item.patchDraft!.relativePath);
+      else if (decision.createdCardId) acceptedCardIds.push(decision.createdCardId);
+      else summaries.push(selection.editedSummary ?? item.summary);
+      item.adoptedReceiptId = receiptId;
+      for (const scope of selection.declassifyTo ?? union(proposal.secrecy, item.scopeTags)) scopes.add(scope);
+    }
+    this.insert("receipts", {
+      id: receiptId,
+      identity_id: identityId,
+      surface_id: target.surfaceId,
+      request_id: requestId,
+      request_fingerprint: fingerprint,
+      proposal_id: proposalId,
+      proposal_revision: proposal.revision,
+      target_branch_id: targetBranchId,
+      decisions_json: JSON.stringify(decisions),
+      created_at: Date.now(),
+    });
+    for (const id of acceptedCardIds) {
+      this.run("UPDATE memory_cards SET origin_receipt_id = ? WHERE id = ?", receiptId, id);
+    }
+    if (resolved.length) this.resolveOverlay(proposal, resolved);
+    const status = proposal.items.some(item => item.decision === "pending") ? "open" : "resolved";
+    this.run(
+      "UPDATE proposals SET items_json = ?, status = ? WHERE id = ?",
+      JSON.stringify(proposal.items), status, proposalId,
+    );
+    if (summaries.length || acceptedCardIds.length || appliedPatchPaths.length) {
+      const note: ReceiptNotePayload = {
+        receiptId, proposalId, sourceBranchId: proposal.branchId,
+        acceptedSummary: summaries.length ? summaries.join("\n") : null,
+        acceptedCardIds, appliedPatchPaths,
+        rejectedCount: decisions.filter(decision => decision.outcome === "rejected").length,
+      };
+      if (this.listOpenToolInvocations(targetBranchId).length) {
+        this.enqueue({
+          identityId, targetBranchId, deliveryKind: "fault_result", payload: { ...note },
+          secrecy: [...scopes], idempotencyKey: `receipt:${receiptId}`,
+        });
+      } else {
+        const event = this.append({
+          identityId, surfaceId: target.surfaceId, branchId: targetBranchId, kind: "receipt_note",
+          payload: note, secrecy: [...scopes], audience: this.require("surfaces", target.surfaceId).allowedScopes,
+          evidenceKind: "execution_receipt",
+        });
+        this.run("UPDATE receipts SET applied_event_id = ? WHERE id = ?", event.id, receiptId);
+      }
+    }
+    return {
+      receipt: this.require("receipts", receiptId),
+      proposal: this.require("proposals", proposalId),
+      replay: false,
+    };
+  }
+
+  private resolveOverlay(proposal: ProposalRecord, patches: ProposalPatchDraft[]) {
+    const source = this.branchFor(proposal.identityId, proposal.branchId);
+    const branches = [source];
+    if (source.parentBranchId) branches.push(this.branchFor(proposal.identityId, source.parentBranchId));
+    for (const branch of branches) {
+      if (removeResolvedPatches(branch.overlay, patches)) {
+        this.run("UPDATE branches SET overlay_json = ?, updated_at = ? WHERE id = ?",
+          JSON.stringify(branch.overlay), Date.now(), branch.id);
+      }
+    }
   }
 
   createMemoryCard(input: CreateMemoryCardInput) {
@@ -1673,6 +1884,13 @@ export class SqliteIthacaStore implements IthacaStore {
     }
   }
 
+  private branchCards(branch: BranchRecord, cards: MemoryCardRecord[]) {
+    if (branch.role !== "work" || !branch.originAnchorId) return cards;
+    const anchor = assertOwner(branch.identityId, this.require("anchors", branch.originAnchorId));
+    const frozen = new Set(anchor.activeCardIds);
+    return cards.filter(card => card.status === "active" && frozen.has(card.id));
+  }
+
   getBranchProjectionInput(
     branchId: string,
     options: Parameters<IthacaStore["getBranchProjectionInput"]>[1],
@@ -1683,6 +1901,19 @@ export class SqliteIthacaStore implements IthacaStore {
       const identity = this.require("identities", branch.identityId);
       const surface = assertOwner(identity.id, this.require("surfaces", branch.surfaceId));
       const ancestryEvents = branch.headEventId ? this.getAncestry(branch.headEventId) : [];
+      const allCards = this.listMemoryCards(identity.id);
+      const cards = this.branchCards(branch, allCards.filter(card => card.status === "active" || card.status === "stale"));
+      const active = new Set(cards.filter(card => card.status === "active").map(card => card.id));
+      const removed = allCards.filter(card => card.status === "revoked" || card.status === "superseded");
+      // Only redact the projection snapshot. The immutable event remains an audit record.
+      for (const { kind, payload } of ancestryEvents) {
+        if (kind !== "fork_context" || !("injectedCardIds" in payload)) continue;
+        payload.injectedCardIds = payload.injectedCardIds.filter(id => active.has(id));
+        payload.injectedCardSnippets = payload.injectedCardSnippets.filter(card => active.has(card.cardId));
+        payload.staleWarnings = payload.staleWarnings.filter(warning =>
+          !removed.some(card => warning.startsWith(`Stale card ${card.id} (`)),
+        );
+      }
       const assistantIds = ancestryEvents.filter((event) => event.kind === "assistant").map((event) => event.id);
       const activeBackgroundBranches = this.rows(
         "branches",
@@ -1702,7 +1933,7 @@ export class SqliteIthacaStore implements IthacaStore {
           ? this.require("events", branch.activeCheckpointEventId)
           : null,
         toolInvocationsByAssistantEvent: this.getToolInvocationsForEvents(assistantIds),
-        cards: this.listMemoryCards(identity.id, { status: ["active", "stale"] }),
+        cards,
         activeBackgroundBranches: activeBackgroundBranches.map((work) => ({
           branchId: work.id,
           goal: work.goal,
