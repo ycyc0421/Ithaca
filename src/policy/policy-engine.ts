@@ -196,6 +196,7 @@ export class DefaultPolicyEngine implements PolicyEngine {
     let omittedByAudienceCount = 0;
 
     for (const card of input.cards) {
+      if (card.memoryTier === "auto_fact") continue;
       if (card.status !== "active" && card.status !== "stale") continue;
       const isPrivateTag = (tag: string) =>
         tag === "audience:private" || tag.startsWith("audience:dm:") || tag.startsWith("private:");

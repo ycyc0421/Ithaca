@@ -12,6 +12,7 @@ export interface SafeCompactionCut {
 }
 
 export interface ParsedCompactionOutput {
+  memoryCandidates?: unknown[];
   summary: string;
   rescuedConstraints: string[];
   openQuestions: string[];
@@ -107,6 +108,7 @@ export function parseCompactionOutput(rawText: string, fallbackSummary: string):
   const { activeConstraints, rescuedConstraints, openQuestions, keyDecisions = [], userIntentVerbatim = [] } = parsed;
   return {
     summary,
+    ...(Array.isArray(parsed.memoryCandidates) ? { memoryCandidates: parsed.memoryCandidates.slice(0, 16) } : {}),
     rescuedConstraints: stringArray(activeConstraints ?? rescuedConstraints, "activeConstraints"),
     openQuestions: stringArray(openQuestions, "openQuestions"),
     keyDecisions: stringArray(keyDecisions, "keyDecisions"),
@@ -153,6 +155,13 @@ export function buildCompactInstruction(opts: {
   const parts: string[] = [
     'Produce a high-fidelity compaction checkpoint as a single JSON object (no markdown prose outside JSON): {"summary": string, "userIntentVerbatim": string[], "activeConstraints": string[], "keyDecisions": string[], "openQuestions": string[]}.',
   ];
+  parts.push(
+    "Respond directly without calling tools.",
+    'Optional "memoryCandidates": [{"key":string,"title":string,"scope":"personal"|"project","cues":string[],"quote":string}].',
+    "Quote a complete verbatim clause (6–280 characters) from a covered owner statement, including conditions and negations. The quote becomes the entire memory.",
+    "Use a stable dotted key (64 characters max) only for the same topic. Report only the latest durable preference or project decision.",
+    "Ground the optional title (80 characters max) and up to 12 cues in the quote. At most two cues may be plain-word translations.",
+  );
   if (opts.keptSlice) {
     parts.push(compactBoundary(opts.keptSlice));
   } else if (opts.keptEventCount > 0) {

@@ -1,4 +1,14 @@
 import { existsSync } from "node:fs";
+import { resolve } from "node:path";
+import {
+  compactionUntrustedTokens,
+  eligibleCard,
+  recentMemoryWindow,
+  scanUncompactedUserConstraints,
+  verifyAutoFactClaim,
+  type RecallView,
+} from "../policy/index.ts";
+import { matchesAudience } from "../policy/audience.ts";
 import type { AssistantMessage, JsonObject, ToolCall } from "@earendil-works/pi-ai";
 import { newId } from "../contracts/ids.ts";
 import {
@@ -7,6 +17,7 @@ import {
   PolicyDeniedError,
   RequestConflictError,
   StaleEpochError,
+  type AutoFactInput,
   type InspectResult,
   type IthacaHarness,
   type IthacaStore,
@@ -33,6 +44,7 @@ import type {
   ForkContextPayload,
   InboxItemRecord,
   JoinRequest,
+  MemoryCardRecord,
   ModelRef,
   ProjectedModelRequest,
   ProposalCardDraft,
@@ -54,6 +66,7 @@ import {
 } from "./compaction.ts";
 
 export type HarnessEvent =
+  | { type: "memory_updated"; action: "remembered" | "updated" | "forgotten"; surfaceId: string; cardId: string; title: string }
   | { type: "branch_status"; branchId: string; role: BranchRole; runStatus: string; goal: string | null }
   | { type: "tool_started"; branchId: string; toolName: string; invocationId: string }
   | { type: "tool_completed"; branchId: string; toolName: string; invocationId: string; isError: boolean; artifactRefs: string[] }
@@ -106,6 +119,7 @@ export interface HarnessOptions {
 }
 
 interface PreparedCompaction {
+  autoFacts: AutoFactInput[];
   branchId: string;
   surfaceId: string;
   payload: CheckpointEventPayload;
@@ -514,12 +528,27 @@ export class DefaultIthacaHarness implements IthacaHarness {
       unsandboxedExec: hasBash,
     });
 
+    const history = this.store.getAncestry(anchor.eventId);
+    const checkpoint = anchor.checkpointEventId ? this.store.getEvent(anchor.checkpointEventId) : null;
+    const boundary = (checkpoint?.payload as CheckpointEventPayload | undefined)?.coveredThroughEventId;
+    const authorized = history.filter(event => this.policy.canFlow(event.secrecy, childClearance, identity.revokedScopes));
+    const handoffView = { ...this.memoryView(parent), surface: targetSurface, clearance: childClearance };
+    const handoff = canSharePrefix ? { quotes: [], picked: [] } : scanUncompactedUserConstraints(
+      history.slice(history.findIndex(event => event.id === boundary) + 1)
+        .filter(event => event.branchId === parent.id && parent.role === "main"), opts.goal, handoffView,
+    );
+    const recent = recentMemoryWindow(authorized);
     const initialTaint = this.policy.unionScopes(
       canSharePrefix ? parent.taint : [],
       selection.taintAdded,
+      ...handoff.picked.map(event => event.secrecy),
+      recent.secrecy,
     );
 
     const forkContext: ForkContextPayload = {
+      recentUntrustedTokens: recent.tokens,
+      workspaceBaseline: opts.workspaceBaseline,
+      ...(handoff.quotes.length ? { userConstraints: handoff.quotes } : {}),
       goal: opts.goal,
       workInstructions:
         role === "work"
@@ -712,6 +741,7 @@ export class DefaultIthacaHarness implements IthacaHarness {
     );
 
     const joined = this.store.joinProposal(request, {
+      workspaceKey: resolve(this.workspaceRootFor(targetBranch)),
       validatePersonalEvidence: (effectiveItem) => {
         const draft = effectiveItem.cardDraft;
         if (!draft) return;
@@ -729,6 +759,13 @@ export class DefaultIthacaHarness implements IthacaHarness {
       patchApplicator,
     });
     if (!joined.replay) {
+      if (sourceBranch.role === "work") {
+        for (const card of this.visibleMemoryCards(targetSurface.id)) {
+          if (card.originReceiptId === joined.receipt.id && card.memoryTier === "auto_fact") {
+            this.memoryNotice(card, "remembered", targetSurface.id);
+          }
+        }
+      }
       this.emit({
         type: "receipt_applied",
         receiptId: joined.receipt.id,
@@ -791,7 +828,8 @@ export class DefaultIthacaHarness implements IthacaHarness {
 
     const card = this.store.getMemoryCard(ref);
     if (card && card.identityId === this.identityId) {
-      if (card.status === "revoked" || !allowed(card.secrecy)) {
+      if (card.status === "revoked" || !matchesAudience(card.audienceId, surface) || !allowed(card.secrecy) ||
+          (card.workspaceKey && card.workspaceKey !== resolve(this.workspaceRoot))) {
         return { allowed: false, kind: "card", reason: "Policy denied" };
       }
       return { allowed: true, kind: "card", data: card };
@@ -814,6 +852,39 @@ export class DefaultIthacaHarness implements IthacaHarness {
     return { allowed: false, reason: `Unknown reference ${ref}` };
   }
 
+  private memoryView(branch: BranchRecord): RecallView {
+    const identity = this.requireIdentity();
+    const surface = this.requireSurface(branch.surfaceId);
+    return {
+      policy: this.policy, identityId: identity.id, surface, revokedScopes: identity.revokedScopes,
+      clearance: surface.allowedScopes.filter(scope => branch.secrecyCeiling.includes(scope)),
+      workspaceKey: resolve(this.workspaceRootFor(branch)), nowMs: Date.now(),
+    };
+  }
+
+  visibleMemoryCards(surfaceId: string, includeHistory = false) {
+    const surface = this.requireSurface(surfaceId);
+    if (!surface.foregroundBranchId) return [];
+    const view = this.memoryView(this.requireBranch(surface.foregroundBranchId));
+    return this.store.listMemoryCards(this.identityId).filter(card => {
+      if (!includeHistory) return eligibleCard(card, view);
+      return matchesAudience(card.audienceId, surface) &&
+        (!card.workspaceKey || card.workspaceKey === view.workspaceKey) &&
+        this.policy.canFlow(card.secrecy, view.clearance, view.revokedScopes);
+    });
+  }
+
+  private memoryNotice(card: MemoryCardRecord, action: "remembered" | "updated" | "forgotten", surfaceId: string) {
+    this.emit({ type: "memory_updated", surfaceId, cardId: card.id, title: card.title, action });
+  }
+
+  forgetMemoryCard(surfaceId: string, cardId: string) {
+    const card = this.visibleMemoryCards(surfaceId).find(row => row.id === cardId);
+    if (!card || !this.store.retractMemoryCard(this.identityId, cardId)) return false;
+    this.memoryNotice(card, "forgotten", surfaceId);
+    return true;
+  }
+
   project(branchId: string, suffixInstruction?: { kind: "compact" | "distill"; instruction: string }): ProjectedModelRequest {
     const branch = this.requireBranch(branchId);
     const modelTools = this.effectiveToolsForBranch(branch);
@@ -821,6 +892,7 @@ export class DefaultIthacaHarness implements IthacaHarness {
       modelTools,
       suffixInstruction,
     });
+    input.workspaceKey = resolve(this.workspaceRootFor(branch));
     return this.projector.projectTurn(input);
   }
 
@@ -869,6 +941,7 @@ export class DefaultIthacaHarness implements IthacaHarness {
         keepEventIds: this.userEventsSinceAnchor(current, anchorId),
         newUserMessage: {
           text: input.text,
+          workspaceKey: resolve(this.workspaceRootFor(current)),
           actorId: input.actorId,
           idempotencyKey: input.idempotencyKey,
         },
@@ -889,7 +962,7 @@ export class DefaultIthacaHarness implements IthacaHarness {
         surfaceId: surface.id,
         branchId: current.id,
         kind: "user",
-        payload: { text: input.text, actorId: input.actorId },
+        payload: { text: input.text, actorId: input.actorId, workspaceKey: resolve(this.workspaceRootFor(current)) },
         secrecy: surface.allowedScopes,
         audience: surface.allowedScopes,
         evidenceKind: "user_statement",
@@ -962,6 +1035,24 @@ export class DefaultIthacaHarness implements IthacaHarness {
     const reserved = this.reserveModelBudget(branch, estimate);
     let message: AssistantMessage | undefined;
     try {
+      // Last synchronous checks after budget reservation, including suffix calls
+      // and checkpoints whose dependencies are no longer in the live window.
+      const now = Date.now();
+      const cards = projected.activeCardIds.map(id => this.store.getMemoryCard(id));
+      if (cards.some(card => !card || card.status !== "active" || (card.expiresAt != null && card.expiresAt <= now))) {
+        throw new RequestConflictError("Memory changed before model dispatch");
+      }
+      for (const id of projected.checkpointCardIds ?? []) {
+        const card = this.store.getMemoryCard(id);
+        if (card?.status === "revoked" || card?.status === "superseded") {
+          throw new RequestConflictError("Checkpoint memory changed before model dispatch");
+        }
+      }
+      if (projected.policyVersion !== undefined && projected.policyVersion !== this.requireIdentity().policyVersion) {
+        throw new PolicyDeniedError("Policy changed before model dispatch");
+      }
+      const added = cards.flatMap(card => card?.secrecy ?? []).filter(scope => !branch.taint.includes(scope));
+      if (added.length) input.branch = this.store.updateBranchTaint(branch.id, added);
       message = (await this.model.complete(input)).message;
     } finally {
       if (!reserved) this.adjustLocalReservations(branch, -estimate);
@@ -1123,7 +1214,7 @@ export class DefaultIthacaHarness implements IthacaHarness {
             surfaceId: surface.id,
             branchId,
             kind: "assistant",
-            payload: { message },
+            payload: { message, recalledCardIds: projected.recalledCardIds },
             secrecy: afterModel.taint.length ? afterModel.taint : surface.allowedScopes,
             audience: surface.allowedScopes,
             evidenceKind: "model_inference",
@@ -1156,6 +1247,7 @@ export class DefaultIthacaHarness implements IthacaHarness {
           surfaceId: surface.id,
           branchId,
           assistantMessage: message,
+          recalledCardIds: projected.recalledCardIds,
           secrecy: afterModel.taint.length ? afterModel.taint : surface.allowedScopes,
           audience: surface.allowedScopes,
           runId: fencing.runId,
@@ -1599,6 +1691,7 @@ export class DefaultIthacaHarness implements IthacaHarness {
     return {
       ancestry,
       prevEpoch: prevCheckpoint?.epochNo ?? 0,
+      previousBoundary: prevCheckpoint?.coveredThroughEventId,
       inputHeadEventId: branch.headEventId,
       cut,
     };
@@ -1649,6 +1742,9 @@ export class DefaultIthacaHarness implements IthacaHarness {
       signal: opts?.signal,
     }, "compact");
     opts?.signal?.throwIfAborted();
+    if (message.content.some(block => block.type === "toolCall")) {
+      throw new RequestConflictError("Unexpected tool call in compaction response");
+    }
     const rawText = extractAssistantText(message);
     const parsed = parseCompactionOutput(
       rawText,
@@ -1659,8 +1755,33 @@ export class DefaultIthacaHarness implements IthacaHarness {
     const coveredSlice = cutIdx >= 0 ? ancestry.slice(0, cutIdx + 1) : ancestry;
     const taintCeiling = this.policy.unionScopes(
       ...coveredSlice.map((e) => e.secrecy),
-      branch.taint,
+      this.requireBranch(branchId).taint,
     );
+
+    const view = this.memoryView(branch);
+    const authorized = coveredSlice.filter(event => this.policy.canFlow(event.secrecy, view.clearance, view.revokedScopes));
+    const derived = new Set([...projected.activeCardIds, ...(projected.checkpointCardIds ?? [])]);
+    // Resolve candidates against the persisted raw owner event, never the
+    // model's interpretation or a checkpoint, carried quote or tool echo.
+    const latestFacts = new Map<string, { index: number; fact: AutoFactInput }>();
+    if (branch.role === "main" && parsed.memoryCandidates?.length) {
+      const previousSeq = coveredSlice.find(event => event.id === plan.previousBoundary)?.seq ?? -1;
+      const untrustedTokens = compactionUntrustedTokens(authorized);
+      for (const claim of parsed.memoryCandidates) {
+        if (!claim || typeof claim !== "object" || !("quote" in claim)) continue;
+        const { quote } = claim;
+        if (typeof quote !== "string" || quote.length < 6 || quote.length > 280) continue;
+        const index = authorized.findLastIndex(event => event.seq > previousSeq && event.branchId === branchId &&
+          event.kind === "user" && "text" in event.payload && event.payload.text.includes(quote));
+        if (index < 0) continue;
+        const fact = verifyAutoFactClaim(claim, {
+          ...view, event: authorized[index]!, role: branch.role, prior: authorized.slice(0, index), untrustedTokens,
+        });
+        if (fact && index > (latestFacts.get(fact.canonicalKey)?.index ?? -1)) {
+          latestFacts.set(fact.canonicalKey, { index, fact });
+        }
+      }
+    }
 
     const payload: CheckpointEventPayload = {
       epochNo: prevEpoch + 1,
@@ -1672,13 +1793,15 @@ export class DefaultIthacaHarness implements IthacaHarness {
       ...(parsed.keyDecisions.length ? { keyDecisions: parsed.keyDecisions } : {}),
       ...(parsed.userIntentVerbatim.length ? { userIntentVerbatim: parsed.userIntentVerbatim } : {}),
       derivedFromEventIds: coveredSlice.map((e) => e.id),
-      derivedFromCardIds: projected.activeCardIds,
+      derivedFromCardIds: [...derived],
+      recentUntrustedTokens: recentMemoryWindow(authorized).tokens,
       taintCeiling,
       policyVersion: identity.policyVersion,
     };
 
     return {
       branchId,
+      autoFacts: [...latestFacts.values()].map(row => row.fact),
       surfaceId: surface.id,
       payload,
       secrecy: taintCeiling,
@@ -1701,13 +1824,17 @@ export class DefaultIthacaHarness implements IthacaHarness {
         return null;
       }
     }
-    const { checkpointEvent } = this.store.commitCheckpoint({
+    const { checkpointEvent, createdFacts } = this.store.commitCheckpoint({
+      autoFacts: prepared.autoFacts,
       branchId: prepared.branchId,
       payload: prepared.payload,
       secrecy: prepared.secrecy,
       audience: prepared.audience,
       expectedPolicyVersion: prepared.expectedPolicyVersion,
     });
+    for (const card of createdFacts ?? []) {
+      this.memoryNotice(card, card.supersedesCardId ? "updated" : "remembered", prepared.surfaceId);
+    }
     this.emit({
       type: "checkpoint_committed",
       branchId: prepared.branchId,

@@ -1,5 +1,14 @@
 export const SCHEMA_VERSION = 1;
 
+// Shared by fresh databases and the in-place upgrade of existing v1 stores.
+export const MEMORY_COLUMNS = {
+  memory_tier: "TEXT NOT NULL DEFAULT 'explicit' CHECK (memory_tier IN ('explicit', 'auto_fact') AND (memory_tier = 'explicit' OR pinned = 0))",
+  canonical_key: "TEXT",
+  workspace_key: "TEXT",
+  cues_json: "TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(cues_json))",
+  expires_at: "INTEGER",
+};
+
 /**
  * Recommended connection PRAGMAs verified on Node 24.18.0 (SQLite 3.53.1)
  * and Bun 1.4.5 (SQLite 3.54.1).
@@ -22,7 +31,7 @@ export function buildInitPragmas(durability: "normal" | "full" = "normal"): stri
  * - IMMEDIATE (non-deferred) single-column foreign keys ONLY (eliminates SQLite
  *   MATCH SIMPLE composite-FK partial-NULL bypass & DEFERRED COMMIT poisoning).
  * - STRICT tables with NOT NULL + CHECK(json_valid(...)) + integer 0/1 booleans.
- * - Zero composite-FK B-tree bloat; 10 targeted secondary / partial unique indexes.
+ * - Zero composite-FK B-tree bloat; targeted secondary / partial unique indexes.
  */
 export const SCHEMA_DDL = `
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -248,6 +257,7 @@ CREATE TABLE IF NOT EXISTS memory_cards (
   origin_proposal_id TEXT REFERENCES proposals(id),
   origin_receipt_id TEXT REFERENCES receipts(id),
   created_at INTEGER NOT NULL,
+  ${Object.entries(MEMORY_COLUMNS).map(([column, type]) => column + " " + type).join(",\n  ")},
   UNIQUE (lineage_id, version_no)
 ) STRICT;
 
@@ -272,6 +282,8 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_inbox_steer_dedup
   ON inbox(target_branch_id, delivery_kind, source_event_id) WHERE source_event_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_proposals_surface_status
   ON proposals(surface_id, status);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_cards_active_canonical
+  ON memory_cards(identity_id, canonical_key) WHERE status = 'active' AND canonical_key IS NOT NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS idx_cards_active_lineage
   ON memory_cards(identity_id, lineage_id) WHERE status = 'active';
 `;

@@ -33,6 +33,7 @@ import type {
   InboxDeliveryKind,
   InboxItemRecord,
   JoinRequest,
+  MemoryCardFields,
   MemoryCardRecord,
   MemoryScope,
   ModelRef,
@@ -171,6 +172,7 @@ export interface OpenToolGroupInput {
   surfaceId: string;
   branchId: string;
   assistantMessage: AssistantMessage;
+  recalledCardIds?: string[];
   secrecy: ScopeTag[];
   audience: ScopeTag[];
   runId: string;
@@ -217,6 +219,7 @@ export interface SplitForegroundInput {
   expectedHeadVersion?: number;
   keepEventIds: string[];
   newUserMessage?: {
+    workspaceKey?: string;
     text: string;
     actorId?: string;
     idempotencyKey?: string | null;
@@ -233,6 +236,7 @@ export interface SplitForegroundResult {
 }
 
 export interface CommitCheckpointInput {
+  autoFacts?: AutoFactInput[];
   branchId: string;
   payload: CheckpointEventPayload;
   secrecy: ScopeTag[];
@@ -273,7 +277,7 @@ export interface CreateArtifactInput {
   evidenceKind: EvidenceKind;
 }
 
-export interface CreateMemoryCardInput {
+export interface CreateMemoryCardInput extends MemoryCardFields {
   id?: string;
   identityId: string;
   lineageId?: string;
@@ -292,6 +296,10 @@ export interface CreateMemoryCardInput {
   secrecy: ScopeTag[];
   originProposalId?: string | null;
   originReceiptId?: string | null;
+}
+
+export interface AutoFactInput extends Omit<CreateMemoryCardInput, "pinned" | "status" | "memoryTier"> {
+  canonicalKey: string;
 }
 
 export interface PatchApplicator {
@@ -382,6 +390,7 @@ export interface IthacaStore {
   commitCheckpoint(input: CommitCheckpointInput): {
     branch: BranchRecord;
     checkpointEvent: EventRecord;
+    createdFacts?: MemoryCardRecord[];
   };
 
   // Inbox (Steer / Follow-up / Fault Delivery)
@@ -402,12 +411,15 @@ export interface IthacaStore {
   getProposal(proposalId: string): ProposalRecord | null;
   listProposals(identityId: string, filter?: { surfaceId?: string; status?: ProposalRecord["status"]; branchId?: string }): ProposalRecord[];
   joinProposal(request: JoinRequest, options?: {
+    workspaceKey?: string;
     validatePersonalEvidence?: (item: ProposalItem, proposal: ProposalRecord) => void;
     patchApplicator?: PatchApplicator;
   }): { receipt: ReceiptRecord; proposal: ProposalRecord; replay: boolean };
   getReceiptByRequestId(requestId: string): ReceiptRecord | null;
 
   // Memory Cards (Immutable Supersedes Chain)
+  upsertAutoFactCard(input: AutoFactInput): { card: MemoryCardRecord; changed: boolean };
+  retractMemoryCard(identityId: string, cardId: string): MemoryCardRecord | null;
   createMemoryCard(input: CreateMemoryCardInput): MemoryCardRecord;
   getMemoryCard(cardId: string): MemoryCardRecord | null;
   listMemoryCards(identityId: string, filter?: { status?: MemoryCardRecord["status"][]; scope?: MemoryScope }): MemoryCardRecord[];
