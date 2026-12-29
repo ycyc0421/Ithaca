@@ -253,7 +253,7 @@ async function main(): Promise<void> {
 
   const policy = createPolicyEngine();
   const projector = createProjector(policy);
-  const tools = createToolRegistry();
+  const tools = createToolRegistry({ foregroundWriteMode: loadedConfig.foregroundWriteMode });
   const harness = createHarness({
     identityId: identity.id,
     workspaceRoot: paths.workspaceRoot,
