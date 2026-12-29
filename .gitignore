@@ -16,10 +16,3 @@ dist/
 coverage/
 .DS_Store
 *.log
-
-# Local Harbor environment and benchmark output
-bench/.venv/
-bench/.cache/
-bench/jobs/
-bench/runs/
-bench/__pycache__/
