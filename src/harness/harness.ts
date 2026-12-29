@@ -1650,11 +1650,10 @@ export class DefaultIthacaHarness implements IthacaHarness {
     }, "compact");
     opts?.signal?.throwIfAborted();
     const rawText = extractAssistantText(message);
-    const json = extractJsonObject(rawText);
-    if (typeof json?.summary !== "string" || !json.summary.trim()) {
-      throw new Error("Invalid compaction output: expected a non-empty JSON summary");
-    }
-    const parsed = parseCompactionOutput(rawText, json.summary);
+    const parsed = parseCompactionOutput(
+      rawText,
+      `Compacted history through ${cut.coveredThroughEventId}`,
+    );
 
     const cutIdx = cut.cutIndex >= 0 ? cut.cutIndex : ancestry.findIndex((e) => e.id === cut.coveredThroughEventId);
     const coveredSlice = cutIdx >= 0 ? ancestry.slice(0, cutIdx + 1) : ancestry;
