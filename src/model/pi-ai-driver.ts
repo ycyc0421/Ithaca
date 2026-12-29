@@ -14,7 +14,7 @@ export class PiAiModelDriver implements ModelDriver {
     if (!model) throw new Error(`Model not configured: ${provider}/${modelId}`);
 
     let capturedPayload: unknown;
-    const message = await this.models.completeSimple(model, input.projected.context, {
+    const stream = this.models.streamSimple(model, input.projected.context, {
       signal: input.signal,
       toolChoice: input.projected.toolChoice,
       onPayload(payload) {
@@ -22,6 +22,21 @@ export class PiAiModelDriver implements ModelDriver {
         input.onPayload?.(payload);
       },
     });
+
+    for await (const event of stream) {
+      if (!input.onStreamEvent) continue;
+      if (event.type === "text_delta") {
+        input.onStreamEvent({ type: "text_delta", delta: event.delta });
+      } else if (event.type === "thinking_delta") {
+        input.onStreamEvent({ type: "thinking_delta", delta: event.delta });
+      } else if (event.type === "toolcall_start") {
+        const block = event.partial.content[event.contentIndex];
+        const name = block && block.type === "toolCall" ? block.name : undefined;
+        input.onStreamEvent({ type: "toolcall_start", ...(name ? { name } : {}) });
+      }
+    }
+
+    const message = await stream.result();
     return { message, capturedPayload };
   }
 }

@@ -647,12 +647,18 @@ export interface ToolRegistry {
   getDefinition(toolName: string): ToolDefinition | null;
 }
 
+export type ModelStreamEvent =
+  | { type: "text_delta"; delta: string }
+  | { type: "thinking_delta"; delta: string }
+  | { type: "toolcall_start"; name?: string };
+
 export interface ModelCallInput {
   branch: BranchRecord;
   modelRef: ModelRef;
   projected: ProjectedModelRequest;
   signal?: AbortSignal;
   onPayload?: (payload: unknown) => void;
+  onStreamEvent?: (event: ModelStreamEvent) => void;
 }
 
 export interface ModelCallResult {

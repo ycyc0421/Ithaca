@@ -29,19 +29,20 @@
   - 内置 `--demo` 离线体验模式（零 API Key 走完 §01 全流程）+ 真实多厂商模型接入（经 `@earendil-works/pi-ai` 自动读取 `~/.ithaca/auth.json`、`~/.ithaca/config.json` 与 `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` / `GEMINI_API_KEY` 等）。
 
 ### M2 · 后台自动化、真隔离执行与缺页记忆
-M1 已打牢全部核心不变量与预埋字段，M2 补齐真正长期运行的 5 块拼图：
-1. **后台软阈值异步自动 `compact` 与精简工作收口**（✅ 已完成核心链路）
+M1 已打牢全部核心不变量与预埋字段，M2 补齐真正长期运行的拼图：
+1. **后台软阈值异步自动 `compact`、流式输出与精简工作收口**（✅ 已完成核心链路）
    - 监测 `projected.tokenEstimate >= softLimitTokens` 自动在后台派生 Suffix-Only `compact` 分支，前台继续对话零阻塞，完成后在安全轮次边界原子提交（按 `keepRecentTokens` 保住最近几轮原文且不劈开工具组、多 Epoch 增量承接、撞上 `split` / T11 撤权自动判 `stale` 放弃，触达硬阈值同步兜底）。
    - 后台 `work` 分支正常完工直接以最终回复 + CoW 补丁收口成待审 `Proposal`（零多余 LLM 轮次），`distill` 保留给手动与失败分支抽诊断。
+   - 接入 `pi-ai` `streamSimple` 实时流式输出、`Esc` 优雅中断生成、KV Cache 命中率观测与 `/status` 上下文水位条。
    - 后续补齐：可配置自动 `split` 规则触发器（按连续工具轮数、工具输出累计体积、超时宽限窗）与多槽并发调度。
 2. **隔离工作区后端（`worktree_copy` 真实生命周期）与可控 `bash`**
    - 为需要运行 `bash` / 测试套件的 `work` 分支自动创建与回收隔离 `git worktree`（或 `cp --reflink=auto` 目录副本），执行结束后自动提取真实 diff 回流为 `Proposal` 补丁项，安全解锁 `exec.bash`。
 3. **崩溃核验与非文件外部副作用协议（`external_effects`）**
    - 补齐补丁落盘处于 `applying` 状态时发生崩溃的启动自动哈希对账；按需新增 `external_effects` 表支撑非幂等外部命令/API 提交的 `prepare -> revalidate -> execute -> verify` 四段式恢复。
-4. **缺页记忆系统自动触发（`recall`）与失效传播**
-   - 基于 M1 预埋的 `FaultRequest`、`memory_cards(stale, derived_from, valid_under)` 与 `beforeTurn`/`beforeTool` 钩子：
-     - 实现去重与冷却期控制；
-     - 支持三类缺页自动触发：① 显式回指 / Zone 0 目录命中缺正文；② 动作前 `EvidenceRequirement` 证据契约缺失（阻塞动作直到查证，查不到返回 `unknown`）；③ 上游版本变化触发卡片标 `stale` 并按需惰性重验。
+4. **缺页记忆与潜意识联想召回（`recall`）及失效传播**
+   - 解决“模型不知道自己该回忆（Unknown Unknowns）”与显式追忆两类需求，强依赖 IFC 受众墙与实时撤权：
+     - **潜意识联想（Associative Prefetch + Subconscious IFC Gate）**：每轮用户消息进入主模型前，先由本地零 LLM 成本索引（SQLite FTS5 / 实体与路径碰撞，优先过滤 IFC `canFlow(surface)`）筛选冷真相/卡片/回执；仅在命中高相关候选时过极轻量旁路门控，确需提醒才在尾部注入 1 句带出处提醒（零 Zone 0 前缀破坏）。
+     - **显式追忆与动作前证据契约（`EvidenceRequirement`）**：支持显式历史回指多跳查冷真相与 `receipts` 实绩账本（查不到返回 `unknown`）、高危动作前缺硬证据阻断、以及上游变更标 `stale` 后的惰性重验（带去重与冷却期）。
 5. **内核态越界审查插件（`audit` Fork）**
    - 挂载到 `beforeTool` 的 `defer_to_branch("audit")` 接缝：针对规则判不清的自然语言软约束（如“先查，不要改默认值”），在写/执行高危动作前派生原生只读 `audit` 分支判别是否越界，零污染主线。
 

@@ -56,9 +56,9 @@ export const MARKDOWN_THEME: MarkdownTheme = {
 };
 
 export function shortId(id: string): string {
-  const idx = id.indexOf("_");
-  if (idx < 0) return id.slice(0, 10);
-  return `${id.slice(0, idx + 1)}${id.slice(idx + 1, idx + 9)}`;
+  if (id.length <= 12) return id;
+  const prefixEnd = id.indexOf("_") + 1;
+  return id.slice(0, prefixEnd) + id.slice(prefixEnd).replaceAll("-", "").slice(-8);
 }
 
 export function formatDiffColored(diff: string): string[] {

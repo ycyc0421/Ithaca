@@ -531,17 +531,22 @@ describe("model drivers", () => {
     models.setProvider(faux.provider);
     const payload = { test: "capture" };
     let captured: unknown;
+    const streamedDeltas: string[] = [];
     input.onPayload = value => { captured = value; };
+    input.onStreamEvent = ev => {
+      if (ev.type === "text_delta") streamedDeltas.push(ev.delta);
+    };
     input.signal = new AbortController().signal;
     faux.setResponses([async (context, options, _, model) => {
       assert.ok(options?.signal);
       assert.equal(options.toolChoice, "none");
       assert.equal(context.messages.at(-1)?.role, "user");
       await options.onPayload?.(payload, model);
-      return assistantText("offline");
+      return assistantText("offline streaming works");
     }]);
     const result = await driver.complete(input);
-    assert.deepEqual(result.message.content, [{ type: "text", text: "offline" }]);
+    assert.deepEqual(result.message.content, [{ type: "text", text: "offline streaming works" }]);
+    assert.equal(streamedDeltas.join(""), "offline streaming works");
     assert.deepEqual(result.capturedPayload, payload);
     assert.deepEqual(captured, payload);
     assert.equal(faux.state.callCount, 1);

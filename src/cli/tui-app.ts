@@ -47,7 +47,7 @@ export async function runTuiApp(harness: DefaultIthacaHarness, state: CliSession
   editor.setAutocompleteProvider(new CombinedAutocompleteProvider(SLASH_COMMANDS, state.workspaceRoot, null));
 
   const footerHint = new Text(
-    ansi.gray("Enter send · Shift+Enter newline · / commands · Ctrl+C exit · foreground never blocks on bg work"),
+    ansi.gray("Enter send · Shift+Enter newline · / commands · Esc interrupt foreground · /jobs · /stop <id|all> · Ctrl+C exit"),
     1,
     0,
   );
@@ -61,9 +61,11 @@ export async function runTuiApp(harness: DefaultIthacaHarness, state: CliSession
   let activeOverlay: OverlayHandle | null = null;
   let lastNotice = "";
   let quitting = false;
+  let streamState: { branchId: string; markdown: Markdown; text: string; thinkingChars: number } | null = null;
 
-  const refreshStatus = () => {
-    const bar = formatStatusBar(harness, state);
+  let bar = "";
+  const refreshStatus = (streaming = false) => {
+    if (!streaming) bar = formatStatusBar(harness, state);
     statusText.setText(lastNotice ? `${bar}\n${ansi.gray(lastNotice)}` : bar);
     tui.requestRender();
   };
@@ -129,13 +131,81 @@ export async function runTuiApp(harness: DefaultIthacaHarness, state: CliSession
     harness.store.close();
   };
 
+  const ensureStreamWidget = (branchId: string) => {
+    if (streamState && streamState.branchId === branchId) return streamState;
+    transcript.addChild(new Text(`\n${ansi.bold(ansi.brightCyan("ithaca ›"))}`, 1, 0));
+    const markdown = new Markdown("", 2, 0, MARKDOWN_THEME);
+    transcript.addChild(markdown);
+    streamState = { branchId, markdown, text: "", thinkingChars: 0 };
+    return streamState;
+  };
+
   const unsubscribe = harness.onEvent((event: HarnessEvent) => {
     switch (event.type) {
+      case "assistant_stream": {
+        if (!event.isForeground || harness.store.getSurface(state.activeSurfaceId)?.foregroundBranchId !== event.branchId) return;
+        if (event.kind === "thinking_delta" && event.delta) {
+          const chars = (streamState?.thinkingChars ?? 0) + event.delta.length;
+          if (streamState) streamState.thinkingChars = chars;
+          lastNotice = `thinking… (${chars} chars · Esc to interrupt)`;
+        } else if (event.kind === "text_delta" && event.delta) {
+          const st = ensureStreamWidget(event.branchId);
+          st.text += event.delta;
+          st.markdown.setText(st.text);
+          lastNotice = "streaming… (Esc to interrupt)";
+        } else if (event.kind === "toolcall_start") {
+          lastNotice = `⚙ preparing ${event.toolName ?? "tool"}…`;
+        }
+        break;
+      }
+      case "assistant_message": {
+        if (!event.isForeground || harness.store.getSurface(state.activeSurfaceId)?.foregroundBranchId !== event.branchId) return;
+        if (streamState && streamState.branchId === event.branchId) {
+          streamState.markdown.setText(event.text || ansi.gray("(empty response)"));
+          streamState = null;
+        } else if (event.text) {
+          appendAssistant(event.text);
+        }
+        lastNotice = "";
+        break;
+      }
+      case "turn_interrupted": {
+        if (harness.store.getSurface(state.activeSurfaceId)?.foregroundBranchId !== event.branchId) break;
+        if (streamState && streamState.branchId === event.branchId) {
+          const suffix = streamState.text ? `${streamState.text}\n\n_(interrupted)_` : "_(interrupted)_";
+          streamState.markdown.setText(suffix);
+          streamState = null;
+        } else {
+          appendNotice(ansi.yellow(`  ◼ [interrupted] ${event.reason}`));
+        }
+        lastNotice = "";
+        break;
+      }
+      case "model_usage": {
+        if (event.cacheReadTokens > 0) {
+          const total = event.inputTokens + event.cacheReadTokens;
+          const pct = total > 0 ? Math.round((event.cacheReadTokens / total) * 100) : 0;
+          if (!lastNotice) {
+            lastNotice = `cache hit ${pct}% (${event.cacheReadTokens} read / ${event.cacheWriteTokens} write)`;
+          }
+        }
+        break;
+      }
+      case "branch_status":
+        if (event.runStatus === "idle" && harness.store.getSurface(state.activeSurfaceId)?.foregroundBranchId === event.branchId) {
+          if (streamState?.branchId === event.branchId) {
+            streamState.markdown.setText(`${streamState.text}\n\n_(incomplete)_`);
+            streamState = null;
+          }
+          lastNotice = "";
+        }
+        break;
       case "branch_forked":
         lastNotice = `⚡ Forked ${shortId(event.branchId)} (${event.role}): ${event.goal ?? ""}`;
         appendNotice(ansi.gray(`  ↳ [fork] ${shortId(event.branchId)} started: ${event.goal ?? "(work)"}`));
         break;
       case "foreground_split":
+        if (streamState?.branchId === event.workerBranchId) streamState = null;
         lastNotice = `⇄ Split: ${shortId(event.workerBranchId)} moved to background, foreground -> ${shortId(event.newForegroundBranchId)}`;
         appendNotice(
           ansi.yellow(
@@ -181,14 +251,22 @@ export async function runTuiApp(harness: DefaultIthacaHarness, state: CliSession
       default:
         break;
     }
-    refreshStatus();
+    refreshStatus(event.type === "assistant_stream");
   });
 
-  // Global Ctrl+C exit (when not inside overlay)
+  // Global Ctrl+C exit and Esc generation interrupt (when not inside overlay)
   tui.addInputListener((data) => {
     if (!activeOverlay && matchesKey(data, Key.ctrl("c"))) {
       stop();
       process.exit(0);
+    }
+    if (!activeOverlay && matchesKey(data, Key.escape)) {
+      const s = harness.store.getSurface(state.activeSurfaceId);
+      if (s?.foregroundBranchId && harness.abortActiveTurn(s.foregroundBranchId, "Interrupted via Esc")) {
+        lastNotice = "interrupting…";
+        refreshStatus();
+        return { consume: true };
+      }
     }
     return undefined;
   });
@@ -272,13 +350,8 @@ export async function runTuiApp(harness: DefaultIthacaHarness, state: CliSession
           surfaceId: state.activeSurfaceId,
           text,
         });
-        if (result.assistantEvent) {
-          const reply = assistantTextOf(result.assistantEvent.payload);
-          if (reply) appendAssistant(reply);
-        }
-        lastNotice = "";
+        if (harness.store.getSurface(state.activeSurfaceId)?.foregroundBranchId === result.branchId) lastNotice = "";
       } catch (error) {
-        lastNotice = "";
         appendNotice(ansi.red(`✗ ${error instanceof Error ? error.message : String(error)}`));
       }
       refreshStatus();
