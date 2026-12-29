@@ -256,7 +256,22 @@ export interface CarryEventPayload {
   originalActorId?: string;
 }
 
+export interface ContextViewFold {
+  fromEventId: string;
+  toEventId: string;
+  summary: string;
+}
+
+export interface ContextView {
+  v: 1;
+  /** Null starts a fresh view. A minor epoch extends its immutable predecessor. */
+  baseCheckpointEventId: string | null;
+  /** Inclusive closed turns. Everything between folds stays verbatim. */
+  folds: ContextViewFold[];
+}
+
 export interface CheckpointEventPayload {
+  view?: ContextView;
   recentUntrustedTokens?: string[];
   epochNo: number;
   inputHeadEventId: string;
@@ -617,6 +632,8 @@ export interface BranchProjectionInput {
   suffixInstruction?: {
     kind: "compact" | "distill";
     instruction: string;
+    /** Half-open interval in this exact ancestry snapshot. */
+    compactRange?: { start: number; end: number };
   };
   /** Effective tools offered to the model for this turn */
   modelTools: Tool[];
@@ -626,6 +643,13 @@ export interface BranchProjectionInput {
 }
 
 export interface ProjectedModelRequest {
+  frozenTokens?: number;
+  liveTailTokens?: number;
+  /** Private mapping for compiling the numeric compact suffix. */
+  compactionManifest?: {
+    turns: Array<{ fromEventId: string; toEventId: string }>;
+    eventIds: string[];
+  };
   policyVersion?: number;
   recalledCardIds?: string[];
   checkpointCardIds?: string[];

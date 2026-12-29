@@ -34,6 +34,7 @@ import {
 } from "../contracts/interfaces.ts";
 import type {
   AnchorRecord,
+  BranchProjectionInput,
   BranchRecord,
   BranchRole,
   BudgetLimits,
@@ -63,6 +64,7 @@ import {
   extractJsonObject,
   parseCompactionOutput,
   selectSafeCompactionCut,
+  type SafeCompactionCut,
 } from "./compaction.ts";
 
 export type HarnessEvent =
@@ -116,6 +118,14 @@ export interface HarnessOptions {
   autoDistillBackground?: boolean;
   /** Automatically run non-blocking background compaction when foreground crosses softLimitTokens (with sync fallback at hard limit). */
   autoCompactBackground?: boolean;
+}
+
+interface CompactionPlan {
+  snapshot: BranchProjectionInput;
+  inputHeadEventId: string;
+  cut: SafeCompactionCut;
+  previous?: CheckpointEventPayload;
+  major: boolean;
 }
 
 interface PreparedCompaction {
@@ -1044,7 +1054,7 @@ export class DefaultIthacaHarness implements IthacaHarness {
       }
       for (const id of projected.checkpointCardIds ?? []) {
         const card = this.store.getMemoryCard(id);
-        if (card?.status === "revoked" || card?.status === "superseded") {
+        if (!card || card.status !== "active" || (card.expiresAt != null && card.expiresAt <= now)) {
           throw new RequestConflictError("Checkpoint memory changed before model dispatch");
         }
       }
@@ -1655,76 +1665,58 @@ export class DefaultIthacaHarness implements IthacaHarness {
 
   private resolveCompactionPlan(
     branch: BranchRecord,
-    opts?: { keepRecentEvents?: number; coveredThroughEventId?: string; strictTokenBudget?: boolean },
-  ) {
-    if (!branch.headEventId) return null;
-    const identity = this.requireIdentity();
-    const ancestry = this.store.getAncestry(branch.headEventId);
-    const prevCheckpoint = branch.activeCheckpointEventId
-      ? (this.store.getEvent(branch.activeCheckpointEventId)?.payload as CheckpointEventPayload | undefined)
-      : undefined;
-
+    opts: { keepRecentEvents?: number; coveredThroughEventId?: string; major?: boolean; background?: boolean } = {},
+  ): CompactionPlan | null {
     const modelTools = this.effectiveToolsForBranch(branch);
-    const snap = this.store.getBranchProjectionInput(branch.id, { modelTools });
-
-    let cut = selectSafeCompactionCut({
-      ancestry,
-      toolInvocationsByAssistantEvent: snap.toolInvocationsByAssistantEvent,
-      prevCoveredThroughEventId: prevCheckpoint?.coveredThroughEventId ?? null,
-      keepRecentTokens: identity.config.compaction.keepRecentTokens,
-      keepRecentEvents: opts?.keepRecentEvents,
-      explicitCoveredThroughEventId: opts?.coveredThroughEventId,
-    });
-
-    // For manual `/compact` on short histories that fit inside keepRecentTokens, fall back to keeping 2 recent events.
-    if (!cut && !opts?.strictTokenBudget && opts?.keepRecentEvents === undefined && opts?.coveredThroughEventId === undefined) {
-      cut = selectSafeCompactionCut({
-        ancestry,
-        toolInvocationsByAssistantEvent: snap.toolInvocationsByAssistantEvent,
-        prevCoveredThroughEventId: prevCheckpoint?.coveredThroughEventId ?? null,
-        keepRecentTokens: identity.config.compaction.keepRecentTokens,
-        keepRecentEvents: 2,
-      });
+    const snapshot = this.store.getBranchProjectionInput(branch.id, { modelTools });
+    snapshot.workspaceKey = resolve(this.workspaceRootFor(snapshot.branch));
+    const { identity, activeCheckpoint, ancestryEvents: ancestry, toolInvocationsByAssistantEvent } = snapshot;
+    const inputHeadEventId = snapshot.branch.headEventId;
+    if (!inputHeadEventId) return null;
+    const previous = activeCheckpoint?.payload as CheckpointEventPayload | undefined;
+    const { softLimitTokens, keepRecentTokens, hardReserveTokens } = identity.config.compaction;
+    const projected = this.projector.projectTurn(snapshot);
+    const oversized = !!previous?.view && (projected.frozenTokens ?? 0) > softLimitTokens * 0.4;
+    if (opts.background) {
+      if (projected.tokenEstimate < softLimitTokens) return null;
+      if (previous && !oversized && projected.tokenEstimate < softLimitTokens + hardReserveTokens &&
+          (projected.liveTailTokens ?? 0) <= keepRecentTokens + 512) return null;
     }
-
-    if (!cut) return null;
-    return {
-      ancestry,
-      prevEpoch: prevCheckpoint?.epochNo ?? 0,
-      previousBoundary: prevCheckpoint?.coveredThroughEventId,
-      inputHeadEventId: branch.headEventId,
-      cut,
+    // Never extend a rejected chain. An independent view can recover using
+    // the authorized prefix plus the replayed tail under today's policy.
+    const major = !!opts.major || oversized || projected.checkpointBypassedForTaint;
+    const selection = {
+      ancestry, toolInvocationsByAssistantEvent, keepRecentTokens,
+      prevCoveredThroughEventId: previous?.coveredThroughEventId,
+      keepRecentEvents: opts.keepRecentEvents,
+      explicitCoveredThroughEventId: opts.coveredThroughEventId,
     };
+    let cut = selectSafeCompactionCut(selection);
+    if (!cut && !opts.background && opts.keepRecentEvents === undefined && opts.coveredThroughEventId === undefined) {
+      cut = selectSafeCompactionCut({ ...selection, keepRecentEvents: opts.major ? 0 : 2 });
+    }
+    return cut ? { snapshot, inputHeadEventId, cut, previous, major } : null;
   }
 
   private async prepareCompaction(
-    branchId: string,
-    opts?: {
-      keepRecentEvents?: number;
-      coveredThroughEventId?: string;
-      strictTokenBudget?: boolean;
-      mode?: "async" | "sync_hard_limit" | "manual";
-      signal?: AbortSignal;
-    },
-  ): Promise<PreparedCompaction | null> {
-    const branch = this.requireBranch(branchId);
-    const identity = this.requireIdentity();
-    const surface = this.requireSurface(branch.surfaceId);
-    if (!branch.headEventId) {
-      if (opts?.strictTokenBudget) return null;
-      throw new RequestConflictError(`Branch ${branchId} has no events to compact`);
-    }
-
-    const plan = this.resolveCompactionPlan(branch, opts);
-    if (!plan) {
-      if (opts?.strictTokenBudget) return null;
-      throw new RequestConflictError(`No eligible safe cut to compact on branch ${branchId}`);
-    }
-
-    const { ancestry, prevEpoch, inputHeadEventId, cut } = plan;
-    const projected = this.project(branchId, {
-      kind: "compact",
-      instruction: buildCompactInstruction({ prevEpoch, keptEventCount: cut.keptCount }),
+    plan: CompactionPlan,
+    opts: { mode: "async" | "sync_hard_limit" | "manual"; signal: AbortSignal },
+  ): Promise<PreparedCompaction> {
+    const { snapshot, previous, inputHeadEventId, cut, major } = plan;
+    const { identity, surface, branch, ancestryEvents: ancestry } = snapshot;
+    const branchId = branch.id;
+    const prevEpoch = previous?.epochNo ?? 0;
+    const previousIndex = ancestry.findIndex(event => event.id === previous?.coveredThroughEventId);
+    const baseCheckpointEventId = major ? null : branch.activeCheckpointEventId;
+    const projected = this.projector.projectTurn({
+      ...snapshot,
+      suffixInstruction: {
+        kind: "compact",
+        compactRange: { start: major ? 0 : previousIndex + 1, end: cut.cutIndex + 1 },
+        instruction: buildCompactInstruction({
+          prevEpoch, major, previousView: !!previous?.view, keptEventCount: cut.keptCount,
+        }),
+      },
     });
 
     this.emit({
@@ -1732,16 +1724,16 @@ export class DefaultIthacaHarness implements IthacaHarness {
       branchId,
       tokenEstimate: projected.tokenEstimate,
       softLimitTokens: identity.config.compaction.softLimitTokens,
-      mode: opts?.mode ?? "manual",
+      mode: opts.mode,
     });
 
     const message = await this.completeModel({
       branch,
       modelRef: this.resolveModelRef("compact"),
       projected,
-      signal: opts?.signal,
+      signal: opts.signal,
     }, "compact");
-    opts?.signal?.throwIfAborted();
+    opts.signal.throwIfAborted();
     if (message.content.some(block => block.type === "toolCall")) {
       throw new RequestConflictError("Unexpected tool call in compaction response");
     }
@@ -1749,23 +1741,23 @@ export class DefaultIthacaHarness implements IthacaHarness {
     const parsed = parseCompactionOutput(
       rawText,
       `Compacted history through ${cut.coveredThroughEventId}`,
+      projected.compactionManifest?.turns,
     );
 
-    const cutIdx = cut.cutIndex >= 0 ? cut.cutIndex : ancestry.findIndex((e) => e.id === cut.coveredThroughEventId);
-    const coveredSlice = cutIdx >= 0 ? ancestry.slice(0, cutIdx + 1) : ancestry;
-    const taintCeiling = this.policy.unionScopes(
-      ...coveredSlice.map((e) => e.secrecy),
-      this.requireBranch(branchId).taint,
-    );
-
+    const coveredSlice = ancestry.slice(0, cut.cutIndex + 1);
     const view = this.memoryView(branch);
     const authorized = coveredSlice.filter(event => this.policy.canFlow(event.secrecy, view.clearance, view.revokedScopes));
     const derived = new Set([...projected.activeCardIds, ...(projected.checkpointCardIds ?? [])]);
+    const taintCeiling = this.policy.unionScopes(
+      branch.taint.filter(tag => this.policy.canFlow([tag], view.clearance, view.revokedScopes)),
+      ...authorized.map(event => event.secrecy),
+      ...snapshot.cards.filter(card => derived.has(card.id)).map(card => card.secrecy),
+    );
     // Resolve candidates against the persisted raw owner event, never the
     // model's interpretation or a checkpoint, carried quote or tool echo.
     const latestFacts = new Map<string, { index: number; fact: AutoFactInput }>();
     if (branch.role === "main" && parsed.memoryCandidates?.length) {
-      const previousSeq = coveredSlice.find(event => event.id === plan.previousBoundary)?.seq ?? -1;
+      const previousSeq = ancestry[previousIndex]?.seq ?? -1;
       const untrustedTokens = compactionUntrustedTokens(authorized);
       for (const claim of parsed.memoryCandidates) {
         if (!claim || typeof claim !== "object" || !("quote" in claim)) continue;
@@ -1783,6 +1775,8 @@ export class DefaultIthacaHarness implements IthacaHarness {
       }
     }
 
+    const manifest = projected.compactionManifest;
+    if (parsed.folds && !manifest) throw new RequestConflictError("Missing compaction manifest");
     const payload: CheckpointEventPayload = {
       epochNo: prevEpoch + 1,
       inputHeadEventId,
@@ -1792,7 +1786,8 @@ export class DefaultIthacaHarness implements IthacaHarness {
       openQuestions: parsed.openQuestions,
       ...(parsed.keyDecisions.length ? { keyDecisions: parsed.keyDecisions } : {}),
       ...(parsed.userIntentVerbatim.length ? { userIntentVerbatim: parsed.userIntentVerbatim } : {}),
-      derivedFromEventIds: coveredSlice.map((e) => e.id),
+      ...(parsed.folds ? { view: { v: 1, baseCheckpointEventId, folds: parsed.folds } } : {}),
+      derivedFromEventIds: parsed.folds && manifest ? manifest.eventIds : coveredSlice.map(event => event.id),
       derivedFromCardIds: [...derived],
       recentUntrustedTokens: recentMemoryWindow(authorized).tokens,
       taintCeiling,
@@ -1877,11 +1872,7 @@ export class DefaultIthacaHarness implements IthacaHarness {
     const surface = this.store.getSurface(branch.surfaceId);
     if (!surface || surface.foregroundBranchId !== branchId) return null;
 
-    const identity = this.requireIdentity();
-    const projected = this.project(branchId);
-    if (projected.tokenEstimate < identity.config.compaction.softLimitTokens) return null;
-
-    const plan = this.resolveCompactionPlan(branch, { strictTokenBudget: true });
+    const plan = this.resolveCompactionPlan(branch, { background: true });
     if (!plan) return null;
 
     const controller = new AbortController();
@@ -1889,12 +1880,8 @@ export class DefaultIthacaHarness implements IthacaHarness {
 
     const task = (async () => {
       try {
-        const prepared = await this.prepareCompaction(branchId, {
-          strictTokenBudget: true,
-          mode: "async",
-          signal: controller.signal,
-        });
-        if (!prepared || controller.signal.aborted) return;
+        const prepared = await this.prepareCompaction(plan, { mode: "async", signal: controller.signal });
+        if (controller.signal.aborted) return;
 
         const current = this.store.getBranch(branchId);
         const currentSurface = current ? this.store.getSurface(current.surfaceId) : null;
@@ -1943,18 +1930,17 @@ export class DefaultIthacaHarness implements IthacaHarness {
    */
   async compact(
     branchId: string,
-    opts?: { keepRecentEvents?: number; coveredThroughEventId?: string; mode?: "manual" | "sync_hard_limit"; signal?: AbortSignal },
+    opts?: { keepRecentEvents?: number; coveredThroughEventId?: string; major?: boolean; mode?: "manual" | "sync_hard_limit"; signal?: AbortSignal },
   ): Promise<EventRecord> {
     if (this.suffixControllers.has(branchId)) throw new RequestConflictError("A suffix request is already running");
     const controller = new AbortController();
     this.suffixControllers.set(branchId, { kind: "compact", controller });
     const signal = opts?.signal ? AbortSignal.any([opts.signal, controller.signal]) : controller.signal;
     try {
-      const prepared = await this.prepareCompaction(branchId, { ...opts, mode: opts?.mode ?? "manual", signal });
+      const plan = this.resolveCompactionPlan(this.requireBranch(branchId), opts);
+      if (!plan) throw new RequestConflictError("No eligible safe cut to compact on branch " + branchId);
+      const prepared = await this.prepareCompaction(plan, { mode: opts?.mode ?? "manual", signal });
       signal.throwIfAborted();
-      if (!prepared) {
-        throw new RequestConflictError("No eligible safe cut to compact on branch " + branchId);
-      }
       const checkpoint = this.commitPreparedCompaction(prepared, false);
       if (!checkpoint) throw new RequestConflictError("Compaction discarded for inactive branch " + branchId);
       return checkpoint;

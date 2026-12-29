@@ -1220,6 +1220,18 @@ export class SqliteIthacaStore implements IthacaStore {
       if ((expectedCheckpoint?.id ?? null) !== branch.activeCheckpointEventId) {
         throw new StaleEpochError("Active checkpoint changed since compaction started");
       }
+      if (payload.view) {
+        const { baseCheckpointEventId, folds } = payload.view;
+        if (baseCheckpointEventId !== null && baseCheckpointEventId !== branch.activeCheckpointEventId) {
+          throw new StaleEpochError("Context view must extend the active checkpoint");
+        }
+        const sources = new Set(payload.derivedFromEventIds);
+        for (const fold of folds) {
+          if (!sources.has(fold.fromEventId) || !sources.has(fold.toEventId)) {
+            throw new RequestConflictError("Context fold outside the compaction manifest");
+          }
+        }
+      }
       const previousEpoch = (expectedCheckpoint?.payload as CheckpointEventPayload | undefined)?.epochNo ?? 0;
       if (!Number.isSafeInteger(payload.epochNo) || payload.epochNo !== previousEpoch + 1) {
         throw new StaleEpochError("Checkpoint epoch must advance by one");
