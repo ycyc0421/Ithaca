@@ -41,7 +41,7 @@ Ithaca 用 **七条核心公理** 解决这些问题。
 
 ## 公理 4 · 用户态 ↔ 内核态（Trap 边界与最小特权）
 
-在接入定制 OS 内核或微虚拟机沙箱之前，Ithaca Harness 在用户态以单进程承担微内核职责（未来可平滑下沉至 VexelOS / 沙箱执行域）：
+Ithaca Harness 扮演 LLM 的微内核：
 
 - **用户态（LLM）**：只能看见干净投影上下文和受限工具面；模型调用工具或 `fork` 本质上是一次 `syscall / trap`，将控制权交回 Harness。
 - **内核态（Harness Trap）**：统一在 `beforeTurn` / `beforeTool` / `beforeFork` 执行确定性特权检查（动态权限交集、IFC 污点校验、共享预算账本、工具组闭合）。

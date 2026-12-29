@@ -8,7 +8,7 @@
 
 > **“拥有完成工作的经验，同时依然是那个出发前和你聊天的我。”**
 
-**Ithaca** 是一个极简、可原生分叉（Forkable）的个人智能体（Personal Agent）Harness，采用纯 TypeScript 实现，原生双兼容 **Node 24** 与 **Bun 1.4**，纯用户态单进程运行，无需容器、虚拟机或专用内核扩展。
+**Ithaca** 是一个极简、可原生分叉（Forkable）的个人智能体（Personal Agent）Harness，采用纯 TypeScript 实现，原生兼容 **Node 24** 与 **Bun 1.4**。
 
 它结合了 **Pi Agent 的减法美学与完全透明**，以及面向长期个人助理的系统原语：**不可变单前驱事件树、原生上下文 Fork、前台挂起按需 Split、非对称选择性 Join、Copy-on-Write 虚拟覆盖层与 IFC 信息流隔离**。
 
