@@ -2,8 +2,9 @@ import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node
 import { join, resolve } from "node:path";
 import { DatabaseSync, type SQLOutputValue, type StatementSync } from "node:sqlite";
 import { threadId } from "node:worker_threads";
+import { forbiddenMemoryDomain } from "../policy/auto-memory.ts";
 import { createWorkspaceView } from "../workspace/index.ts";
-import { estimateTokens, newId, requestFingerprint, sha256Hex } from "../contracts/ids.ts";
+import { canonicalJson, estimateTokens, newId, requestFingerprint, sha256Hex } from "../contracts/ids.ts";
 import {
   AnchorBoundaryError,
   BudgetExceededError,
@@ -18,6 +19,7 @@ import {
   type CompleteToolInvocationInput,
   type CreateArtifactInput,
   type CreateBranchFromAnchorInput,
+  type AutoFactInput,
   type CreateMemoryCardInput,
   type CreateProposalInput,
   type CreateSurfaceInput,
@@ -57,7 +59,7 @@ import type {
   ToolInvocationRecord,
   WorkspaceOverlayMap,
 } from "../contracts/types.ts";
-import { buildInitPragmas, SCHEMA_DDL, SCHEMA_VERSION } from "./schema.ts";
+import { buildInitPragmas, MEMORY_COLUMNS, SCHEMA_DDL, SCHEMA_VERSION } from "./schema.ts";
 
 type StoreOptions = { blobDir?: string; durability?: "normal" | "full" };
 type Binding = string | number | boolean | null | undefined;
@@ -180,6 +182,10 @@ function decode<T>(row: Record<string, SQLOutputValue>): T {
   return record as T;
 }
 
+function boundedCues(cues: string[] = []) {
+  return [...new Set(cues)].slice(0, 24).map(cue => cue.slice(0, 64).toWellFormed());
+}
+
 function union(...sets: string[][]) {
   return [...new Set(sets.flat())];
 }
@@ -230,6 +236,15 @@ export class SqliteIthacaStore implements IthacaStore {
     try {
       this.db.exec(buildInitPragmas(opts.durability));
       this.withImmediateTx(() => {
+        // Add columns before creating the partial index that references them.
+        const columns = this.db.prepare("PRAGMA table_info(memory_cards)").all();
+        if (columns.length) {
+          for (const [name, definition] of Object.entries(MEMORY_COLUMNS)) {
+            if (!columns.some(column => column.name === name)) {
+              this.db.exec(`ALTER TABLE memory_cards ADD COLUMN ${name} ${definition}`);
+            }
+          }
+        }
         this.db.exec(SCHEMA_DDL);
         this.run("INSERT OR IGNORE INTO schema_meta(key, value) VALUES ('version', ?)", String(SCHEMA_VERSION));
         const version = this.db.prepare("SELECT value FROM schema_meta WHERE key = 'version'").get();
@@ -739,6 +754,10 @@ export class SqliteIthacaStore implements IthacaStore {
     if ("receiptId" in payload) {
       this.checkRefs(identityId, [payload.receiptId, payload.proposalId, ...payload.acceptedCardIds]);
     }
+    if ("recalledCardIds" in payload && payload.recalledCardIds) this.checkRefs(identityId, payload.recalledCardIds);
+    if ("recentUntrustedTokens" in payload && (payload.recentUntrustedTokens?.length ?? 0) > 64) {
+      throw new RequestConflictError("Too many recent untrusted tokens");
+    }
     if ("injectedCardIds" in payload) {
       this.checkRefs(identityId, [
         ...payload.injectedCardIds,
@@ -890,7 +909,7 @@ export class SqliteIthacaStore implements IthacaStore {
         surfaceId,
         branchId,
         kind: "assistant",
-        payload: { message: assistantMessage },
+        payload: { message: assistantMessage, recalledCardIds: input.recalledCardIds },
         audience: input.audience,
         secrecy: input.secrecy,
         evidenceKind: "model_inference",
@@ -1138,11 +1157,11 @@ export class SqliteIthacaStore implements IthacaStore {
       }
       let newUserEvent: EventRecord | null = null;
       if (input.newUserMessage) {
-        const { text, actorId, idempotencyKey } = input.newUserMessage;
+        const { text, actorId, idempotencyKey, workspaceKey } = input.newUserMessage;
         newUserEvent = this.append({
           ...target,
           kind: "user",
-          payload: { text, actorId },
+          payload: { text, actorId, workspaceKey },
           idempotencyKey,
           secrecy: allowedScopes,
           evidenceKind: "user_statement",
@@ -1215,12 +1234,23 @@ export class SqliteIthacaStore implements IthacaStore {
         }
       }
       this.requireBoundary(branchId);
+      const createdFacts: MemoryCardRecord[] = [];
+      for (const fact of input.autoFacts ?? []) {
+        if (fact.identityId !== identityId || fact.audienceId !== surfaceId) continue;
+        // A delayed compact pass can backfill a slot, never overwrite a live
+        // decision or revive a tombstone, even across connections.
+        if (this.rows("memory_cards", "identity_id = ? AND canonical_key = ? LIMIT 1", identityId, fact.canonicalKey).length) continue;
+        createdFacts.push(this.upsertFact(fact).card);
+      }
       const checkpointEvent = this.append({
         identityId,
         surfaceId,
         branchId,
         kind: "checkpoint",
-        payload,
+        payload: {
+          ...payload,
+          derivedFromCardIds: union(payload.derivedFromCardIds, createdFacts.map(card => card.id)),
+        },
         audience: input.audience,
         secrecy: input.secrecy,
         evidenceKind: "model_inference",
@@ -1229,7 +1259,7 @@ export class SqliteIthacaStore implements IthacaStore {
         "UPDATE branches SET active_checkpoint_event_id = ? WHERE id = ? AND active_checkpoint_event_id IS ?",
       ).run(checkpointEvent.id, branchId, branch.activeCheckpointEventId);
       if (!updated.changes) throw new StaleEpochError("Active checkpoint changed");
-      return { branch: this.require("branches", branchId), checkpointEvent };
+      return { branch: this.require("branches", branchId), checkpointEvent, createdFacts };
     });
   }
 
@@ -1503,7 +1533,7 @@ export class SqliteIthacaStore implements IthacaStore {
       }
       const intent: JoinIntent = {
         requestId, fingerprint, owner, receiptId: newId("rc"), targetBranchId: targetId,
-        targetWorkspaceRoot: target.workspaceRef ? resolve(target.workspaceRef) : null,
+        targetWorkspaceRoot: options.workspaceKey ?? (target.workspaceRef ? resolve(target.workspaceRef) : null),
         policyVersion, selections, decisions: [],
       };
       this.prepareItems(proposal, intent, options);
@@ -1570,6 +1600,8 @@ export class SqliteIthacaStore implements IthacaStore {
         // Claim the lineage now. The nullable receipt FK is linked in Tx2.
         const card = this.insertCard({
           ...draft,
+          memoryTier: "explicit",
+          canonicalKey: null,
           identityId: proposal.identityId,
           lineageId: draft.lineageId ?? undefined,
           status: "active",
@@ -1694,6 +1726,7 @@ export class SqliteIthacaStore implements IthacaStore {
       "UPDATE proposals SET items_json = ?, status = ? WHERE id = ?",
       JSON.stringify(proposal.items), status, proposalId,
     );
+    let receiptEventId: string | undefined;
     if (summaries.length || acceptedCardIds.length || appliedPatchPaths.length) {
       const note: ReceiptNotePayload = {
         receiptId, proposalId, sourceBranchId: proposal.branchId,
@@ -1712,7 +1745,26 @@ export class SqliteIthacaStore implements IthacaStore {
           payload: note, secrecy: [...scopes], audience: this.require("surfaces", target.surfaceId).allowedScopes,
           evidenceKind: "execution_receipt",
         });
+        receiptEventId = event.id;
         this.run("UPDATE receipts SET applied_event_id = ? WHERE id = ?", event.id, receiptId);
+      }
+    }
+    // Index accepted work as a scoped receipt, never as a user preference.
+    // This also runs on recovery, in the same transaction as the receipt.
+    const workspaceKey = intent.targetWorkspaceRoot;
+    const source = this.branchFor(identityId, proposal.branchId);
+    if (source.role === "work" && workspaceKey &&
+        (summaries.length || appliedPatchPaths.length)) {
+      const body = [...summaries, ...appliedPatchPaths].join(" · ").replace(/\s+/g, " ").trim();
+      if (body && !forbiddenMemoryDomain(body) && !/用户偏好|user prefers|user preference/i.test(body)) {
+        this.upsertFact({
+          identityId, audienceId: target.surfaceId, scope: "project", workspaceKey,
+          canonicalKey: canonicalJson([target.surfaceId, workspaceKey, "receipt", receiptId]),
+          title: "Accepted work · " + body.slice(0, 56).toWellFormed(),
+          body: body.slice(0, 240).toWellFormed(), cues: appliedPatchPaths, secrecy: [...scopes],
+          evidenceKind: "execution_receipt", evidenceRefs: [receiptEventId ?? receiptId],
+          originProposalId: proposalId, originReceiptId: receiptId,
+        });
       }
     }
     return {
@@ -1736,6 +1788,57 @@ export class SqliteIthacaStore implements IthacaStore {
 
   createMemoryCard(input: CreateMemoryCardInput) {
     return this.withImmediateTx(() => this.insertCard(input));
+  }
+
+  upsertAutoFactCard(input: AutoFactInput) {
+    return this.withImmediateTx(() => this.upsertFact(input));
+  }
+
+  private upsertFact(input: AutoFactInput) {
+    const { identityId, canonicalKey } = input;
+    const workspaceKey = input.workspaceKey ? resolve(input.workspaceKey) : null;
+    if (!canonicalKey.trim()) throw new RequestConflictError("Missing canonical key");
+    const active = this.rows("memory_cards",
+      "identity_id = ? AND canonical_key = ? AND status = 'active'", identityId, canonicalKey)[0];
+    const previous = input.supersedesCardId
+      ? assertOwner(identityId, this.require("memory_cards", input.supersedesCardId)) : active;
+    if (previous && (previous.status !== "active" || previous.memoryTier !== "auto_fact" ||
+        previous.audienceId !== input.audienceId || previous.workspaceKey !== workspaceKey ||
+        (active && active.id !== previous.id))) {
+      throw new RequestConflictError("Invalid auto-fact supersession");
+    }
+    // An old compact callback or a retried user event must never revive a forgotten value.
+    if (input.evidenceKind === "user_statement") {
+      const root = this.require("events", input.evidenceRefs[0]!);
+      assertOwner(identityId, root);
+      const latest = this.rows("memory_cards",
+        "identity_id = ? AND canonical_key = ? ORDER BY rowid DESC LIMIT 1", identityId, canonicalKey)[0];
+      if (latest?.evidenceKind === "user_statement" && latest.evidenceRefs[0]) {
+        const prior = this.getEvent(latest.evidenceRefs[0]);
+        if (prior && prior.seq >= root.seq) return { card: latest, changed: false };
+      }
+    }
+    if (previous && previous.body === input.body && previous.title === input.title &&
+        previous.canonicalKey === canonicalKey && previous.expiresAt === (input.expiresAt ?? null) &&
+        canonicalJson(previous.secrecy) === canonicalJson(input.secrecy) &&
+        canonicalJson(previous.validUnder) === canonicalJson(input.validUnder ?? {}) &&
+        canonicalJson(previous.cues) === canonicalJson(boundedCues(input.cues)) &&
+        canonicalJson(previous.tags) === canonicalJson(input.tags ?? [])) {
+      return { card: previous, changed: false };
+    }
+    const card = this.insertCard({
+      ...input, supersedesCardId: previous?.id, status: "active", memoryTier: "auto_fact", pinned: false,
+    });
+    return { card, changed: true };
+  }
+
+  retractMemoryCard(identityId: string, cardId: string) {
+    return this.withImmediateTx(() => {
+      const card = assertOwner(identityId, this.require("memory_cards", cardId));
+      if (card.status !== "active") return null;
+      this.run("UPDATE memory_cards SET status = 'revoked' WHERE id = ?", cardId);
+      return this.require("memory_cards", cardId);
+    });
   }
 
   private insertCard(input: CreateMemoryCardInput) {
@@ -1784,6 +1887,11 @@ export class SqliteIthacaStore implements IthacaStore {
       title: input.title,
       body: input.body,
       pinned: input.pinned ?? false,
+      memory_tier: input.memoryTier ?? "explicit",
+      canonical_key: input.canonicalKey,
+      workspace_key: input.workspaceKey ? resolve(input.workspaceKey) : null,
+      cues_json: JSON.stringify(boundedCues(input.cues)),
+      expires_at: input.expiresAt,
       status: input.status,
       evidence_kind: input.evidenceKind,
       evidence_refs_json: JSON.stringify(input.evidenceRefs),
@@ -1888,7 +1996,7 @@ export class SqliteIthacaStore implements IthacaStore {
     if (branch.role !== "work" || !branch.originAnchorId) return cards;
     const anchor = assertOwner(branch.identityId, this.require("anchors", branch.originAnchorId));
     const frozen = new Set(anchor.activeCardIds);
-    return cards.filter(card => card.status === "active" && frozen.has(card.id));
+    return cards.filter(card => card.memoryTier === "auto_fact" || (card.status === "active" && frozen.has(card.id)));
   }
 
   getBranchProjectionInput(
@@ -1925,6 +2033,8 @@ export class SqliteIthacaStore implements IthacaStore {
       );
       return {
         ...options,
+        nowMs: Date.now(),
+        removedCardIds: removed.map(card => card.id),
         identity,
         surface,
         branch,

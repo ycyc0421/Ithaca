@@ -25,6 +25,11 @@ import {
 import { ProposalReviewOverlay } from "./review-overlay.ts";
 import { ansi, EDITOR_THEME, MARKDOWN_THEME, shortId } from "./theme.ts";
 
+function memoryNotice(event: Extract<HarnessEvent, { type: "memory_updated" }>, state: CliSessionState) {
+  if (state.config?.memoryNotices === false || event.surfaceId !== state.activeSurfaceId) return;
+  return ansi.dim(`· ${event.action}: ${event.title.replace(/[\p{Cc}\s]+/gu, " ").slice(0, 72)}`);
+}
+
 function assistantTextOf(payload: unknown): string {
   const msg = (payload as { message?: AssistantMessage })?.message;
   if (!msg) return "";
@@ -142,6 +147,11 @@ export async function runTuiApp(harness: DefaultIthacaHarness, state: CliSession
 
   const unsubscribe = harness.onEvent((event: HarnessEvent) => {
     switch (event.type) {
+      case "memory_updated": {
+        const notice = memoryNotice(event, state);
+        if (notice) appendNotice(notice);
+        break;
+      }
       case "assistant_stream": {
         if (!event.isForeground || harness.store.getSurface(state.activeSurfaceId)?.foregroundBranchId !== event.branchId) return;
         if (event.kind === "thinking_delta" && event.delta) {
@@ -380,6 +390,11 @@ export async function runPlainRepl(harness: DefaultIthacaHarness, state: CliSess
   if (recovered.interruptedBranches.length > 0) {
     console.log(`Recovered ${recovered.interruptedBranches.length} interrupted run(s).`);
   }
+  const unsubscribe = harness.onEvent(event => {
+    if (event.type !== "memory_updated") return;
+    const notice = memoryNotice(event, state);
+    if (notice) console.log(notice);
+  });
   const rl = createInterface({ input: process.stdin, output: process.stdout, prompt: "you> " });
   rl.prompt();
   for await (const line of rl) {
@@ -410,5 +425,6 @@ export async function runPlainRepl(harness: DefaultIthacaHarness, state: CliSess
   }
   rl.close();
   await harness.waitForBackgroundWork();
+  unsubscribe();
   harness.store.close();
 }

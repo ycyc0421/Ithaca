@@ -229,11 +229,15 @@ export type EventKind =
   | "fork_context";
 
 export interface UserEventPayload {
+  quoted?: boolean;
+  isSynthetic?: boolean;
+  workspaceKey?: string;
   text: string;
   actorId?: string;
 }
 
 export interface AssistantEventPayload {
+  recalledCardIds?: string[];
   message: AssistantMessage;
 }
 
@@ -253,6 +257,7 @@ export interface CarryEventPayload {
 }
 
 export interface CheckpointEventPayload {
+  recentUntrustedTokens?: string[];
   epochNo: number;
   inputHeadEventId: string;
   coveredThroughEventId: string;
@@ -296,6 +301,9 @@ export interface StatusEventPayload {
 }
 
 export interface ForkContextPayload {
+  recentUntrustedTokens?: string[];
+  userConstraints?: string[];
+  workspaceBaseline?: Record<string, string>;
   goal: string;
   workInstructions?: string;
   injectedCardIds: string[];
@@ -515,7 +523,15 @@ export type MemoryCardStatus =
   | "superseded"
   | "revoked";
 
-export interface MemoryCardRecord {
+export interface MemoryCardFields {
+  memoryTier?: "explicit" | "auto_fact";
+  canonicalKey?: string | null;
+  workspaceKey?: string | null;
+  cues?: string[];
+  expiresAt?: number | null;
+}
+
+export interface MemoryCardRecord extends MemoryCardFields {
   id: string;
   identityId: string;
   lineageId: string;
@@ -574,6 +590,10 @@ export interface ProjectionCapabilities {
 }
 
 export interface BranchProjectionInput {
+  nowMs?: number;
+  workspaceKey?: string;
+  workspaceBaseline?: Record<string, string>;
+  removedCardIds?: string[];
   identity: IdentityRecord;
   surface: SurfaceRecord;
   branch: BranchRecord;
@@ -605,6 +625,9 @@ export interface BranchProjectionInput {
 }
 
 export interface ProjectedModelRequest {
+  policyVersion?: number;
+  recalledCardIds?: string[];
+  checkpointCardIds?: string[];
   context: Context;
   toolChoice?: ToolChoice;
   prefixDigest: string;

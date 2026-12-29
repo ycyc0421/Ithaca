@@ -49,6 +49,7 @@ export interface IthacaUserConfig {
   roleModels?: Partial<Record<BranchRole, string | ModelRef>>;
   forkMode?: ForkMode;
   foregroundWriteMode?: ForegroundWriteMode;
+  memoryNotices?: boolean;
   autoCompactBackground?: boolean;
   autoDistillBackground?: boolean;
   providers?: Record<string, CustomProviderConfig>;
@@ -72,6 +73,7 @@ export interface LoadedIthacaConfig {
   roleModels?: Partial<Record<BranchRole, ModelRef>>;
   forkMode: ForkMode;
   foregroundWriteMode: ForegroundWriteMode;
+  memoryNotices?: boolean;
   autoCompactBackground: boolean;
   autoDistillBackground: boolean;
   providers: Record<string, CustomProviderConfig>;
@@ -103,7 +105,7 @@ const VALID_APIS = new Set<CustomProviderApi>([
 ]);
 
 /** Keys forbidden in untrusted repo-local `<workspace>/.ithaca/config.json`. */
-const PROJECT_RESTRICTED_KEYS = new Set(["providers", "name", "systemPrompt"]);
+const PROJECT_RESTRICTED_KEYS = new Set(["providers", "name", "systemPrompt", "memoryNotices"]);
 
 export function parseModelRef(raw: string | ModelRef, sourceLabel = "model"): ModelRef {
   if (typeof raw === "string") {
@@ -199,6 +201,13 @@ function validateUserConfig(raw: Record<string, unknown>, filePath: string): Ith
       throw new Error(`Config field "foregroundWriteMode" in ${filePath} must be "fork_only" or "auto_fold".`);
     }
     out.foregroundWriteMode = raw.foregroundWriteMode;
+  }
+
+  if (raw.memoryNotices !== undefined) {
+    if (typeof raw.memoryNotices !== "boolean") {
+      throw new Error(`Config field "memoryNotices" in ${filePath} must be a boolean.`);
+    }
+    out.memoryNotices = raw.memoryNotices;
   }
 
   if (raw.autoCompactBackground !== undefined) {
@@ -461,6 +470,7 @@ export function loadIthacaConfig(opts: {
     roleModels: Object.keys(roleModels).length > 0 ? roleModels : undefined,
     forkMode,
     foregroundWriteMode,
+    memoryNotices: globalCfg.memoryNotices ?? true,
     autoCompactBackground: projectCfg.autoCompactBackground ?? globalCfg.autoCompactBackground ?? true,
     autoDistillBackground: projectCfg.autoDistillBackground ?? globalCfg.autoDistillBackground ?? false,
     providers: globalCfg.providers ?? {},
@@ -492,6 +502,7 @@ export const STARTER_CONFIG: IthacaUserConfig = {
   name: "Ithaca",
   forkMode: "model_assisted",
   foregroundWriteMode: "fork_only",
+  memoryNotices: true,
   autoCompactBackground: true,
   compaction: {
     softLimitTokens: 32_000,

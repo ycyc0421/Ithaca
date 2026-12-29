@@ -39,7 +39,9 @@ export const SLASH_COMMANDS: SlashCommand[] = [
   { name: "accept", description: "Accept proposal item(s) directly", argumentHint: "<proposalId> <itemId...>" },
   { name: "reject", description: "Reject proposal item(s) directly", argumentHint: "<proposalId> <itemId...>" },
   { name: "inspect", description: "Inspect exact LLM prompt/tools or an entity/artifact by ID", argumentHint: "[ref]" },
-  { name: "cards", description: "List memory cards (active, candidate, stale, revoked)" },
+  { name: "memory", description: "List active memories and their keys" },
+  { name: "forget", description: "Forget one memory", argumentHint: "<cardShortId|query>" },
+  { name: "cards", description: "List memory cards and their history" },
   { name: "surface", description: "Switch or create an audience surface (e.g. private, group:lab)", argumentHint: "<surfaceId>" },
   { name: "revoke", description: "Live-revoke a scope or glob path (T11)", argumentHint: "<scope>" },
   { name: "cancel", description: "Cancel a background work branch", argumentHint: "<branchId>" },
@@ -231,7 +233,7 @@ export async function executeSlashCommand(
       const fg = surface.foregroundBranchId ? harness.store.getBranch(surface.foregroundBranchId) : null;
       const work = harness.store.listBranches(identity.id, { surfaceId: surface.id, role: "work" });
       const openProps = harness.store.listProposals(identity.id, { surfaceId: surface.id, status: "open" });
-      const cards = harness.store.listMemoryCards(identity.id, { status: ["active", "stale"] });
+      const cards = harness.visibleMemoryCards(surface.id);
       const tokenEstimate = fg ? statusTokens(harness, fg, identity.policyVersion) : null;
       const cacheTotal = identity.budgetUsed.inputTokens + identity.budgetUsed.cacheReadTokens;
       const hitStr =
@@ -261,7 +263,7 @@ export async function executeSlashCommand(
           `  Usage      : ${identity.budgetUsed.inputTokens + identity.budgetUsed.outputTokens} tok, ${identity.budgetUsed.turns} turns total, reserved=${identity.budgetReservedTokens}`,
           `  Budget     : ${state.config?.budgetLimit.maxTokens ?? identity.budgetLimit.maxTokens} tok, ${state.config?.budgetLimit.maxTurns ?? identity.budgetLimit.maxTurns} turns per run`,
           `  KV Cache   : read=${identity.budgetUsed.cacheReadTokens} tok, write=${identity.budgetUsed.cacheWriteTokens} tok${hitStr}`,
-          `  Work / Box : ${work.length} work branch(es) · ${openProps.length} open proposal(s) · ${cards.length} active/stale card(s)`,
+          `  Work / Box : ${work.length} work branch(es) · ${openProps.length} open proposal(s) · ${cards.length} active card(s)`,
         ].join("\n"),
       };
     }
@@ -478,15 +480,28 @@ export async function executeSlashCommand(
       };
     }
 
+    case "forget": {
+      if (!rest) return { output: "Usage: /forget <cardShortId|query>" };
+      const cards = harness.visibleMemoryCards(surface.id);
+      const byId = cards.filter(card => card.id === rest || shortId(card.id) === rest);
+      const matches = byId.length ? byId : cards.filter(card =>
+        [card.title, card.body, card.canonicalKey, ...card.tags, ...(card.cues ?? [])]
+          .some(field => field?.toLowerCase().includes(rest.toLowerCase())));
+      if (matches.length > 1) return { output: "Multiple matching memories. Use a short ID from /memory." };
+      const card = matches[0];
+      if (!card || !harness.forgetMemoryCard(surface.id, card.id)) return { output: "No matching memory." };
+      return {};
+    }
+    case "memory":
     case "cards": {
-      const cards = harness.store.listMemoryCards(identity.id);
+      const cards = harness.visibleMemoryCards(surface.id, cmd === "cards");
       if (!cards.length) return { output: ansi.gray("No memory cards yet.") };
       const lines = [ansi.bold(`Memory Cards (${cards.length}):`)];
       for (const c of cards) {
         const pin = c.pinned ? ansi.yellow("★ ") : "  ";
         lines.push(
           `${pin}${ansi.cyan(shortId(c.id))} [${c.status}/${c.scope}] ${ansi.bold(c.title)} ` +
-            ansi.gray(`(${c.evidenceKind}, aud=${c.audienceId})`),
+            ansi.gray(`(${c.memoryTier ?? "explicit"}, key=${c.canonicalKey ?? "—"}, ${c.evidenceKind}, aud=${c.audienceId})`),
         );
         lines.push(`     ${c.body}`);
       }

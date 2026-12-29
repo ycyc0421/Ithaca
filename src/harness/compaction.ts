@@ -12,6 +12,7 @@ export interface SafeCompactionCut {
 }
 
 export interface ParsedCompactionOutput {
+  memoryCandidates?: unknown[];
   summary: string;
   rescuedConstraints: string[];
   openQuestions: string[];
@@ -107,6 +108,7 @@ export function parseCompactionOutput(rawText: string, fallbackSummary: string):
   const { activeConstraints, rescuedConstraints, openQuestions, keyDecisions = [], userIntentVerbatim = [] } = parsed;
   return {
     summary,
+    ...(Array.isArray(parsed.memoryCandidates) ? { memoryCandidates: parsed.memoryCandidates.slice(0, 16) } : {}),
     rescuedConstraints: stringArray(activeConstraints ?? rescuedConstraints, "activeConstraints"),
     openQuestions: stringArray(openQuestions, "openQuestions"),
     keyDecisions: stringArray(keyDecisions, "keyDecisions"),
@@ -153,6 +155,7 @@ export function buildCompactInstruction(opts: {
   const parts: string[] = [
     'Produce a high-fidelity compaction checkpoint as a single JSON object (no markdown prose outside JSON): {"summary": string, "userIntentVerbatim": string[], "activeConstraints": string[], "keyDecisions": string[], "openQuestions": string[]}.',
   ];
+  parts.push('Optional "memoryCandidates": [{"slot":"tests|pkg|docs|indent|format|reply|seat","value":string,"quote":string}]. Cite the full exact original user message for each durable preference in the covered history.');
   if (opts.keptSlice) {
     parts.push(compactBoundary(opts.keptSlice));
   } else if (opts.keptEventCount > 0) {
