@@ -8,6 +8,7 @@ import type {
   BranchRole,
   CarryEventPayload,
   CheckpointEventPayload,
+  ContextViewFold,
   EventRecord,
   ForkContextPayload,
   MemoryCardRecord,
@@ -17,7 +18,7 @@ import type {
   UserEventPayload,
 } from "../contracts/types.ts";
 import { eligibleCard, escapeMemory, isCardIfcAllowed, selectPassiveRecallCards, type RecallView } from "../policy/passive-recall.ts";
-import { resolveCompactBoundary } from "../harness/compaction.ts";
+import { buildTurnManifest, resolveCompactBoundary } from "../harness/compaction.ts";
 
 function user(content: string, timestamp = 0): UserMessage {
   return { role: "user", content, timestamp };
@@ -70,7 +71,7 @@ function memoryIndex(cards: MemoryCardRecord[], budget: number, limit = Infinity
   return { ids, header: text ? user(text) : undefined, cost: estimateTokens(text) };
 }
 
-function renderEvent(event: EventRecord): UserMessage {
+function renderEvent(event: EventRecord, eligibleIds: Set<string>): UserMessage {
   const { kind, payload, createdAt } = event;
   switch (kind) {
     case "user":
@@ -84,6 +85,8 @@ function renderEvent(event: EventRecord): UserMessage {
       return user(`[Steer update]: ${(payload as UserEventPayload).text}`, createdAt);
     case "fork_context": {
       const { recentUntrustedTokens, workspaceBaseline, ...context } = payload as ForkContextPayload;
+      context.injectedCardIds = context.injectedCardIds.filter(id => eligibleIds.has(id));
+      context.injectedCardSnippets = context.injectedCardSnippets.filter(card => eligibleIds.has(card.cardId));
       return user(dataBlock("fork_context", context), createdAt);
     }
     default:
@@ -117,7 +120,7 @@ function closedResults(
   return results;
 }
 
-function replay(events: EventRecord[], groups: BranchProjectionInput["toolInvocationsByAssistantEvent"]) {
+function replay(events: EventRecord[], groups: BranchProjectionInput["toolInvocationsByAssistantEvent"], eligibleIds: Set<string>) {
   const results = new Map<string, ToolResultEventPayload>();
   for (const event of events) {
     if (event.kind === "tool_result") results.set(event.id, event.payload as ToolResultEventPayload);
@@ -145,7 +148,7 @@ function replay(events: EventRecord[], groups: BranchProjectionInput["toolInvoca
         if (invocation.resultEventId && group.length) replayedIds.add(invocation.resultEventId);
       }
     } else {
-      const message = renderEvent(event);
+      const message = renderEvent(event, eligibleIds);
       if (event.kind === "user" || event.kind === "fork_context") userMessages.set(event.id, message);
       messages.push(message);
     }
@@ -154,6 +157,163 @@ function replay(events: EventRecord[], groups: BranchProjectionInput["toolInvoca
     trailingReceipts = event.kind === "receipt_note" ? trailingReceipts + 1 : 0;
   }
   return { messages, userMessages, replayedIds, trailingReceipts, omittedOpenToolGroupsCount };
+}
+
+interface Epoch {
+  author: EventRecord;
+  payload: CheckpointEventPayload;
+  boundary: number;
+  folds: Array<{ from: number; to: number; fold: ContextViewFold }>;
+}
+
+function resolveFolds(
+  payload: CheckpointEventPayload,
+  positions: Map<string, number>,
+  toolGroupSpans: Array<{ start: number; end: number; complete: boolean }>,
+  start: number,
+  boundary: number,
+): Epoch["folds"] | null {
+  if (!payload.view) return [];
+  const { v, folds } = payload.view;
+  if (v !== 1 || !Array.isArray(folds)) return null;
+  const resolved: Epoch["folds"] = [];
+  let cursor = start;
+  for (const fold of folds) {
+    if (!fold || typeof fold !== "object" ||
+        typeof fold.fromEventId !== "string" || typeof fold.toEventId !== "string" ||
+        typeof fold.summary !== "string" || !fold.summary.trim()) {
+      return null;
+    }
+    const from = positions.get(fold.fromEventId);
+    const to = positions.get(fold.toEventId);
+    if (from === undefined || to === undefined || from < cursor || to < from || to > boundary) return null;
+    for (const group of toolGroupSpans) {
+      if (from <= group.end && to >= group.start) {
+        if (!group.complete || from > group.start || to < group.end) return null;
+      }
+    }
+    resolved.push({ from, to, fold });
+    cursor = to + 1;
+  }
+  return resolved;
+}
+
+function isCapabilityOrPathScope(tag: string): boolean {
+  return tag.startsWith("path:") || tag.startsWith("cap:");
+}
+
+/** A failed link invalidates its descendants until an independent major or legacy checkpoint. */
+function checkpointChain(input: BranchProjectionInput, canFlow: (tags: string[]) => boolean, cardIds: Set<string>) {
+  const { activeCheckpoint, ancestryEvents, identity, toolInvocationsByAssistantEvent } = input;
+  if (activeCheckpoint?.kind !== "checkpoint") return [];
+  const positions = new Map(ancestryEvents.map((event, index) => [event.id, index]));
+  const toolGroupSpans: Array<{ start: number; end: number; complete: boolean }> = [];
+  for (const [assistantId, invocations] of Object.entries(toolInvocationsByAssistantEvent)) {
+    if (!invocations.length) continue;
+    const aIdx = positions.get(assistantId);
+    if (aIdx === undefined) continue;
+    let end = aIdx;
+    let complete = true;
+    for (const inv of invocations) {
+      const rIdx = inv.resultEventId ? positions.get(inv.resultEventId) : undefined;
+      if (rIdx === undefined) complete = false;
+      else if (rIdx > end) end = rIdx;
+    }
+    toolGroupSpans.push({ start: aIdx, end, complete });
+  }
+
+  // Determine the minimum policyVersion required to cover all active path:/cap: revocations
+  // (which cannot be re-authorized from event.secrecy tags alone).
+  const activeCapOrPathRevocations = identity.revokedScopes.filter(isCapabilityOrPathScope);
+  let minPolicyVersionForCapRevocations = 1;
+  if (activeCapOrPathRevocations.length > 0) {
+    const seenAtVersion = new Map<string, number>();
+    for (const ev of ancestryEvents) {
+      if (ev.kind !== "revocation" || !("revokedScopes" in ev.payload)) continue;
+      for (const scope of ev.payload.revokedScopes) {
+        if (isCapabilityOrPathScope(scope) && !seenAtVersion.has(scope)) {
+          seenAtVersion.set(scope, ev.payload.policyVersion);
+        }
+      }
+    }
+    for (const scope of activeCapOrPathRevocations) {
+      const ver = seenAtVersion.get(scope);
+      if (ver === undefined) {
+        minPolicyVersionForCapRevocations = identity.policyVersion;
+        break;
+      }
+      if (ver > minPolicyVersionForCapRevocations) minPolicyVersionForCapRevocations = ver;
+    }
+  }
+
+  const activeIndex = positions.get(activeCheckpoint.id) ?? ancestryEvents.length;
+  const history = ancestryEvents.slice(0, activeIndex).filter(event => event.kind === "checkpoint");
+  history.push(activeCheckpoint);
+  const chain: Epoch[] = [];
+  for (const author of history) {
+    const payload = author.payload as CheckpointEventPayload;
+    const { view, policyVersion } = payload;
+    const boundary = positions.get(payload.coveredThroughEventId);
+    const prior = chain.at(-1);
+    const base = view?.baseCheckpointEventId;
+    if (base != null && base !== prior?.author.id) continue;
+    const start = base != null ? prior!.boundary + 1 : 0;
+    if (boundary === undefined || boundary < start || boundary >= (positions.get(author.id) ?? ancestryEvents.length) ||
+        author.identityId !== identity.id || !canFlow(author.secrecy) || !canFlow(payload.taintCeiling) ||
+        !payload.derivedFromCardIds.every(id => cardIds.has(id))) continue;
+    if (policyVersion < minPolicyVersionForCapRevocations) continue;
+    // revokeScopes advances the version globally. Only a versioned view can
+    // re-authorize its exact source set under the current, narrower clearance.
+    if (policyVersion !== identity.policyVersion &&
+        !(view && identity.revokedScopes.length && policyVersion >= 1 && policyVersion < identity.policyVersion)) continue;
+    if (view && !payload.derivedFromEventIds.every(id => {
+      const index = positions.get(id);
+      return index !== undefined && index >= start && index <= boundary && canFlow(ancestryEvents[index]!.secrecy);
+    })) continue;
+    const folds = resolveFolds(payload, positions, toolGroupSpans, start, boundary);
+    if (!folds) continue;
+    if (base == null) chain.length = 0;
+    chain.push({ author, payload, boundary, folds });
+  }
+  return chain;
+}
+
+function replayFrozen(
+  input: BranchProjectionInput, chain: Epoch[], visible: (event: EventRecord) => boolean, eligibleIds: Set<string>,
+) {
+  const { ancestryEvents, toolInvocationsByAssistantEvent } = input;
+  const messages: Message[] = [];
+  const replayedIds = new Set<string>();
+  let omittedOpenToolGroupsCount = 0;
+  let cursor = 0;
+  function keep(end: number) {
+    if (end === cursor) return;
+    const stream = replay(ancestryEvents.slice(cursor, end).filter(visible), toolInvocationsByAssistantEvent, eligibleIds);
+    messages.push(...stream.messages);
+    for (const id of stream.replayedIds) replayedIds.add(id);
+    omittedOpenToolGroupsCount += stream.omittedOpenToolGroupsCount;
+    cursor = end;
+  }
+  for (const { author, payload, boundary, folds } of chain) {
+    if (!payload.view) {
+      const { summary, rescuedConstraints, openQuestions, keyDecisions, userIntentVerbatim } = payload;
+      messages.push(user(dataBlock("compaction_checkpoint", {
+        summary, rescuedConstraints, openQuestions,
+        ...(keyDecisions?.length ? { keyDecisions } : {}),
+        ...(userIntentVerbatim?.length ? { userIntentVerbatim } : {}),
+      }), author.createdAt));
+      cursor = boundary + 1;
+      continue;
+    }
+    for (const { from, to, fold } of folds) {
+      keep(from);
+      const ref = escapeMemory(fold.fromEventId + ".." + fold.toEventId);
+      messages.push(user(`<context_fold ref="${ref}">\n${escapeData(fold.summary)}\n</context_fold>`, author.createdAt));
+      cursor = to + 1;
+    }
+    keep(boundary + 1);
+  }
+  return { messages, replayedIds, omittedOpenToolGroupsCount, cursor };
 }
 
 function forTargetModel(messages: Message[], target: BranchProjectionInput["targetModel"]): Message[] {
@@ -200,7 +360,7 @@ function attachRecall(
     const hitRef = rc.evidenceRefs.find(ref => ref !== turn.id && stream.replayedIds.has(ref));
     if (hitRef) stale.set(rc.id, assistantNumberAfterEvent.get(hitRef) ?? 0);
   }
-  const overrides = [...stale].reverse().map(([id, number]) => {
+    const overrides = [...stale].reverse().map(([id, number]) => {
     const rc = removedById.get(id);
     const next = cards.find(card =>
       card.supersedesCardId === id ||
@@ -215,7 +375,10 @@ function attachRecall(
   if (text && typeof message.content === "string") {
     message.content = [{ type: "text", text: message.content }, { type: "text", text }];
   }
-  return selected.map(row => row.card.id);
+  const exposedRemovedSecrecy = text
+    ? [...stale.keys()].flatMap(id => removedById.get(id)?.secrecy ?? [])
+    : [];
+  return { recalledIds: selected.map(row => row.card.id), exposedRemovedSecrecy };
 }
 
 export class DefaultProjector implements Projector {
@@ -266,7 +429,7 @@ export class DefaultProjector implements Projector {
     }
     let omittedByAudienceCount = 0;
     const cards = input.cards.filter(card => {
-      if (card.status !== "active") return false;
+      if (card.status !== "active" || removed.has(card.id)) return false;
       if (!isCardIfcAllowed(card, view)) {
         omittedByAudienceCount++;
         return false;
@@ -276,42 +439,42 @@ export class DefaultProjector implements Projector {
     const explicit = cards.filter(card => card.memoryTier !== "auto_fact");
     const budget = identity.config.zone0MemoryBudgetTokens;
     const memory = memoryIndex(explicit.filter(card => card.pinned), Math.min(150, budget), 5);
-    let checkpointCardIds: string[] = [];
+    const eligibleIds = new Set(cards.map(card => card.id));
+    const chain = checkpointChain(input, canFlow, eligibleIds);
+    const checkpointBypassedForTaint = !!activeCheckpoint && chain.at(-1)?.author.id !== activeCheckpoint.id;
+    let checkpointCardIds = [...new Set(chain.flatMap(epoch => epoch.payload.derivedFromCardIds))];
     const messages: Message[] = memory.header ? [memory.header] : [];
-    let events = input.ancestryEvents;
-    let checkpointBypassedForTaint = false;
-    if (activeCheckpoint?.kind === "checkpoint") {
-      const checkpoint = activeCheckpoint.payload as CheckpointEventPayload;
-      const boundary = events.findIndex(event => event.id === checkpoint.coveredThroughEventId);
-      if (boundary >= 0 && checkpoint.policyVersion === identity.policyVersion &&
-          !checkpoint.derivedFromCardIds.some(id => removed.has(id)) &&
-          canFlow(activeCheckpoint.secrecy) && canFlow(checkpoint.taintCeiling)) {
-        checkpointCardIds = checkpoint.derivedFromCardIds;
-        const { summary, rescuedConstraints, openQuestions, keyDecisions, userIntentVerbatim } = checkpoint;
-        messages.push(user(dataBlock("compaction_checkpoint", {
-          summary,
-          rescuedConstraints,
-          openQuestions,
-          ...(keyDecisions?.length ? { keyDecisions } : {}),
-          ...(userIntentVerbatim?.length ? { userIntentVerbatim } : {}),
-        }), activeCheckpoint.createdAt));
-        events = events.slice(boundary + 1);
-      } else {
-        checkpointBypassedForTaint = true;
-      }
-    }
     const compact = input.suffixInstruction?.kind === "compact";
-    const visible = events.filter(event => {
-      // A fresh compact must not summarize a retired assistant echo again.
-      // replay() emits tool results only with their originating assistant.
-      if (compact && "recalledCardIds" in event.payload &&
-          event.payload.recalledCardIds?.some(id => removed.has(id))) return false;
-      if (canFlow(event.secrecy)) return true;
+    const allowed = (event: EventRecord) => {
+      if (!canFlow(event.secrecy)) return false;
+      if ("recalledCardIds" in event.payload &&
+          event.payload.recalledCardIds?.some(id => !eligibleIds.has(id) && (compact || !removedById.has(id)))) return false;
+      return true;
+    };
+    const visibleEvent = (event: EventRecord) => {
+      if (allowed(event)) return true;
       omittedByAudienceCount++;
       return false;
-    });
-    const stream = replay(visible, input.toolInvocationsByAssistantEvent);
+    };
+    const frozen = replayFrozen(input, chain, visibleEvent, eligibleIds);
+    messages.push(...frozen.messages);
+    const visible = input.ancestryEvents.slice(frozen.cursor).filter(visibleEvent);
+    const stream = replay(visible, input.toolInvocationsByAssistantEvent, eligibleIds);
+    for (const id of frozen.replayedIds) stream.replayedIds.add(id);
+    const liveTailTokens = stream.messages.reduce((sum, message) => sum + estimateWireTokens(message), 0);
+    const frozenTokens = frozen.messages.reduce((sum, message) => sum + estimateWireTokens(message), 0);
+    let manifest;
+    const range = input.suffixInstruction?.compactRange;
+    if (compact && range) {
+      // A major can reopen old folds. Apply the very same IFC and closed
+      // group checks as replay before assigning any model-visible numbers.
+      const source = input.ancestryEvents.slice(range.start, range.end).filter(allowed);
+      const groups = input.toolInvocationsByAssistantEvent;
+      const { replayedIds } = replay(source, groups, eligibleIds);
+      manifest = buildTurnManifest(source.filter(event => replayedIds.has(event.id)), groups);
+    }
     const activeCardIds = new Set(memory.ids);
+    const compactionTaint = new Set<string>();
     let recalledCardIds: string[] = [];
     if (input.suffixInstruction?.kind !== "distill") {
       const turn = visible.findLast(event => event.branchId === branch.id && stream.userMessages.has(event.id));
@@ -326,20 +489,28 @@ export class DefaultProjector implements Projector {
         for (const id of index.ids) activeCardIds.add(id);
       }
       if (turn && (role === "main" || role === "work")) {
-        recalledCardIds = attachRecall(input, view, cards, removed, removedById, visible, turn, stream);
+        const attached = attachRecall(input, view, cards, removed, removedById, visible, turn, stream);
+        recalledCardIds = attached.recalledIds;
         for (const id of recalledCardIds) activeCardIds.add(id);
+        for (const scope of attached.exposedRemovedSecrecy) compactionTaint.add(scope);
       }
     }
     if (compact) {
       // Capture dependencies from the exact snapshot shown to the compactor,
       // before any concurrent revocation can change the set of active cards.
       const dependencies = new Set([...checkpointCardIds, ...activeCardIds]);
-      for (const event of visible) {
-        if (!stream.replayedIds.has(event.id) || !("recalledCardIds" in event.payload)) continue;
-        for (const id of event.payload.recalledCardIds ?? []) dependencies.add(id);
+      const sources = new Set([...stream.replayedIds, ...(manifest?.mapping.eventIds ?? [])]);
+      for (const event of input.ancestryEvents) {
+        if (!sources.has(event.id)) continue;
+        if ("recalledCardIds" in event.payload) {
+          for (const id of event.payload.recalledCardIds ?? []) dependencies.add(id);
+        }
+        if ("injectedCardIds" in event.payload) {
+          for (const id of event.payload.injectedCardIds) if (eligibleIds.has(id)) dependencies.add(id);
+        }
       }
       for (const card of cards) {
-        if (card.memoryTier === "auto_fact" && card.evidenceRefs.some(id => stream.replayedIds.has(id))) {
+        if (card.memoryTier === "auto_fact" && card.evidenceRefs.some(id => sources.has(id))) {
           dependencies.add(card.id);
         }
       }
@@ -371,13 +542,14 @@ export class DefaultProjector implements Projector {
           const activeSame = cards.some(card => card.canonicalKey === rc.canonicalKey && card.body === rc.body);
           if (!activeSame && rc.evidenceRefs.some(ref => stream.replayedIds.has(ref))) {
             retractedNotes.push(`${rc.title} (${rc.body})`);
+            for (const scope of rc.secrecy) compactionTaint.add(scope);
           }
         }
         if (retractedNotes.length) {
-          resolvedInstruction += ` Retracted/forgotten preferences to EXCLUDE from summary, activeConstraints, keyDecisions, userIntentVerbatim, and memoryCandidates: ${JSON.stringify(retractedNotes)}.`;
+          resolvedInstruction += ` Retracted/forgotten preferences to EXCLUDE from folds, summary, activeConstraints, keyDecisions, userIntentVerbatim, and memoryCandidates: ${JSON.stringify(retractedNotes)}.`;
         }
       }
-      projected.push(user(resolvedInstruction));
+      projected.push(user(resolvedInstruction + (manifest?.text ?? "")));
     }
     return {
       context: { systemPrompt, tools, messages: projected },
@@ -387,7 +559,11 @@ export class DefaultProjector implements Projector {
       checkpointCardIds,
       policyVersion: identity.policyVersion,
       omittedByAudienceCount,
-      omittedOpenToolGroupsCount: stream.omittedOpenToolGroupsCount,
+      omittedOpenToolGroupsCount: stream.omittedOpenToolGroupsCount + frozen.omittedOpenToolGroupsCount,
+      frozenTokens,
+      liveTailTokens,
+      ...(compact && compactionTaint.size ? { compactionTaintScopes: [...compactionTaint] } : {}),
+      ...(manifest ? { compactionManifest: manifest.mapping } : {}),
       checkpointBypassedForTaint,
     };
   }

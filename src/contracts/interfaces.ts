@@ -728,5 +728,5 @@ export interface IthacaHarness {
   inspect(ref: string, surfaceId: string): InspectResult;
   project(branchId: string): ProjectedModelRequest;
   distill(branchId: string): Promise<ProposalRecord>;
-  compact(branchId: string, opts?: { keepRecentEvents?: number }): Promise<EventRecord>;
+  compact(branchId: string, opts?: { keepRecentEvents?: number; major?: boolean }): Promise<EventRecord>;
 }
