@@ -1237,10 +1237,14 @@ export class SqliteIthacaStore implements IthacaStore {
       const createdFacts: MemoryCardRecord[] = [];
       for (const fact of input.autoFacts ?? []) {
         if (fact.identityId !== identityId || fact.audienceId !== surfaceId) continue;
-        // A delayed compact pass can backfill a slot, never overwrite a live
-        // decision or revive a tombstone, even across connections.
-        if (this.rows("memory_cards", "identity_id = ? AND canonical_key = ? LIMIT 1", identityId, fact.canonicalKey).length) continue;
-        createdFacts.push(this.upsertFact(fact).card);
+        // Only a newer owner statement can revise a live preference. Keep
+        // tombstones and curated cards intact if compaction finishes late.
+        const latest = this.rows("memory_cards",
+          "identity_id = ? AND canonical_key = ? ORDER BY rowid DESC LIMIT 1", identityId, fact.canonicalKey)[0];
+        if (latest && (latest.status !== "active" || latest.memoryTier !== "auto_fact" ||
+            latest.evidenceKind !== "user_statement" || fact.evidenceKind !== "user_statement")) continue;
+        const { card, changed } = this.upsertFact(fact);
+        if (changed) createdFacts.push(card);
       }
       const checkpointEvent = this.append({
         identityId,

@@ -16,7 +16,6 @@ import type {
   ToolResultEventPayload,
   UserEventPayload,
 } from "../contracts/types.ts";
-import { detectAutoFactRetraction } from "../policy/auto-memory.ts";
 import { eligibleCard, escapeMemory, isCardIfcAllowed, selectPassiveRecallCards, type RecallView } from "../policy/passive-recall.ts";
 import { resolveCompactBoundary } from "../harness/compaction.ts";
 
@@ -180,12 +179,6 @@ function attachRecall(
   if (!turn) return [];
   const message = stream.userMessages.get(turn.id)!;
   const query = turn.kind === "fork_context" ? (turn.payload as ForkContextPayload).goal : (turn.payload as UserEventPayload).text;
-  const turnIdx = input.ancestryEvents.indexOf(turn);
-  const prior = input.ancestryEvents.slice(0, turnIdx)
-    .filter(event => view.policy.canFlow(event.secrecy, view.clearance, view.revokedScopes));
-  const afterEventIds = new Set(input.ancestryEvents.slice(turnIdx).map(event => event.id));
-  const reversal = detectAutoFactRetraction({ ...view, event: turn, role: branch.role, prior, afterEventIds }, cards);
-
   const stale = new Map<string, number>();
   const assistantNumberAfterEvent = new Map<string, number>();
   let assistantNumber = 0;
@@ -220,7 +213,6 @@ function attachRecall(
   });
   const { selected, text } = selectPassiveRecallCards({
     ...view, query, cards, replayedIds: stream.replayedIds, overrides, turnCardIds,
-    suppressedIds: reversal.suppressForCurrentTurnOnly,
   });
   if (text && typeof message.content === "string") {
     message.content = [{ type: "text", text: message.content }, { type: "text", text }];
@@ -367,7 +359,7 @@ export class DefaultProjector implements Projector {
       let resolvedInstruction = kind === "compact"
         ? resolveCompactBoundary(instruction, input.ancestryEvents, stream.replayedIds)
         : instruction;
-      if (kind === "compact" && instruction.includes("<compaction_boundary")) {
+      if (kind === "compact") {
         const retractedNotes: string[] = [];
         for (const rc of removedById.values()) {
           if (rc.memoryTier !== "auto_fact") continue;
@@ -377,7 +369,7 @@ export class DefaultProjector implements Projector {
           }
         }
         if (retractedNotes.length) {
-          resolvedInstruction += ` Retracted/forgotten preferences to EXCLUDE from summary, activeConstraints, keyDecisions, and userIntentVerbatim: ${JSON.stringify(retractedNotes)}.`;
+          resolvedInstruction += ` Retracted/forgotten preferences to EXCLUDE from summary, activeConstraints, keyDecisions, userIntentVerbatim, and memoryCandidates: ${JSON.stringify(retractedNotes)}.`;
         }
       }
       projected.push(user(resolvedInstruction));

@@ -155,7 +155,11 @@ export function buildCompactInstruction(opts: {
   const parts: string[] = [
     'Produce a high-fidelity compaction checkpoint as a single JSON object (no markdown prose outside JSON): {"summary": string, "userIntentVerbatim": string[], "activeConstraints": string[], "keyDecisions": string[], "openQuestions": string[]}.',
   ];
-  parts.push('Optional "memoryCandidates": [{"slot":"tests|pkg|docs|indent|format|reply|seat","value":string,"quote":string}]. Cite the full exact original user message for each durable preference in the covered history.');
+  parts.push(
+    'Optional "memoryCandidates": [{"key":string,"title":string,"body":string,"scope":"personal"|"project","cues":string[],"quote":string}].',
+    "For each durable owner preference or project decision, cite a self-contained verbatim excerpt (6+ characters) from a covered user statement.",
+    "Reuse the stable key for changes and report only the latest decision. Limit key/title/body to 64/80/280 characters and cues to 12.",
+  );
   if (opts.keptSlice) {
     parts.push(compactBoundary(opts.keptSlice));
   } else if (opts.keptEventCount > 0) {
