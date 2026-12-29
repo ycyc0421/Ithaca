@@ -3,7 +3,7 @@ import type { FileCredentialStore } from "../config/auth-store.ts";
 import { initConfigFile, type LoadedIthacaConfig } from "../config/config.ts";
 import type { IthacaPaths } from "../config/paths.ts";
 import type { DefaultIthacaHarness } from "../harness/harness.ts";
-import type { JoinSelectionItem, ProposalRecord } from "../contracts/types.ts";
+import type { BranchRecord, JoinSelectionItem, ProposalRecord } from "../contracts/types.ts";
 import { ansi, shortId } from "./theme.ts";
 
 export interface CliSessionState {
@@ -29,6 +29,7 @@ export const SLASH_COMMANDS: SlashCommand[] = [
   { name: "help", description: "Show available Ithaca commands" },
   { name: "status", description: "Show identity, surface, model, budget, jobs & inbox summary" },
   { name: "jobs", description: "List background work branches and staged patches" },
+  { name: "stop", description: "Stop active background work on this surface", argumentHint: "<branchId|all>" },
   { name: "fork", description: "Fork a background work branch", argumentHint: "<goal>" },
   { name: "split", description: "Split foreground cleanly from pre-work anchor", argumentHint: "[note]" },
   { name: "steer", description: "Send a scoped steer update to a work branch", argumentHint: "<branchId> <text>" },
@@ -50,13 +51,17 @@ export const SLASH_COMMANDS: SlashCommand[] = [
   { name: "quit", description: "Exit Ithaca cleanly" },
 ];
 
+function matchesRef(id: string, token: string): boolean {
+  return id === token || shortId(id) === token || id.startsWith(token) || id.endsWith(token);
+}
+
 export function resolveBranchRef(harness: DefaultIthacaHarness, identityId: string, token: string): string {
   const exact = harness.store.getBranch(token);
   if (exact && exact.identityId === identityId) return exact.id;
   const all = harness.store.listBranches(identityId);
-  const matched = all.filter((b) => b.id.startsWith(token) || shortId(b.id) === token);
+  const matched = all.filter((b) => matchesRef(b.id, token));
   if (matched.length === 1) return matched[0]!.id;
-  throw new Error(matched.length > 1 ? `Ambiguous branch prefix: ${token}` : `Unknown branch: ${token}`);
+  throw new Error(matched.length > 1 ? `Ambiguous branch reference: ${token}` : `Unknown branch: ${token}`);
 }
 
 export function resolveProposalRef(harness: DefaultIthacaHarness, identityId: string, token?: string): ProposalRecord {
@@ -68,9 +73,9 @@ export function resolveProposalRef(harness: DefaultIthacaHarness, identityId: st
   const exact = harness.store.getProposal(token);
   if (exact && exact.identityId === identityId) return exact;
   const all = harness.store.listProposals(identityId);
-  const matched = all.filter((p) => p.id.startsWith(token) || shortId(p.id) === token);
+  const matched = all.filter((p) => matchesRef(p.id, token));
   if (matched.length === 1) return matched[0]!;
-  throw new Error(matched.length > 1 ? `Ambiguous proposal prefix: ${token}` : `Unknown proposal: ${token}`);
+  throw new Error(matched.length > 1 ? `Ambiguous proposal reference: ${token}` : `Unknown proposal: ${token}`);
 }
 
 export function formatContextWatermark(tokenEstimate: number, softLimit: number, hardReserve: number): string {
@@ -83,15 +88,43 @@ export function formatContextWatermark(tokenEstimate: number, softLimit: number,
   return `${color(`[${bar}]`)} ~${tokenEstimate} / soft ${softLimit} / hard ${hardLimit} tok (${pct}% of soft)`;
 }
 
+const statusMetrics = new WeakMap<DefaultIthacaHarness, {
+  branchId: string;
+  headEventId: string | null;
+  policyVersion: number;
+  tokenEstimate: number;
+}>();
+
+function statusTokens(harness: DefaultIthacaHarness, branch: BranchRecord, policyVersion: number): number {
+  const cached = statusMetrics.get(harness);
+  if (cached?.branchId === branch.id && cached.headEventId === branch.headEventId && cached.policyVersion === policyVersion) {
+    return cached.tokenEstimate;
+  }
+  const { tokenEstimate } = harness.project(branch.id);
+  statusMetrics.set(harness, { branchId: branch.id, headEventId: branch.headEventId, policyVersion, tokenEstimate });
+  return tokenEstimate;
+}
+
+function activeJobs(harness: DefaultIthacaHarness, state: CliSessionState) {
+  return harness.store.listBranches(state.identityId, {
+    surfaceId: state.activeSurfaceId,
+    lifecycleStatus: "active",
+    role: "work",
+  }).filter((b) => ["running", "suspended", "queued"].includes(b.runStatus) || harness.isDistilling(b.id));
+}
+
+function jobLabel(harness: DefaultIthacaHarness, branch: BranchRecord): string {
+  const status = harness.isDistilling(branch.id) ? "distilling" : branch.runStatus;
+  return `${shortId(branch.id)} [${branch.lifecycleStatus}/${status}] ${branch.goal?.replace(/\s+/g, " ") ?? "(no goal)"}`;
+}
+
 export function formatStatusBar(harness: DefaultIthacaHarness, state: CliSessionState): string {
   const identity = harness.store.getIdentity(state.identityId);
   const surface = harness.store.getSurface(state.activeSurfaceId);
   if (!identity || !surface) return "Ithaca · uninitialized";
 
   const fg = surface.foregroundBranchId ? harness.store.getBranch(surface.foregroundBranchId) : null;
-  const activeWork = harness.store
-    .listBranches(state.identityId, { surfaceId: surface.id, lifecycleStatus: "active", role: "work" })
-    .filter((b) => b.runStatus === "running" || b.runStatus === "suspended" || b.runStatus === "queued");
+  const activeWork = activeJobs(harness, state);
   const openProposals = harness.store.listProposals(state.identityId, { surfaceId: surface.id, status: "open" });
 
   const modelStr = `${identity.config.defaultModel.provider}/${identity.config.defaultModel.modelId}`;
@@ -114,8 +147,8 @@ export function formatStatusBar(harness: DefaultIthacaHarness, state: CliSession
     parts.push(ansi.magenta(`📥 ${openProposals.length} proposal${openProposals.length > 1 ? "s" : ""} (/review)`));
   }
   if (fg) {
-    const proj = harness.project(fg.id);
-    const pct = Math.round((proj.tokenEstimate / Math.max(1, identity.config.compaction.softLimitTokens)) * 100);
+    const tokenEstimate = statusTokens(harness, fg, identity.policyVersion);
+    const pct = Math.round((tokenEstimate / Math.max(1, identity.config.compaction.softLimitTokens)) * 100);
     const ctxColor = pct >= 100 ? ansi.yellow : ansi.gray;
     parts.push(ctxColor(`ctx:${pct}%`));
   }
@@ -125,8 +158,9 @@ export function formatStatusBar(harness: DefaultIthacaHarness, state: CliSession
     parts.push(ansi.green(`cache:${hitPct}%`));
   }
   const used = identity.budgetUsed.inputTokens + identity.budgetUsed.outputTokens;
-  parts.push(ansi.gray(`tok:${used}/${identity.budgetLimit.maxTokens}`));
-  return parts.join(ansi.gray(" · "));
+  parts.push(ansi.gray(`tok:${used} total`));
+  const jobs = activeWork.map((branch) => ansi.yellow(`  ↳ ${jobLabel(harness, branch)}`));
+  return [parts.join(ansi.gray(" · ")), ...jobs].join("\n");
 }
 
 export function formatProposalPlain(proposal: ProposalRecord): string {
@@ -145,6 +179,8 @@ export function formatProposalPlain(proposal: ProposalRecord): string {
             ? ansi.red("[conflict]")
             : ansi.yellow("[pending]");
     lines.push(`  ${idx + 1}. ${mark} ${ansi.cyan(item.kind)} (${shortId(item.itemId)}) — ${item.summary}`);
+    const report = item.evidenceRefs.find((ref) => ref.startsWith("ar_"));
+    if (report) lines.push(ansi.gray(`     Full report: /inspect ${report}`));
     if (item.cardDraft) {
       lines.push(ansi.gray(`     card [${item.cardDraft.scope}] ${item.cardDraft.title}: ${item.cardDraft.body}`));
     }
@@ -196,7 +232,7 @@ export async function executeSlashCommand(
       const work = harness.store.listBranches(identity.id, { surfaceId: surface.id, role: "work" });
       const openProps = harness.store.listProposals(identity.id, { surfaceId: surface.id, status: "open" });
       const cards = harness.store.listMemoryCards(identity.id, { status: ["active", "stale"] });
-      const fgProj = fg ? harness.project(fg.id) : null;
+      const tokenEstimate = fg ? statusTokens(harness, fg, identity.policyVersion) : null;
       const cacheTotal = identity.budgetUsed.inputTokens + identity.budgetUsed.cacheReadTokens;
       const hitStr =
         identity.budgetUsed.cacheReadTokens > 0 && cacheTotal > 0
@@ -211,10 +247,10 @@ export async function executeSlashCommand(
           `  SQLite DB  : ${state.dbPath}`,
           `  Surface    : ${surface.id} (${surface.audienceKind}) · allowed=[${surface.allowedScopes.join(", ")}]`,
           `  Foreground : ${fg ? `${fg.id} (${fg.runStatus}, headVer=${fg.headVersion})` : "none"}`,
-          ...(fgProj
+          ...(tokenEstimate !== null
             ? [
                 `  Context    : ${formatContextWatermark(
-                  fgProj.tokenEstimate,
+                  tokenEstimate,
                   identity.config.compaction.softLimitTokens,
                   identity.config.compaction.hardReserveTokens,
                 )}`,
@@ -222,7 +258,8 @@ export async function executeSlashCommand(
             : []),
           `  Model      : ${identity.config.defaultModel.provider}/${identity.config.defaultModel.modelId} · forkMode=${identity.config.forkMode}`,
           `  Policy     : v${identity.policyVersion} · revoked=[${identity.revokedScopes.join(", ")}]`,
-          `  Budget     : used=${identity.budgetUsed.inputTokens + identity.budgetUsed.outputTokens}/${identity.budgetLimit.maxTokens} tok, reserved=${identity.budgetReservedTokens}, turns=${identity.budgetUsed.turns}/${identity.budgetLimit.maxTurns}`,
+          `  Usage      : ${identity.budgetUsed.inputTokens + identity.budgetUsed.outputTokens} tok, ${identity.budgetUsed.turns} turns total, reserved=${identity.budgetReservedTokens}`,
+          `  Budget     : ${state.config?.budgetLimit.maxTokens ?? identity.budgetLimit.maxTokens} tok, ${state.config?.budgetLimit.maxTurns ?? identity.budgetLimit.maxTurns} turns per run`,
           `  KV Cache   : read=${identity.budgetUsed.cacheReadTokens} tok, write=${identity.budgetUsed.cacheWriteTokens} tok${hitStr}`,
           `  Work / Box : ${work.length} work branch(es) · ${openProps.length} open proposal(s) · ${cards.length} active/stale card(s)`,
         ].join("\n"),
@@ -237,11 +274,22 @@ export async function executeSlashCommand(
         const staged = Object.keys(b.overlay).filter((k) => b.overlay[k]?.stagedArtifactId || b.overlay[k]?.deleted).length;
         const used = b.budgetUsed.inputTokens + b.budgetUsed.outputTokens;
         lines.push(
-          `  ${ansi.cyan(shortId(b.id))} [${b.lifecycleStatus}/${b.runStatus}] ` +
-            `${b.goal ?? "(no goal)"} ${ansi.gray(`· staged=${staged} · tok=${used}`)}`,
+          `  ${ansi.cyan(jobLabel(harness, b))} ${ansi.gray(`· staged=${staged} · tok=${used}`)}`,
         );
       }
       return { output: lines.join("\n") };
+    }
+
+    case "stop": {
+      if (!rest) return { output: ansi.yellow("Usage: /stop <branchId|all>") };
+      const jobs = activeJobs(harness, state);
+      const targets = rest === "all" ? jobs : jobs.filter((b) => matchesRef(b.id, rest));
+      if (rest !== "all" && targets.length > 1) {
+        throw new Error(`Ambiguous branch reference: ${rest}. Use a full branch ID.`);
+      }
+      if (!targets.length) return { output: ansi.yellow("No matching active background work on this surface.") };
+      for (const branch of targets) harness.cancel(branch.id, "Stopped via /stop");
+      return { output: ansi.yellow(`Stopped ${targets.map((b) => shortId(b.id)).join(", ")}`) };
     }
 
     case "fork": {
@@ -275,7 +323,7 @@ export async function executeSlashCommand(
         surfaceId: surface.id,
         oldBranchId: fg.id,
         anchorId,
-        keepEventIds: [],
+        keepEventIds: harness.userEventsSinceAnchor(fg, anchorId),
         workerGoal: rest || fg.goal || "Background work",
         workerStatusNote: rest || `Moved ${shortId(fg.id)} to background.`,
       });
@@ -369,11 +417,10 @@ export async function executeSlashCommand(
         itemTokens.length === 0 || (itemTokens.length === 1 && itemTokens[0] === "all")
           ? proposal.items.filter((i) => i.decision === "pending")
           : itemTokens.map((tok) => {
-              const found = proposal.items.find(
-                (i) => i.itemId === tok || i.itemId.startsWith(tok) || shortId(i.itemId) === tok,
-              );
-              if (!found) throw new Error(`Unknown proposal item: ${tok}`);
-              return found;
+              const matches = proposal.items.filter((item) => matchesRef(item.itemId, tok));
+              if (matches.length > 1) throw new Error(`Ambiguous proposal item: ${tok}. Use a full item ID.`);
+              if (!matches.length) throw new Error(`Unknown proposal item: ${tok}`);
+              return matches[0]!;
             });
       if (!targets.length) return { output: ansi.gray("No matching pending items.") };
       const selections: JoinSelectionItem[] = targets.map((item) => ({

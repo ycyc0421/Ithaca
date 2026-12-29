@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, it } from "node:test";
@@ -19,6 +19,7 @@ import {
   type CliSessionState,
 } from "../src/cli/commands.ts";
 import { createDemoModelDriver } from "../src/cli/demo-model.ts";
+import { shortId } from "../src/cli/theme.ts";
 import { ProposalReviewOverlay } from "../src/cli/review-overlay.ts";
 
 const dirs: string[] = [];
@@ -91,7 +92,7 @@ function createCliFixture() {
     modeLabel: "DEMO",
   };
 
-  return { dir, store, harness, state };
+  return { dir, store, harness, state, model };
 }
 
 describe("Local CLI / Pi-TUI Engine", () => {
@@ -273,5 +274,125 @@ describe("Local CLI / Pi-TUI Engine", () => {
     assert.match(out, /Removed stored credential.*openai/);
     assert.match(out, /Fork.*still adds three things/i);
     assert.match(out, /Projected LLM Request/);
+  });
+
+  it("disambiguates colliding proposal IDs before accepting or rejecting any items", async () => {
+    assert.equal(shortId("id_self"), "id_self");
+    assert.equal(shortId("019abcdef-0000-7000-8000-1234a1b2c3d4"), "a1b2c3d4");
+    const ids = [
+      "pi_019abcde-0000-7000-8000-1234a1b2c3d4",
+      "pi_019abcde-0000-7001-8000-5678a1b2c3d4",
+      "pi_019abcde-0000-7002-8000-1234fee1dead",
+      "pi_019abcde-0000-7003-8000-1234cafebabe",
+      "pi_019abcde-0000-7004-8000-1234c0ffee01",
+    ];
+    assert.equal(shortId(ids[0]!), "pi_a1b2c3d4");
+    const { harness, state, store } = createCliFixture();
+    const { branchId, assistantEvent } = await harness.submitUserMessage({ surfaceId: state.activeSurfaceId, text: "seed" });
+    const proposal = harness.propose(branchId, {
+      summary: "review",
+      items: ids.map((itemId) => ({
+        itemId,
+        kind: "conclusion",
+        evidenceKind: "model_inference",
+        summary: "answer",
+        evidenceRefs: [assistantEvent!.id],
+        scopeTags: [],
+        decision: "pending",
+        adoptedReceiptId: null,
+      })),
+    });
+    const ref = shortId(proposal.id);
+    await assert.rejects(executeSlashCommand(`/accept ${ref} fee1dead pi_a1b2c3d4`, harness, state), /Ambiguous proposal item/);
+    await assert.rejects(executeSlashCommand(`/reject ${ref} pi_019abcde`, harness, state), /Ambiguous proposal item/);
+    assert.ok(store.getProposal(proposal.id)!.items.every((item) => item.decision === "pending"));
+    await executeSlashCommand(`/accept ${ref} ${ids[0]} fee1dead`, harness, state);
+    await executeSlashCommand(`/reject ${proposal.id.slice(-10)} pi_cafebabe pi_019abcde-0000-7004`, harness, state);
+    assert.deepEqual(store.getProposal(proposal.id)!.items.map((i) => i.decision),
+      ["accepted", "pending", "accepted", "rejected", "rejected"]);
+  });
+
+  it("reuses status metrics until the branch, head or policy changes", async () => {
+    const { harness, state, store } = createCliFixture();
+    const project = harness.project.bind(harness);
+    let projections = 0;
+    harness.project = (...args) => {
+      projections++;
+      return project(...args);
+    };
+    for (let i = 0; i < 50; i++) formatStatusBar(harness, state);
+    await executeSlashCommand("/status", harness, state);
+    assert.equal(projections, 1);
+    store.appendEvent({
+      identityId: state.identityId, surfaceId: state.activeSurfaceId,
+      branchId: store.getSurface(state.activeSurfaceId)!.foregroundBranchId!,
+      kind: "user", payload: { text: "new head" }, secrecy: [], audience: [], evidenceKind: "user_statement",
+    });
+    formatStatusBar(harness, state);
+    assert.equal(projections, 2);
+    await executeSlashCommand("/revoke project:revoked", harness, state);
+    formatStatusBar(harness, state);
+    assert.equal(projections, 3);
+    await executeSlashCommand("/surface group:lab", harness, state);
+    formatStatusBar(harness, state);
+    assert.equal(projections, 4);
+  });
+
+  it("lists active jobs and stops one or all on this surface independently of Esc", async () => {
+    const { harness, state, store, model } = createCliFixture();
+    const { branchId } = await harness.submitUserMessage({ surfaceId: state.activeSurfaceId, text: "seed" });
+    model.complete = async ({ signal }) => new Promise((_, reject) => {
+      signal!.addEventListener("abort", () => reject(signal!.reason), { once: true });
+    });
+    const command = (line: string) => executeSlashCommand(line, harness, state);
+    await command("/fork first goal");
+    await command("/fork second goal");
+    const [first, second] = store.listBranches(state.identityId, { role: "work" });
+    assert.ok(first && second);
+    for (const output of [formatStatusBar(harness, state), (await command("/jobs")).output!]) {
+      assert.ok(output.includes(shortId(first.id)));
+      assert.ok(output.includes(shortId(second.id)));
+      assert.match(output, /running.*first goal/);
+      assert.match(output, /running.*second goal/);
+    }
+    const turn = harness.submitUserMessage({ surfaceId: state.activeSurfaceId, text: "foreground" });
+    assert.ok(harness.abortActiveTurn(branchId));
+    await turn;
+    assert.equal(store.getBranch(first.id)!.runStatus, "running");
+    assert.equal(store.getBranch(second.id)!.runStatus, "running");
+    await assert.rejects(command("/stop br_"), /Ambiguous/);
+    await command(`/stop ${shortId(first.id)}`);
+    assert.equal(store.getBranch(first.id)!.lifecycleStatus, "cancelled");
+    assert.equal(store.getBranch(second.id)!.runStatus, "running");
+    await command("/surface group:lab");
+    await command("/stop all");
+    assert.equal(store.getBranch(second.id)!.runStatus, "running");
+    await command("/surface private");
+    await command("/stop all");
+    await harness.waitForBackgroundWork();
+    assert.equal(store.getBranch(second.id)!.lifecycleStatus, "cancelled");
+    assert.equal(store.getBranch(branchId)!.lifecycleStatus, "active");
+    assert.equal(store.getIdentity(state.identityId)!.budgetReservedTokens, 0);
+    assert.doesNotMatch(formatStatusBar(harness, state), /bg job/);
+    assert.equal(store.listProposals(state.identityId).length, 0);
+  });
+
+  it("isolates the credential-free fallback from the live DB and working directory", () => {
+    const dir = mkdtempSync(join(tmpdir(), "ithaca-fallback-"));
+    dirs.push(dir);
+    const home = join(dir, "home");
+    const out = execFileSync(process.execPath, [join(process.cwd(), "src/cli/main.ts"), "--plain"], {
+      cwd: dir,
+      env: { ITHACA_HOME: home, HOME: dir, PATH: process.env.PATH, TMPDIR: dir },
+      input: "/status\nInspect queue.json\n/quit\n",
+      encoding: "utf8",
+      timeout: 15_000,
+    });
+    assert.match(out, /DEMO \(no API key detected/);
+    assert.match(out, /SQLite DB\s+: .*ithaca-demo-.*demo\.sqlite/);
+    assert.equal(existsSync(join(home, "data", "ithaca.sqlite")), false);
+    assert.equal(existsSync(join(dir, "queue.json")), false);
+    const root = out.match(/workspace=([^\n]+)/)?.[1];
+    assert.ok(root && !existsSync(root));
   });
 });

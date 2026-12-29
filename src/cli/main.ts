@@ -1,5 +1,7 @@
 #!/usr/bin/env node
-import { resolve } from "node:path";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import type { ModelDriver } from "../contracts/interfaces.ts";
 import type { ForkMode, IdentityConfig, ModelRef } from "../contracts/types.ts";
 import {
@@ -87,6 +89,7 @@ async function resolveModelSetup(
   driver: ModelDriver;
   defaultModel: ModelRef;
   modeLabel: string;
+  fallbackRoot?: string;
   availableModels: Array<{ provider: string; modelId: string }>;
 }> {
   if (flags.demo) {
@@ -152,8 +155,11 @@ async function resolveModelSetup(
   }
 
   if (!defaultModel) {
+    const fallbackRoot = mkdtempSync(join(tmpdir(), "ithaca-demo-"));
+    process.once("exit", () => rmSync(fallbackRoot, { recursive: true, force: true }));
     return {
-      driver: createDemoModelDriver(loadedConfig.paths.workspaceRoot),
+      fallbackRoot,
+      driver: createDemoModelDriver(fallbackRoot),
       defaultModel: { provider: "demo", modelId: "scripted-walkthrough" },
       modeLabel: `DEMO (no API key detected; run /auth set <provider> <key>, edit ${loadedConfig.paths.configPath}, or export API key env)`,
       availableModels: [{ provider: "demo", modelId: "scripted-walkthrough" }],
@@ -195,11 +201,19 @@ async function main(): Promise<void> {
   });
   const authStore = new FileCredentialStore(paths.authPath);
 
-  const { driver, defaultModel, modeLabel, availableModels } = await resolveModelSetup(
+  const { driver, defaultModel, modeLabel, availableModels, fallbackRoot } = await resolveModelSetup(
     flags,
     loadedConfig,
     authStore,
   );
+  if (fallbackRoot) {
+    // Keep /auth and /config pointed at the user's home, but isolate all demo data and tools.
+    paths.workspaceRoot = fallbackRoot;
+    paths.dataDir = join(fallbackRoot, "data");
+    paths.dbPath = join(paths.dataDir, "demo.sqlite");
+    paths.blobDir = join(paths.dataDir, "blobs");
+    ensureIthacaHome(paths);
+  }
   const store = openSqliteStore(paths.dbPath, {
     blobDir: paths.blobDir,
     durability: loadedConfig.identityConfigBase.durability,
@@ -207,6 +221,7 @@ async function main(): Promise<void> {
 
   const fullIdentityConfig: IdentityConfig = {
     ...loadedConfig.identityConfigBase,
+    blobDir: paths.blobDir,
     defaultModel,
   };
 
@@ -247,6 +262,7 @@ async function main(): Promise<void> {
     projector,
     tools,
     model: driver,
+    runBudgetLimit: loadedConfig.budgetLimit,
     autoProposeBackground: true,
     autoDistillBackground: loadedConfig.autoDistillBackground,
     autoCompactBackground: loadedConfig.autoCompactBackground,

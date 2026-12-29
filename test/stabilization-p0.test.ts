@@ -1,0 +1,309 @@
+import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, it } from "node:test";
+import {
+  assistantText,
+  assistantToolCalls,
+  BudgetExceededError,
+  createHarness,
+  createPolicyEngine,
+  createProjector,
+  createToolRegistry,
+  loadIthacaConfig,
+  openSqliteStore,
+  resolveIthacaPaths,
+  ScriptedModelDriver,
+  type BudgetLimits,
+  type HarnessEvent,
+  type HarnessHooks,
+  type ReceiptNotePayload,
+  type ToolResultEventPayload,
+} from "../src/index.ts";
+
+const cleanup: Array<() => void> = [];
+afterEach(() => {
+  for (const close of cleanup.splice(0)) close();
+});
+
+function setup(opts: { limits?: Partial<BudgetLimits>; hooks?: HarnessHooks; identityId?: string; switchProject?: boolean } = {}) {
+  const dir = mkdtempSync(join(tmpdir(), "ithaca-stabilize-"));
+  const workspaceRoot = join(dir, "current");
+  const oldRoot = join(dir, "previous");
+  mkdirSync(workspaceRoot);
+  mkdirSync(oldRoot);
+  const env = { ITHACA_HOME: join(dir, "home") };
+  const paths = resolveIthacaPaths({ workspaceRoot, env });
+  const config = loadIthacaConfig({ paths, env });
+  const store = openSqliteStore(join(dir, "test.sqlite"), { blobDir: paths.blobDir });
+  cleanup.push(() => {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const { identity, mainBranch, privateSurface } = store.bootstrapIdentity({
+    id: opts.identityId ?? "id_self",
+    name: config.name,
+    systemPrompt: config.systemPrompt,
+    config: { ...config.identityConfigBase, defaultModel: { provider: "scripted", modelId: "test" } },
+    budgetLimit: { ...config.budgetLimit, ...opts.limits },
+    defaultCapabilities: config.defaultCapabilities,
+    workspaceRoot: opts.switchProject ? oldRoot : workspaceRoot,
+  });
+  const policy = createPolicyEngine();
+  const model = new ScriptedModelDriver();
+  const harness = createHarness({
+    identityId: identity.id,
+    workspaceRoot,
+    store,
+    model,
+    policy,
+    projector: createProjector(policy),
+    tools: createToolRegistry(),
+    hooks: opts.hooks,
+    autoProposeBackground: true,
+  });
+  const events: HarnessEvent[] = [];
+  harness.onEvent((event) => events.push(event));
+  const send = (text: string) => harness.submitUserMessage({ surfaceId: privateSurface.id, text });
+  const branchId = mainBranch.id;
+  const history = () => store.getAncestry(store.getBranch(branchId)!.headEventId!);
+  const checkIdle = (id = branchId) => {
+    const branch = store.getBranch(id)!;
+    assert.equal(branch.activeRunId, null);
+    assert.equal(branch.runStatus, "idle");
+    assert.equal(branch.budgetReservedTokens, 0);
+    assert.equal(store.getIdentity(identity.id)!.budgetReservedTokens, 0);
+    assert.equal(harness.getPreWorkAnchor(id), undefined);
+  };
+  return { workspaceRoot, oldRoot, harness, store, model, branchId, events, send, history, checkIdle };
+}
+
+describe("Model completion and lifecycle", () => {
+  it("rejects provider errors and drops returned aborts, even with partial text", async () => {
+    const { model, send, checkIdle, events, history } = setup();
+    model.enqueue(
+      assistantText("partial", { stopReason: "error", errorMessage: "provider unavailable" }),
+      assistantText("partial", { stopReason: "aborted" }),
+      () => { throw new Error("network failure"); },
+      assistantText("recovered"),
+    );
+    await assert.rejects(send("one"), /provider unavailable/);
+    checkIdle();
+    assert.equal((await send("two")).assistantEvent, null);
+    checkIdle();
+    await assert.rejects(send("three"), /network failure/);
+    checkIdle();
+    assert.deepEqual(history().map((e) => e.kind), ["user", "user", "user"]);
+    assert.equal(events.some((e) => e.type === "assistant_message"), false);
+    assert.equal(events.filter((e) => e.type === "turn_interrupted").length, 1);
+    assert.equal((await send("retry")).didSplit, false);
+    checkIdle();
+  });
+
+  it("releases an invalid usage report without saving an answer", async () => {
+    const { model, send, checkIdle, history } = setup();
+    const invalid = assistantText("bad usage");
+    invalid.usage.input = -1;
+    model.enqueue(invalid);
+    await assert.rejects(send("one"), /Invalid model usage/);
+    checkIdle();
+    assert.deepEqual(history().map((e) => e.kind), ["user"]);
+  });
+
+  it("ignores a late successful response from a driver that disregards abort", async () => {
+    const { model, harness, branchId, send, checkIdle, history } = setup();
+    const late = Promise.withResolvers<void>();
+    model.complete = async () => {
+      await late.promise;
+      return { message: assistantText("late") };
+    };
+    const pending = send("please stop");
+    assert.ok(harness.abortActiveTurn(branchId));
+    late.resolve();
+    assert.equal((await pending).assistantEvent, null);
+    assert.deepEqual(history().map((e) => e.kind), ["user"]);
+    checkIdle();
+  });
+
+  it("leaves no checkpoint or proposal after invalid, aborted or failed suffix requests", async () => {
+    const { model, harness, store, branchId, send, checkIdle, history } = setup();
+    model.enqueue(assistantText("first"), assistantText("second"));
+    await send("one");
+    await send("two");
+    const valid = '{"summary":"incomplete","conclusion":"incomplete"}';
+    for (const message of [
+      assistantText(valid, { stopReason: "error" }),
+      assistantText(valid, { stopReason: "aborted" }),
+      assistantText("not JSON"),
+      assistantText('{"summary":" ","conclusion":""}'),
+    ]) {
+      model.enqueue(message, message);
+      await assert.rejects(harness.compact(branchId, { keepRecentEvents: 1 }));
+      await assert.rejects(harness.distill(branchId));
+      checkIdle();
+    }
+    for (const run of [() => harness.compact(branchId, { keepRecentEvents: 1 }), () => harness.distill(branchId)]) {
+      model.complete = async () => ({ message: assistantText(valid) });
+      const pending = run();
+      assert.equal(harness.abortActiveTurn(branchId), true);
+      await assert.rejects(pending, /Interrupted/);
+      checkIdle();
+    }
+    assert.equal(history().length, 4);
+    assert.equal(store.getBranch(branchId)!.activeCheckpointEventId, null);
+    assert.equal(store.listProposals("id_self").length, 0);
+  });
+
+  it("releases the lease on hook and store reservation failures", async () => {
+    let failHook = true;
+    const { send, checkIdle, model, store } = setup({
+      identityId: "id_test",
+      hooks: { beforeTurn() { if (failHook) throw new Error("hook failed"); } },
+    });
+    await assert.rejects(send("first"), /hook failed/);
+    checkIdle();
+    failHook = false;
+    const reserve = store.reserveBudget.bind(store);
+    store.reserveBudget = () => { throw new BudgetExceededError("reservation failed"); };
+    await assert.rejects(send("second"), /reservation failed/);
+    checkIdle();
+    store.reserveBudget = reserve;
+    model.enqueue(assistantText("ok"));
+    assert.equal((await send("third")).didSplit, false);
+    checkIdle();
+  });
+
+  it("stops the tool batch after Esc and closes every remaining invocation in order", async () => {
+    const { harness, model, workspaceRoot, branchId, send, checkIdle, history, store, events } = setup();
+    writeFileSync(join(workspaceRoot, "a"), "readable");
+    model.enqueue(assistantToolCalls([
+      { name: "read", id: "first", arguments: { path: "a" } },
+      { name: "write", id: "second", arguments: { path: "b", content: "skipped" } },
+      { name: "read", id: "third", arguments: { path: "a" } },
+    ]));
+    harness.onEvent((e) => {
+      if (e.type === "tool_completed") harness.abortActiveTurn(branchId);
+    });
+    assert.equal((await send("batch")).assistantEvent, null);
+    assert.equal(events.filter((e) => e.type === "tool_started").length, 1);
+    assert.equal(store.listOpenToolInvocations(branchId).length, 0);
+    assert.equal(store.getBranch(branchId)!.overlay.b, undefined);
+    const results = history().filter((e) => e.kind === "tool_result").map((e) => e.payload as ToolResultEventPayload);
+    assert.deepEqual(results.map((p) => p.message.toolCallId), ["first", "second", "third"]);
+    assert.ok(results.slice(1).every((p) => p.synthetic && p.reason === "interrupted" && p.message.isError));
+    assert.equal(harness.project(branchId).omittedOpenToolGroupsCount, 0);
+    checkIdle();
+    model.enqueue(assistantText("ready"));
+    assert.equal((await send("resume")).didSplit, false);
+  });
+
+  it("closes an open group and releases the lease if beforeTool throws", async () => {
+    const { model, send, checkIdle, store, branchId } = setup({
+      hooks: { beforeTool() { throw new Error("tool hook"); } },
+    });
+    model.enqueue(assistantToolCalls([{ name: "read", arguments: { path: "a" } }]));
+    await assert.rejects(send("read"), /tool hook/);
+    assert.equal(store.listOpenToolInvocations(branchId).length, 0);
+    checkIdle();
+  });
+});
+
+describe("Concurrent input and persistent identity", () => {
+  it("carries M1, redirects deltas after split, and stores the full worker report once", async () => {
+    const { harness, model, store, branchId, events, send } = setup();
+    const report = "First paragraph.\n\n" + "Long report. ".repeat(30).trim();
+    const release = Promise.withResolvers<void>();
+    model.enqueue(assistantText("ready"), async (input) => {
+      input.onStreamEvent?.({ type: "text_delta", delta: "early" });
+      await release.promise;
+      return assistantText(report);
+    }, assistantText("reply to M2"));
+    await send("seed");
+    const worker = send("M1 unanswered");
+    const next = await send("M2");
+    assert.equal(next.workerBranchId, branchId);
+    const projection = JSON.stringify(harness.project(next.branchId).context.messages);
+    assert.match(projection, /M1 unanswered.*M2/);
+    release.resolve();
+    await worker;
+    const deltas = events.filter((e) => e.type === "assistant_stream" && e.branchId === branchId);
+    assert.deepEqual(deltas.map((e) => e.type === "assistant_stream" && e.isForeground), [true, true, false]);
+    const proposals = store.listProposals("id_self", { branchId });
+    assert.equal(proposals.length, 1);
+    const proposal = proposals[0]!;
+    const item = proposal.items[0]!;
+    assert.equal(item.summary, proposal.summary);
+    assert.ok(item.summary.length <= 160);
+    assert.doesNotMatch(item.summary, /[\r\n]/);
+    assert.ok("artifactRef" in item && typeof item.artifactRef === "string");
+    assert.ok(item.evidenceRefs.includes(item.artifactRef));
+    assert.equal(store.readArtifactContent(item.artifactRef), report);
+    assert.equal(store.getArtifact(item.artifactRef)?.evidenceKind, "model_inference");
+    const { receipt } = harness.join({
+      proposalId: proposal.id,
+      requestId: "accept-report",
+      selections: [{ itemId: item.itemId, action: "accept" }],
+    });
+    const note = store.getEvent(receipt.appliedEventId!)!.payload as ReceiptNotePayload;
+    assert.equal(note.acceptedSummary, item.summary);
+  });
+
+  it("uses the current cwd for main tools, child work and patch adoption", async () => {
+    const { workspaceRoot, oldRoot, model, harness, branchId, send, history, store } = setup({ switchProject: true });
+    writeFileSync(join(workspaceRoot, "file.txt"), "current project");
+    writeFileSync(join(oldRoot, "file.txt"), "old project");
+    const policy = createPolicyEngine();
+    const previous = createHarness({
+      identityId: "id_self", workspaceRoot: oldRoot, store, model, policy,
+      projector: createProjector(policy), tools: createToolRegistry(),
+    });
+    const read = assistantToolCalls([{ name: "read", arguments: { path: "file.txt" } }]);
+    model.enqueue(read, assistantText("old"), read, assistantText("ok"));
+    await previous.submitUserMessage({ surfaceId: "private", text: "cache old file" });
+    assert.ok(store.getBranch(branchId)!.overlay["file.txt"]?.baseArtifactId);
+    await send("read file");
+    const result = history().findLast((e) => e.kind === "tool_result")!;
+    assert.match(JSON.stringify(result.payload), /current project/);
+    const work = harness.fork(harness.anchor(branchId).id, { goal: "edit" });
+    assert.equal(work.workspaceRef, workspaceRoot);
+    model.enqueue(assistantToolCalls([{
+      name: "edit", arguments: { path: "file.txt", oldText: "current", newText: "new" },
+    }]), assistantText("updated"));
+    await harness.runBranch(work.id);
+    const proposal = harness.finalizeWorkProposal(work.id)!;
+    const patch = proposal.items.find((item) => item.kind === "patch")!;
+    harness.join({ proposalId: proposal.id, requestId: "edit", selections: [{ itemId: patch.itemId, action: "accept" }] });
+    assert.equal(readFileSync(join(workspaceRoot, "file.txt"), "utf8"), "new project");
+    assert.equal(readFileSync(join(oldRoot, "file.txt"), "utf8"), "old project");
+  });
+
+  it("enforces actual tokens across tool rounds and renews the main budget on the next input", async () => {
+    const { model, send, checkIdle, store, branchId } = setup({ limits: { maxTokens: 5000 } });
+    const call = assistantToolCalls([{ name: "read", arguments: { path: "missing.txt" } }]);
+    call.usage.input = 5000;
+    model.enqueue(call, assistantText("next input"));
+    await assert.rejects(send("tool"), BudgetExceededError);
+    checkIdle();
+    assert.equal(model.capturedCalls.length, 1);
+    assert.equal(store.listOpenToolInvocations(branchId).length, 0);
+    assert.ok((await send("again")).assistantEvent);
+    checkIdle();
+  });
+
+  it("keeps id_self lifetime telemetry while bounding each run and work branch", async () => {
+    const { store, harness, model, branchId, send, checkIdle } = setup({ limits: { maxTurns: 2, maxTokens: 5000 } });
+    store.settleBudget(branchId, 0, { inputTokens: 500_000, outputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0, turns: 200 });
+    model.enqueue(assistantText("ok"), assistantText("ok"), assistantText("done"));
+    await send("one");
+    await send("two");
+    assert.equal(store.getIdentity("id_self")!.budgetUsed.turns, 202);
+    const worker = harness.fork(harness.anchor(branchId).id, { goal: "bounded", budgetLimit: { maxTurns: 1 } });
+    await harness.runBranch(worker.id);
+    await assert.rejects(harness.runBranch(worker.id), BudgetExceededError);
+    checkIdle(worker.id);
+    await assert.rejects(send("huge ".repeat(5000)), BudgetExceededError);
+    checkIdle();
+    assert.equal(model.capturedCalls.length, 3);
+  });
+});

@@ -47,7 +47,7 @@ export async function runTuiApp(harness: DefaultIthacaHarness, state: CliSession
   editor.setAutocompleteProvider(new CombinedAutocompleteProvider(SLASH_COMMANDS, state.workspaceRoot, null));
 
   const footerHint = new Text(
-    ansi.gray("Enter send · Shift+Enter newline · / commands · Esc interrupt · Ctrl+C exit · foreground never blocks"),
+    ansi.gray("Enter send · Shift+Enter newline · / commands · Esc interrupt foreground · /jobs · /stop <id|all> · Ctrl+C exit"),
     1,
     0,
   );
@@ -63,8 +63,9 @@ export async function runTuiApp(harness: DefaultIthacaHarness, state: CliSession
   let quitting = false;
   let streamState: { branchId: string; markdown: Markdown; text: string; thinkingChars: number } | null = null;
 
-  const refreshStatus = () => {
-    const bar = formatStatusBar(harness, state);
+  let bar = "";
+  const refreshStatus = (streaming = false) => {
+    if (!streaming) bar = formatStatusBar(harness, state);
     statusText.setText(lastNotice ? `${bar}\n${ansi.gray(lastNotice)}` : bar);
     tui.requestRender();
   };
@@ -142,7 +143,7 @@ export async function runTuiApp(harness: DefaultIthacaHarness, state: CliSession
   const unsubscribe = harness.onEvent((event: HarnessEvent) => {
     switch (event.type) {
       case "assistant_stream": {
-        if (!event.isForeground) break;
+        if (!event.isForeground || harness.store.getSurface(state.activeSurfaceId)?.foregroundBranchId !== event.branchId) return;
         if (event.kind === "thinking_delta" && event.delta) {
           const chars = (streamState?.thinkingChars ?? 0) + event.delta.length;
           if (streamState) streamState.thinkingChars = chars;
@@ -158,7 +159,7 @@ export async function runTuiApp(harness: DefaultIthacaHarness, state: CliSession
         break;
       }
       case "assistant_message": {
-        if (!event.isForeground) break;
+        if (!event.isForeground || harness.store.getSurface(state.activeSurfaceId)?.foregroundBranchId !== event.branchId) return;
         if (streamState && streamState.branchId === event.branchId) {
           streamState.markdown.setText(event.text || ansi.gray("(empty response)"));
           streamState = null;
@@ -169,6 +170,7 @@ export async function runTuiApp(harness: DefaultIthacaHarness, state: CliSession
         break;
       }
       case "turn_interrupted": {
+        if (harness.store.getSurface(state.activeSurfaceId)?.foregroundBranchId !== event.branchId) break;
         if (streamState && streamState.branchId === event.branchId) {
           const suffix = streamState.text ? `${streamState.text}\n\n_(interrupted)_` : "_(interrupted)_";
           streamState.markdown.setText(suffix);
@@ -189,11 +191,21 @@ export async function runTuiApp(harness: DefaultIthacaHarness, state: CliSession
         }
         break;
       }
+      case "branch_status":
+        if (event.runStatus === "idle" && harness.store.getSurface(state.activeSurfaceId)?.foregroundBranchId === event.branchId) {
+          if (streamState?.branchId === event.branchId) {
+            streamState.markdown.setText(`${streamState.text}\n\n_(incomplete)_`);
+            streamState = null;
+          }
+          lastNotice = "";
+        }
+        break;
       case "branch_forked":
         lastNotice = `⚡ Forked ${shortId(event.branchId)} (${event.role}): ${event.goal ?? ""}`;
         appendNotice(ansi.gray(`  ↳ [fork] ${shortId(event.branchId)} started: ${event.goal ?? "(work)"}`));
         break;
       case "foreground_split":
+        if (streamState?.branchId === event.workerBranchId) streamState = null;
         lastNotice = `⇄ Split: ${shortId(event.workerBranchId)} moved to background, foreground -> ${shortId(event.newForegroundBranchId)}`;
         appendNotice(
           ansi.yellow(
@@ -239,7 +251,7 @@ export async function runTuiApp(harness: DefaultIthacaHarness, state: CliSession
       default:
         break;
     }
-    refreshStatus();
+    refreshStatus(event.type === "assistant_stream");
   });
 
   // Global Ctrl+C exit and Esc generation interrupt (when not inside overlay)
@@ -334,17 +346,12 @@ export async function runTuiApp(harness: DefaultIthacaHarness, state: CliSession
     // Non-blocking submit: editor stays live so typing during a suspended tool turn immediately triggers split()!
     void (async () => {
       try {
-        await harness.submitUserMessage({
+        const result = await harness.submitUserMessage({
           surfaceId: state.activeSurfaceId,
           text,
         });
-        lastNotice = "";
+        if (harness.store.getSurface(state.activeSurfaceId)?.foregroundBranchId === result.branchId) lastNotice = "";
       } catch (error) {
-        if (streamState) {
-          streamState.markdown.setText(streamState.text || ansi.red("(error)"));
-          streamState = null;
-        }
-        lastNotice = "";
         appendNotice(ansi.red(`✗ ${error instanceof Error ? error.message : String(error)}`));
       }
       refreshStatus();
