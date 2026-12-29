@@ -653,6 +653,7 @@ export interface ProjectedModelRequest {
   policyVersion?: number;
   recalledCardIds?: string[];
   checkpointCardIds?: string[];
+  compactionTaintScopes?: ScopeTag[];
   context: Context;
   toolChoice?: ToolChoice;
   prefixDigest: string;

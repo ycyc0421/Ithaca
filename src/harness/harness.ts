@@ -1677,14 +1677,22 @@ export class DefaultIthacaHarness implements IthacaHarness {
     const { softLimitTokens, keepRecentTokens, hardReserveTokens } = identity.config.compaction;
     const projected = this.projector.projectTurn(snapshot);
     const oversized = !!previous?.view && (projected.frozenTokens ?? 0) > softLimitTokens * 0.4;
+    const hasUnmergedMinorChain = !!previous?.view && previous.view.baseCheckpointEventId !== null;
+    const tailPastHysteresis = (projected.liveTailTokens ?? 0) > keepRecentTokens + 512;
+    const urgentOversizedMajor = oversized && hasUnmergedMinorChain;
     if (opts.background) {
       if (projected.tokenEstimate < softLimitTokens) return null;
-      if (previous && !oversized && projected.tokenEstimate < softLimitTokens + hardReserveTokens &&
-          (projected.liveTailTokens ?? 0) <= keepRecentTokens + 512) return null;
+      if (previous && !urgentOversizedMajor && !projected.checkpointBypassedForTaint &&
+          projected.tokenEstimate < softLimitTokens + hardReserveTokens &&
+          !tailPastHysteresis) {
+        return null;
+      }
     }
     // Never extend a rejected chain. An independent view can recover using
     // the authorized prefix plus the replayed tail under today's policy.
-    const major = !!opts.major || oversized || projected.checkpointBypassedForTaint;
+    // Avoid every-turn Major thrashing when an already-major view legitimately keeps >40% verbatim turns.
+    const major = !!opts.major || projected.checkpointBypassedForTaint ||
+      (oversized && (hasUnmergedMinorChain || tailPastHysteresis || !opts.background));
     const selection = {
       ancestry, toolInvocationsByAssistantEvent, keepRecentTokens,
       prevCoveredThroughEventId: previous?.coveredThroughEventId,
@@ -1692,8 +1700,15 @@ export class DefaultIthacaHarness implements IthacaHarness {
       explicitCoveredThroughEventId: opts.coveredThroughEventId,
     };
     let cut = selectSafeCompactionCut(selection);
-    if (!cut && !opts.background && opts.keepRecentEvents === undefined && opts.coveredThroughEventId === undefined) {
-      cut = selectSafeCompactionCut({ ...selection, keepRecentEvents: opts.major ? 0 : 2 });
+    if (!cut && opts.keepRecentEvents === undefined && opts.coveredThroughEventId === undefined) {
+      if (!opts.background) {
+        cut = selectSafeCompactionCut({ ...selection, keepRecentEvents: major ? 0 : 2 }) ??
+          selectSafeCompactionCut({ ...selection, keepRecentEvents: 0 });
+      } else if (urgentOversizedMajor || projected.checkpointBypassedForTaint ||
+                 projected.tokenEstimate >= softLimitTokens + hardReserveTokens) {
+        cut = selectSafeCompactionCut({ ...selection, keepRecentEvents: 2 }) ??
+          selectSafeCompactionCut({ ...selection, keepRecentEvents: 0 });
+      }
     }
     return cut ? { snapshot, inputHeadEventId, cut, previous, major } : null;
   }
@@ -1752,6 +1767,8 @@ export class DefaultIthacaHarness implements IthacaHarness {
       branch.taint.filter(tag => this.policy.canFlow([tag], view.clearance, view.revokedScopes)),
       ...authorized.map(event => event.secrecy),
       ...snapshot.cards.filter(card => derived.has(card.id)).map(card => card.secrecy),
+      (projected.compactionTaintScopes ?? []).filter(tag =>
+        this.policy.canFlow([tag], view.clearance, view.revokedScopes)),
     );
     // Resolve candidates against the persisted raw owner event, never the
     // model's interpretation or a checkpoint, carried quote or tool echo.

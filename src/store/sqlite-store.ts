@@ -1221,15 +1221,46 @@ export class SqliteIthacaStore implements IthacaStore {
         throw new StaleEpochError("Active checkpoint changed since compaction started");
       }
       if (payload.view) {
-        const { baseCheckpointEventId, folds } = payload.view;
+        const { v, baseCheckpointEventId, folds } = payload.view;
+        if (v !== 1 || !Array.isArray(folds)) {
+          throw new RequestConflictError("Invalid ContextView structure");
+        }
         if (baseCheckpointEventId !== null && baseCheckpointEventId !== branch.activeCheckpointEventId) {
           throw new StaleEpochError("Context view must extend the active checkpoint");
         }
+        const baseStartIdx = baseCheckpointEventId
+          ? (eventIndex.get((this.require("events", baseCheckpointEventId).payload as CheckpointEventPayload).coveredThroughEventId) ?? -1) + 1
+          : 0;
         const sources = new Set(payload.derivedFromEventIds);
+        let foldCursor = baseStartIdx;
         for (const fold of folds) {
+          if (!fold || typeof fold !== "object" ||
+              typeof fold.fromEventId !== "string" || typeof fold.toEventId !== "string" ||
+              typeof fold.summary !== "string" || !fold.summary.trim()) {
+            throw new RequestConflictError("Invalid ContextView fold entry");
+          }
           if (!sources.has(fold.fromEventId) || !sources.has(fold.toEventId)) {
             throw new RequestConflictError("Context fold outside the compaction manifest");
           }
+          const fromIdx = eventIndex.get(fold.fromEventId);
+          const toIdx = eventIndex.get(fold.toEventId);
+          if (fromIdx === undefined || toIdx === undefined || fromIdx < foldCursor || toIdx < fromIdx || toIdx > cutIdx) {
+            throw new RequestConflictError("ContextView folds must be ordered, disjoint, and within epoch bounds");
+          }
+          for (const [assistantId, invocations] of Object.entries(grouped)) {
+            if (!invocations.length) continue;
+            const aIdx = eventIndex.get(assistantId);
+            if (aIdx === undefined) continue;
+            let gEnd = aIdx;
+            for (const inv of invocations) {
+              const rIdx = inv.resultEventId ? eventIndex.get(inv.resultEventId) : undefined;
+              if (rIdx !== undefined && rIdx > gEnd) gEnd = rIdx;
+            }
+            if (fromIdx <= gEnd && toIdx >= aIdx && (fromIdx > aIdx || toIdx < gEnd)) {
+              throw new ToolGroupError(`Context fold ${fold.fromEventId}..${fold.toEventId} splits tool group for ${assistantId}`);
+            }
+          }
+          foldCursor = toIdx + 1;
         }
       }
       const previousEpoch = (expectedCheckpoint?.payload as CheckpointEventPayload | undefined)?.epochNo ?? 0;

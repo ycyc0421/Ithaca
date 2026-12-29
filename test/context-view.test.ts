@@ -301,3 +301,219 @@ test("a minor can extend an unchanged legacy checkpoint and a later omitted fold
   await compact();
   assert.deepEqual(project().context.messages.map(message => String(message.content).includes("<compaction_checkpoint>")), [true]);
 });
+
+test("review regressions: path:/cap: revocations immediately invalidate prior ContextView folds (P0) while preserving post-revocation epochs", async () => {
+  const { root, store, identity, branchId, surfaceId, harness, model, compact, project, append } = setup();
+  writeFileSync(join(root, "secret.env"), "PROD_API_KEY=SUPER_SECRET_999");
+  model.enqueue(
+    assistantToolCalls([{ name: "read", arguments: { path: "secret.env" } }]),
+    assistantText("Loaded secret.env configuration."),
+  );
+  await harness.submitUserMessage({ surfaceId, text: "Check secret.env" });
+  await compact([fold(1, 1, "PROD_API_KEY=SUPER_SECRET_999 summarized")]);
+  assert.match(JSON.stringify(project().context), /SUPER_SECRET_999 summarized/);
+
+  store.revokeScopes(identity.id, ["path:**/*.env"]);
+  const afterPathRevoke = project();
+  assert.equal(afterPathRevoke.checkpointBypassedForTaint, true);
+  assert.doesNotMatch(JSON.stringify(afterPathRevoke.context), /SUPER_SECRET_999 summarized/);
+
+  // A new clean ContextView authored AFTER path:**/*.env revocation survives a later unrelated IFC scope revocation.
+  append("clean post-revocation turn");
+  const cleanPostRevoke = await compact([fold(3, 3, "Clean post-revocation fold")]);
+  assert.equal(payload(cleanPostRevoke).view?.baseCheckpointEventId, null);
+  assert.equal(project().checkpointBypassedForTaint, false);
+  store.revokeScopes(identity.id, ["project:unrelated"]);
+  assert.equal(project().checkpointBypassedForTaint, false);
+  assert.match(JSON.stringify(project().context), /Clean post-revocation fold/);
+});
+
+test("review regressions: retracted high-secrecy card taint propagates to checkpoint taintCeiling (P1-2)", async () => {
+  const { store, identity, harness, model } = setup();
+  const { surface: secretSurface, foregroundBranch: secretBranch } = store.createSurface({
+    id: "surf_secret",
+    identityId: identity.id,
+    audienceKind: "private",
+    allowedScopes: ["public", "audience:private", "private:secretX"],
+  });
+  const appendOnSecret = (text: string, secrecy = ["public"]) => {
+    const common = {
+      identityId: identity.id,
+      branchId: secretBranch.id,
+      surfaceId: secretSurface.id,
+      secrecy,
+      audience: secretSurface.allowedScopes,
+    };
+    const user = store.appendEvent({ ...common, kind: "user", payload: { text }, evidenceKind: "user_statement" });
+    const answer = store.appendEvent({
+      ...common,
+      kind: "assistant",
+      payload: { message: assistantText("Reply to " + text) },
+      evidenceKind: "model_inference",
+    });
+    return { user, answer };
+  };
+  const turn1 = appendOnSecret("public discussion", ["public"]);
+  const secretCard = store.upsertAutoFactCard({
+    identityId: identity.id,
+    canonicalKey: "secret.pref",
+    scope: "personal",
+    audienceId: secretSurface.id,
+    title: "Classified rule",
+    body: "CLASSIFIED_TOKEN_777",
+    evidenceKind: "user_statement",
+    evidenceRefs: [turn1.user.id],
+    secrecy: ["private:secretX"],
+  }).card;
+  store.retractMemoryCard(identity.id, secretCard.id);
+  appendOnSecret("next public turn", ["public"]);
+
+  model.enqueue(response([fold(1, 2, "Summary after retraction prompt saw CLASSIFIED_TOKEN_777")]));
+  const ckpt = await harness.compact(secretBranch.id, { keepRecentEvents: 0 });
+  assert.ok(payload(ckpt).taintCeiling.includes("private:secretX"));
+
+  store.revokeScopes(identity.id, ["private:secretX"]);
+  const afterRevoke = harness.project(secretBranch.id);
+  assert.equal(afterRevoke.checkpointBypassedForTaint, true);
+  assert.doesNotMatch(JSON.stringify(afterRevoke.context), /CLASSIFIED_TOKEN_777/);
+});
+
+test("review regressions: non-zero keepRecentTokens avoids Major stall/hard-limit failure and prevents every-turn Major thrashing (P1-3)", async () => {
+  const { root, store, identity, branchId, surfaceId, append, project } = setup();
+  const policy = createPolicyEngine();
+  const projector = createProjector(policy);
+  let compactCalls = 0;
+  const model = new ScriptedModelDriver((call) => {
+    if (call.projected.compactionManifest) {
+      compactCalls++;
+      // Return folds: [] so all turns remain verbatim (>40% of softLimitTokens).
+      return response([]);
+    }
+    return assistantText("Short reply.");
+  });
+  const baseTokens = project().tokenEstimate;
+  // Accumulate 6 substantial turns (~900 message tokens) so frozenTokens > 0.4 * softLimitTokens
+  // and projected.tokenEstimate > softLimitTokens while remaining well below hardLimit.
+  for (let i = 0; i < 6; i++) {
+    append("Substantial architectural constraint line number " + i + " with details ".repeat(45));
+  }
+  const loadedTokens = project().tokenEstimate;
+  const msgTokens = loadedTokens - baseTokens;
+  const softLimitTokens = baseTokens + Math.floor(msgTokens * 0.8);
+  store.updateIdentityConfig(identity.id, {
+    ...identity.config,
+    compaction: { softLimitTokens, keepRecentTokens: 180, hardReserveTokens: 2000 },
+  });
+  const autoHarness = createHarness({
+    identityId: identity.id,
+    workspaceRoot: root,
+    store,
+    policy,
+    projector,
+    model,
+    tools: createToolRegistry(),
+    autoCompactBackground: true,
+  });
+
+  // Part A: Explicit Major compaction succeeds even with non-zero keepRecentTokens (no null-cut stall).
+  const firstMajor = await autoHarness.compact(branchId, { major: true });
+  assert.equal(payload(firstMajor).view?.baseCheckpointEventId, null);
+  assert.ok((project().frozenTokens ?? 0) > softLimitTokens * 0.4);
+  assert.ok(project().tokenEstimate >= softLimitTokens);
+
+  // Part B: Sending 4 tiny turns above softLimitTokens while liveTailTokens <= keepRecentTokens + 512
+  // must NOT thrash Major Re-Fold every turn on an already-major ContextView!
+  const beforeTiny = compactCalls;
+  for (let i = 0; i < 4; i++) {
+    await autoHarness.submitUserMessage({ surfaceId, text: "tiny " + i });
+  }
+  assert.equal(autoHarness.isCompacting(branchId), false);
+  assert.equal(compactCalls - beforeTiny, 0);
+});
+
+test("review regressions: store and projector reject tool-group-splitting folds and malformed fold entries without crashing (P1-4 & P2)", async () => {
+  const { root, store, identity, branchId, surfaceId, harness, projector, model } = setup();
+  writeFileSync(join(root, "c.txt"), "content");
+  model.enqueue(
+    assistantToolCalls([{ name: "read", arguments: { path: "c.txt" } }]),
+    assistantText("Read c.txt"),
+  );
+  await harness.submitUserMessage({ surfaceId, text: "Read c.txt please" });
+  const branch = store.getBranch(branchId)!;
+  const ancestry = store.getAncestry(branch.headEventId!);
+  const userEv = ancestry[0]!;
+  const toolAssistantEv = ancestry[1]!;
+  const toolResultEv = ancestry[2]!;
+  const finalAssistantEv = ancestry[3]!;
+
+  // Store commitCheckpoint rejects a fold that splits assistant(toolCall) from tool_result.
+  assert.throws(
+    () =>
+      store.commitCheckpoint({
+        branchId,
+        secrecy: ["public", "audience:private"],
+        audience: ["public", "audience:private"],
+        expectedPolicyVersion: identity.policyVersion,
+        payload: {
+          epochNo: 1,
+          inputHeadEventId: branch.headEventId!,
+          coveredThroughEventId: finalAssistantEv.id,
+          summary: "Invalid split fold",
+          rescuedConstraints: [],
+          openQuestions: [],
+          view: {
+            v: 1,
+            baseCheckpointEventId: null,
+            folds: [{ fromEventId: userEv.id, toEventId: toolAssistantEv.id, summary: "Splits tool call" }],
+          },
+          derivedFromEventIds: ancestry.map(e => e.id),
+          derivedFromCardIds: [],
+          taintCeiling: ["public", "audience:private"],
+          policyVersion: identity.policyVersion,
+        },
+      }),
+    /splits tool group/i,
+  );
+
+  // Pure projector fails closed (no TypeError crash, checkpointBypassedForTaint = true) on null/malformed or group-splitting folds.
+  const baseSnap = store.getBranchProjectionInput(branchId, { modelTools: [] });
+  for (const badFolds of [
+    [null],
+    [{ fromEventId: userEv.id, toEventId: finalAssistantEv.id, summary: 123 }],
+    [{ fromEventId: userEv.id, toEventId: toolAssistantEv.id, summary: "Splits tool group" }],
+    [{ fromEventId: toolResultEv.id, toEventId: finalAssistantEv.id, summary: "Splits tool result" }],
+  ]) {
+    const fakeCkpt: EventRecord = {
+      ...finalAssistantEv,
+      id: "ev_fake_ckpt",
+      kind: "checkpoint",
+      payload: {
+        epochNo: 1,
+        inputHeadEventId: finalAssistantEv.id,
+        coveredThroughEventId: finalAssistantEv.id,
+        summary: "Bad view",
+        rescuedConstraints: [],
+        openQuestions: [],
+        view: { v: 1, baseCheckpointEventId: null, folds: badFolds as never },
+        derivedFromEventIds: ancestry.map(e => e.id),
+        derivedFromCardIds: [],
+        taintCeiling: ["public"],
+        policyVersion: identity.policyVersion,
+      },
+    };
+    const res = projector.projectTurn({ ...baseSnap, activeCheckpoint: fakeCkpt });
+    assert.equal(res.checkpointBypassedForTaint, true);
+    assert.equal(res.omittedOpenToolGroupsCount, 0);
+  }
+
+  // P2-1: compactRange starting mid-tool-group never emits a dangling tool_result into the manifest.
+  const midRangeProj = projector.projectTurn({
+    ...baseSnap,
+    suffixInstruction: {
+      kind: "compact",
+      instruction: "Compact range",
+      compactRange: { start: 2, end: ancestry.length },
+    },
+  });
+  assert.ok(!midRangeProj.compactionManifest?.eventIds.includes(toolResultEv.id));
+});

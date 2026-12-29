@@ -167,8 +167,16 @@ function turnPreview({ payload }: EventRecord) {
   let text = "";
   if ("text" in payload) text = payload.text;
   else if ("goal" in payload) text = payload.goal ?? "";
+  else if ("acceptedSummary" in payload) text = payload.acceptedSummary ?? `receipt ${payload.receiptId}`;
+  else if ("revokedScopes" in payload) text = `revoked ${payload.revokedScopes.join(",")}`;
+  else if ("note" in payload && typeof payload.note === "string") text = payload.note;
   else if ("message" in payload) text = payload.message.content.find(block => block.type === "text")?.text ?? "";
   return JSON.stringify(text.slice(0, 64).toWellFormed()).replaceAll("<", "\\u003c");
+}
+
+function isStandaloneBoundaryKind(kind: EventRecord["kind"]): boolean {
+  return kind === "user" || kind === "carry" || kind === "receipt_note" ||
+    kind === "steer" || kind === "revocation" || kind === "status";
 }
 
 /** Input is the authorized subset actually admitted by replay, in ancestry order. */
@@ -187,7 +195,7 @@ export function buildTurnManifest(events: EventRecord[], groups: Record<string, 
     }
     if (event.kind === "tool_result") pending.delete(event.id);
     const next = events[index + 1];
-    if (pending.size || (next && next.kind !== "user" && next.kind !== "carry")) continue;
+    if (pending.size || (next && !isStandaloneBoundaryKind(next.kind))) continue;
     const first = events[start]!;
     turns.push({ fromEventId: first.id, toEventId: event.id });
     lines.push(`[T${turns.length}] ${first.kind} ${tokens} tokens ${turnPreview(first)}`);

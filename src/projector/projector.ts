@@ -167,7 +167,11 @@ interface Epoch {
 }
 
 function resolveFolds(
-  payload: CheckpointEventPayload, positions: Map<string, number>, start: number, boundary: number,
+  payload: CheckpointEventPayload,
+  positions: Map<string, number>,
+  toolGroupSpans: Array<{ start: number; end: number; complete: boolean }>,
+  start: number,
+  boundary: number,
 ): Epoch["folds"] | null {
   if (!payload.view) return [];
   const { v, folds } = payload.view;
@@ -175,20 +179,73 @@ function resolveFolds(
   const resolved: Epoch["folds"] = [];
   let cursor = start;
   for (const fold of folds) {
+    if (!fold || typeof fold !== "object" ||
+        typeof fold.fromEventId !== "string" || typeof fold.toEventId !== "string" ||
+        typeof fold.summary !== "string" || !fold.summary.trim()) {
+      return null;
+    }
     const from = positions.get(fold.fromEventId);
     const to = positions.get(fold.toEventId);
     if (from === undefined || to === undefined || from < cursor || to < from || to > boundary) return null;
+    for (const group of toolGroupSpans) {
+      if (from <= group.end && to >= group.start) {
+        if (!group.complete || from > group.start || to < group.end) return null;
+      }
+    }
     resolved.push({ from, to, fold });
     cursor = to + 1;
   }
   return resolved;
 }
 
+function isCapabilityOrPathScope(tag: string): boolean {
+  return tag.startsWith("path:") || tag.startsWith("cap:");
+}
+
 /** A failed link invalidates its descendants until an independent major or legacy checkpoint. */
 function checkpointChain(input: BranchProjectionInput, canFlow: (tags: string[]) => boolean, cardIds: Set<string>) {
-  const { activeCheckpoint, ancestryEvents, identity } = input;
+  const { activeCheckpoint, ancestryEvents, identity, toolInvocationsByAssistantEvent } = input;
   if (activeCheckpoint?.kind !== "checkpoint") return [];
   const positions = new Map(ancestryEvents.map((event, index) => [event.id, index]));
+  const toolGroupSpans: Array<{ start: number; end: number; complete: boolean }> = [];
+  for (const [assistantId, invocations] of Object.entries(toolInvocationsByAssistantEvent)) {
+    if (!invocations.length) continue;
+    const aIdx = positions.get(assistantId);
+    if (aIdx === undefined) continue;
+    let end = aIdx;
+    let complete = true;
+    for (const inv of invocations) {
+      const rIdx = inv.resultEventId ? positions.get(inv.resultEventId) : undefined;
+      if (rIdx === undefined) complete = false;
+      else if (rIdx > end) end = rIdx;
+    }
+    toolGroupSpans.push({ start: aIdx, end, complete });
+  }
+
+  // Determine the minimum policyVersion required to cover all active path:/cap: revocations
+  // (which cannot be re-authorized from event.secrecy tags alone).
+  const activeCapOrPathRevocations = identity.revokedScopes.filter(isCapabilityOrPathScope);
+  let minPolicyVersionForCapRevocations = 1;
+  if (activeCapOrPathRevocations.length > 0) {
+    const seenAtVersion = new Map<string, number>();
+    for (const ev of ancestryEvents) {
+      if (ev.kind !== "revocation" || !("revokedScopes" in ev.payload)) continue;
+      for (const scope of ev.payload.revokedScopes) {
+        if (isCapabilityOrPathScope(scope) && !seenAtVersion.has(scope)) {
+          seenAtVersion.set(scope, ev.payload.policyVersion);
+        }
+      }
+    }
+    for (const scope of activeCapOrPathRevocations) {
+      const ver = seenAtVersion.get(scope);
+      if (ver === undefined) {
+        minPolicyVersionForCapRevocations = identity.policyVersion;
+        break;
+      }
+      if (ver > minPolicyVersionForCapRevocations) minPolicyVersionForCapRevocations = ver;
+    }
+  }
+
   const activeIndex = positions.get(activeCheckpoint.id) ?? ancestryEvents.length;
   const history = ancestryEvents.slice(0, activeIndex).filter(event => event.kind === "checkpoint");
   history.push(activeCheckpoint);
@@ -204,6 +261,7 @@ function checkpointChain(input: BranchProjectionInput, canFlow: (tags: string[])
     if (boundary === undefined || boundary < start || boundary >= (positions.get(author.id) ?? ancestryEvents.length) ||
         author.identityId !== identity.id || !canFlow(author.secrecy) || !canFlow(payload.taintCeiling) ||
         !payload.derivedFromCardIds.every(id => cardIds.has(id))) continue;
+    if (policyVersion < minPolicyVersionForCapRevocations) continue;
     // revokeScopes advances the version globally. Only a versioned view can
     // re-authorize its exact source set under the current, narrower clearance.
     if (policyVersion !== identity.policyVersion &&
@@ -212,7 +270,7 @@ function checkpointChain(input: BranchProjectionInput, canFlow: (tags: string[])
       const index = positions.get(id);
       return index !== undefined && index >= start && index <= boundary && canFlow(ancestryEvents[index]!.secrecy);
     })) continue;
-    const folds = resolveFolds(payload, positions, start, boundary);
+    const folds = resolveFolds(payload, positions, toolGroupSpans, start, boundary);
     if (!folds) continue;
     if (base == null) chain.length = 0;
     chain.push({ author, payload, boundary, folds });
@@ -302,7 +360,7 @@ function attachRecall(
     const hitRef = rc.evidenceRefs.find(ref => ref !== turn.id && stream.replayedIds.has(ref));
     if (hitRef) stale.set(rc.id, assistantNumberAfterEvent.get(hitRef) ?? 0);
   }
-  const overrides = [...stale].reverse().map(([id, number]) => {
+    const overrides = [...stale].reverse().map(([id, number]) => {
     const rc = removedById.get(id);
     const next = cards.find(card =>
       card.supersedesCardId === id ||
@@ -317,7 +375,10 @@ function attachRecall(
   if (text && typeof message.content === "string") {
     message.content = [{ type: "text", text: message.content }, { type: "text", text }];
   }
-  return selected.map(row => row.card.id);
+  const exposedRemovedSecrecy = text
+    ? [...stale.keys()].flatMap(id => removedById.get(id)?.secrecy ?? [])
+    : [];
+  return { recalledIds: selected.map(row => row.card.id), exposedRemovedSecrecy };
 }
 
 export class DefaultProjector implements Projector {
@@ -409,10 +470,11 @@ export class DefaultProjector implements Projector {
       // group checks as replay before assigning any model-visible numbers.
       const source = input.ancestryEvents.slice(range.start, range.end).filter(allowed);
       const groups = input.toolInvocationsByAssistantEvent;
-      const { replayedIds } = range.start < frozen.cursor ? replay(source, groups, eligibleIds) : stream;
+      const { replayedIds } = replay(source, groups, eligibleIds);
       manifest = buildTurnManifest(source.filter(event => replayedIds.has(event.id)), groups);
     }
     const activeCardIds = new Set(memory.ids);
+    const compactionTaint = new Set<string>();
     let recalledCardIds: string[] = [];
     if (input.suffixInstruction?.kind !== "distill") {
       const turn = visible.findLast(event => event.branchId === branch.id && stream.userMessages.has(event.id));
@@ -427,8 +489,10 @@ export class DefaultProjector implements Projector {
         for (const id of index.ids) activeCardIds.add(id);
       }
       if (turn && (role === "main" || role === "work")) {
-        recalledCardIds = attachRecall(input, view, cards, removed, removedById, visible, turn, stream);
+        const attached = attachRecall(input, view, cards, removed, removedById, visible, turn, stream);
+        recalledCardIds = attached.recalledIds;
         for (const id of recalledCardIds) activeCardIds.add(id);
+        for (const scope of attached.exposedRemovedSecrecy) compactionTaint.add(scope);
       }
     }
     if (compact) {
@@ -478,6 +542,7 @@ export class DefaultProjector implements Projector {
           const activeSame = cards.some(card => card.canonicalKey === rc.canonicalKey && card.body === rc.body);
           if (!activeSame && rc.evidenceRefs.some(ref => stream.replayedIds.has(ref))) {
             retractedNotes.push(`${rc.title} (${rc.body})`);
+            for (const scope of rc.secrecy) compactionTaint.add(scope);
           }
         }
         if (retractedNotes.length) {
@@ -497,6 +562,7 @@ export class DefaultProjector implements Projector {
       omittedOpenToolGroupsCount: stream.omittedOpenToolGroupsCount + frozen.omittedOpenToolGroupsCount,
       frozenTokens,
       liveTailTokens,
+      ...(compact && compactionTaint.size ? { compactionTaintScopes: [...compactionTaint] } : {}),
       ...(manifest ? { compactionManifest: manifest.mapping } : {}),
       checkpointBypassedForTaint,
     };
