@@ -11,6 +11,7 @@ import type {
 import type { IthacaPaths } from "./paths.ts";
 
 export type CompactionPolicy = IdentityConfig["compaction"];
+export type ForegroundWriteMode = "fork_only" | "auto_fold";
 
 export type CustomProviderApi =
   | "openai-completions"
@@ -47,6 +48,7 @@ export interface IthacaUserConfig {
   defaultModel?: string | ModelRef;
   roleModels?: Partial<Record<BranchRole, string | ModelRef>>;
   forkMode?: ForkMode;
+  foregroundWriteMode?: ForegroundWriteMode;
   autoCompactBackground?: boolean;
   autoDistillBackground?: boolean;
   providers?: Record<string, CustomProviderConfig>;
@@ -69,6 +71,7 @@ export interface LoadedIthacaConfig {
   explicitModel?: ModelRef;
   roleModels?: Partial<Record<BranchRole, ModelRef>>;
   forkMode: ForkMode;
+  foregroundWriteMode: ForegroundWriteMode;
   autoCompactBackground: boolean;
   autoDistillBackground: boolean;
   providers: Record<string, CustomProviderConfig>;
@@ -189,6 +192,13 @@ function validateUserConfig(raw: Record<string, unknown>, filePath: string): Ith
       throw new Error(`Config field "forkMode" in ${filePath} must be "model_assisted" or "harness_driven".`);
     }
     out.forkMode = raw.forkMode;
+  }
+
+  if (raw.foregroundWriteMode !== undefined) {
+    if (raw.foregroundWriteMode !== "fork_only" && raw.foregroundWriteMode !== "auto_fold") {
+      throw new Error(`Config field "foregroundWriteMode" in ${filePath} must be "fork_only" or "auto_fold".`);
+    }
+    out.foregroundWriteMode = raw.foregroundWriteMode;
   }
 
   if (raw.autoCompactBackground !== undefined) {
@@ -389,6 +399,13 @@ export function loadIthacaConfig(opts: {
   const forkMode: ForkMode =
     opts.cliForkMode ?? envForkMode ?? projectCfg.forkMode ?? globalCfg.forkMode ?? "model_assisted";
 
+  let foregroundWriteMode = globalCfg.foregroundWriteMode ?? "fork_only";
+  if (projectCfg.foregroundWriteMode === "fork_only") {
+    foregroundWriteMode = "fork_only";
+  } else if (projectCfg.foregroundWriteMode === "auto_fold" && foregroundWriteMode === "fork_only") {
+    ignoredProjectKeys.push("foregroundWriteMode");
+  }
+
   const roleModels: Partial<Record<BranchRole, ModelRef>> = {};
   for (const source of [globalCfg.roleModels, projectCfg.roleModels]) {
     if (!source) continue;
@@ -432,7 +449,7 @@ export function loadIthacaConfig(opts: {
 
   const compaction: CompactionPolicy = {
     softLimitTokens: projectCfg.compaction?.softLimitTokens ?? globalCfg.compaction?.softLimitTokens ?? 32_000,
-    keepRecentTokens: projectCfg.compaction?.keepRecentTokens ?? globalCfg.compaction?.keepRecentTokens ?? 8_000,
+    keepRecentTokens: projectCfg.compaction?.keepRecentTokens ?? globalCfg.compaction?.keepRecentTokens ?? 3_000,
     hardReserveTokens: projectCfg.compaction?.hardReserveTokens ?? globalCfg.compaction?.hardReserveTokens ?? 16_000,
   };
 
@@ -443,6 +460,7 @@ export function loadIthacaConfig(opts: {
     explicitModel,
     roleModels: Object.keys(roleModels).length > 0 ? roleModels : undefined,
     forkMode,
+    foregroundWriteMode,
     autoCompactBackground: projectCfg.autoCompactBackground ?? globalCfg.autoCompactBackground ?? true,
     autoDistillBackground: projectCfg.autoDistillBackground ?? globalCfg.autoDistillBackground ?? false,
     providers: globalCfg.providers ?? {},
@@ -473,10 +491,11 @@ export function loadIthacaConfig(opts: {
 export const STARTER_CONFIG: IthacaUserConfig = {
   name: "Ithaca",
   forkMode: "model_assisted",
+  foregroundWriteMode: "fork_only",
   autoCompactBackground: true,
   compaction: {
     softLimitTokens: 32_000,
-    keepRecentTokens: 8_000,
+    keepRecentTokens: 3_000,
     hardReserveTokens: 16_000,
   },
   budgetLimit: {

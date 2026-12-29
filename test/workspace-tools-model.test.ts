@@ -254,6 +254,28 @@ function runtime(mode: WorkspaceMode = "virtual_overlay"): ToolRuntimeContext {
 }
 
 describe("role-scoped tools", () => {
+  it("hides foreground mutations in fork_only while work retains its grants", () => {
+    const caps: Capability[] = [...capabilities, { kind: "exec.bash", network: false }];
+    function names(role: BranchRole, foregroundWriteMode: "fork_only" | "auto_fold") {
+      return createToolRegistry({ foregroundWriteMode }).getToolsForBranch({
+        role, capabilities: caps, forkMode: "model_assisted", depth: role === "main" ? 0 : 1,
+      }).map(tool => tool.name);
+    }
+    const all = ["read", "ls", "find", "grep", "write", "edit", "bash", "fork"];
+    assert.deepEqual(names("main", "fork_only"), ["read", "ls", "find", "grep", "fork"]);
+    assert.deepEqual(names("work", "fork_only"), all);
+    assert.deepEqual(names("main", "auto_fold"), all);
+  });
+
+  it("describes fork isolation, scope and scheduling to the model", () => {
+    const tool = registry.getDefinition("fork")!.tool;
+    assert.match(tool.description, /copy-on-write.*reviewable proposal/i);
+    const { properties: props } = tool.parameters as { properties: Record<string, { description: string }> };
+    assert.match(props.goal!.description, /result/);
+    assert.match(props.scopePaths!.description, /workspace-relative/);
+    assert.match(props.mode!.description, /background.*immediately.*foreground.*waits/);
+  });
+
   it("projects exact role sets, gating coding, execution and fork independently", () => {
     function names(role: BranchRole, caps = capabilities, forkMode: "harness_driven" | "model_assisted" = "harness_driven") {
       return registry.getToolsForBranch({ role, capabilities: caps, forkMode, depth: 0 }).map(t => t.name);
