@@ -47,6 +47,7 @@ export interface IthacaUserConfig {
   defaultModel?: string | ModelRef;
   roleModels?: Partial<Record<BranchRole, string | ModelRef>>;
   forkMode?: ForkMode;
+  autoCompactBackground?: boolean;
   autoDistillBackground?: boolean;
   providers?: Record<string, CustomProviderConfig>;
   extraDeny?: string[];
@@ -68,6 +69,7 @@ export interface LoadedIthacaConfig {
   explicitModel?: ModelRef;
   roleModels?: Partial<Record<BranchRole, ModelRef>>;
   forkMode: ForkMode;
+  autoCompactBackground: boolean;
   autoDistillBackground: boolean;
   providers: Record<string, CustomProviderConfig>;
   defaultCapabilities: Capability[];
@@ -79,7 +81,7 @@ export interface LoadedIthacaConfig {
 }
 
 export const DEFAULT_SYSTEM_PROMPT =
-  "You are Ithaca, a calm, minimalist personal assistant. Keep foreground replies concise and focused. Use fork for heavy file investigation or code edits so foreground stays clean.";
+  "You are Ithaca, a calm, minimalist personal assistant. Keep foreground replies concise and focused.";
 
 export const DEFAULT_READ_DENY = [
   ".private",
@@ -187,6 +189,13 @@ function validateUserConfig(raw: Record<string, unknown>, filePath: string): Ith
       throw new Error(`Config field "forkMode" in ${filePath} must be "model_assisted" or "harness_driven".`);
     }
     out.forkMode = raw.forkMode;
+  }
+
+  if (raw.autoCompactBackground !== undefined) {
+    if (typeof raw.autoCompactBackground !== "boolean") {
+      throw new Error(`Config field "autoCompactBackground" in ${filePath} must be a boolean.`);
+    }
+    out.autoCompactBackground = raw.autoCompactBackground;
   }
 
   if (raw.autoDistillBackground !== undefined) {
@@ -434,7 +443,8 @@ export function loadIthacaConfig(opts: {
     explicitModel,
     roleModels: Object.keys(roleModels).length > 0 ? roleModels : undefined,
     forkMode,
-    autoDistillBackground: projectCfg.autoDistillBackground ?? globalCfg.autoDistillBackground ?? true,
+    autoCompactBackground: projectCfg.autoCompactBackground ?? globalCfg.autoCompactBackground ?? true,
+    autoDistillBackground: projectCfg.autoDistillBackground ?? globalCfg.autoDistillBackground ?? false,
     providers: globalCfg.providers ?? {},
     defaultCapabilities,
     budgetLimit,
@@ -463,7 +473,7 @@ export function loadIthacaConfig(opts: {
 export const STARTER_CONFIG: IthacaUserConfig = {
   name: "Ithaca",
   forkMode: "model_assisted",
-  autoDistillBackground: true,
+  autoCompactBackground: true,
   compaction: {
     softLimitTokens: 32_000,
     keepRecentTokens: 8_000,

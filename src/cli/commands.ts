@@ -96,6 +96,9 @@ export function formatStatusBar(harness: DefaultIthacaHarness, state: CliSession
     ansi.cyan(modelStr),
     ansi.gray(`mode:${identity.config.forkMode}`),
   ];
+  if (fg && harness.isCompacting(fg.id)) {
+    parts.push(ansi.brightCyan("◎ compacting…"));
+  }
   if (activeWork.length > 0) {
     parts.push(ansi.yellow(`⚡ ${activeWork.length} bg job${activeWork.length > 1 ? "s" : ""}`));
   }
@@ -215,7 +218,7 @@ export async function executeSlashCommand(
       }
       const anchor = harness.anchor(fg.id);
       const worker = harness.fork(anchor.id, { goal: rest, role: "work", workspaceMode: "virtual_overlay" });
-      void harness.launchBackgroundWork(worker.id, { autoDistill: true });
+      void harness.launchBackgroundWork(worker.id);
       return {
         output: `${ansi.green("✓ Forked")} ${ansi.cyan(shortId(worker.id))} from ${shortId(anchor.id)} · running in background: "${rest}"`,
       };
@@ -291,9 +294,17 @@ export async function executeSlashCommand(
 
     case "compact": {
       if (!surface.foregroundBranchId) throw new Error("No foreground branch.");
-      const keep = rest ? Number.parseInt(rest, 10) : 2;
-      if (Number.isNaN(keep) || keep < 0) return { output: ansi.yellow("Usage: /compact [keepRecent>=0]") };
-      const ckpt = await harness.compact(surface.foregroundBranchId, { keepRecentEvents: keep });
+      let keepRecentEvents: number | undefined;
+      if (rest) {
+        keepRecentEvents = Number.parseInt(rest, 10);
+        if (Number.isNaN(keepRecentEvents) || keepRecentEvents < 0) {
+          return { output: ansi.yellow("Usage: /compact [keepRecentEvents>=0]") };
+        }
+      }
+      const ckpt = await harness.compact(
+        surface.foregroundBranchId,
+        keepRecentEvents !== undefined ? { keepRecentEvents } : undefined,
+      );
       const payload = ckpt.payload as { epochNo: number; summary: string; coveredThroughEventId: string };
       return {
         output: [
@@ -508,7 +519,7 @@ export async function executeSlashCommand(
           `  Auth Store     : ${paths.authPath} (${storedCreds.length} stored provider(s): ${storedCreds.map((c) => `${c.providerId}:${c.type}`).join(", ") || "none"})`,
           `  SQLite DB      : ${paths.dbPath}`,
           `  Blob Store     : ${paths.blobDir}`,
-          `  Fork Mode      : ${identity.config.forkMode} · autoDistill=${cfg?.autoDistillBackground ?? true}`,
+          `  Fork Mode      : ${identity.config.forkMode} · autoCompact=${cfg?.autoCompactBackground ?? true} · autoDistill=${cfg?.autoDistillBackground ?? false}`,
           `  Role Models    : ${roleModelLines.join(", ") || "(defaultModel for all roles)"}`,
           `  Custom Provs   : ${customProviders.map(([id, p]) => `${id} -> ${p.baseUrl}`).join(", ") || "(built-in only)"}`,
         ].join("\n"),

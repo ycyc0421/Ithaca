@@ -157,8 +157,22 @@ export async function runTuiApp(harness: DefaultIthacaHarness, state: CliSession
           ),
         );
         break;
+      case "compaction_started":
+        lastNotice =
+          event.mode === "async"
+            ? `◎ Compacting ${shortId(event.branchId)} in background (~${event.tokenEstimate} tok >= ${event.softLimitTokens})…`
+            : `◎ Compacting ${shortId(event.branchId)} (${event.mode})…`;
+        break;
+      case "compaction_discarded":
+        lastNotice = `◎ Background compaction discarded (${event.reason})`;
+        break;
       case "checkpoint_committed":
-        lastNotice = `◎ Compacted ${shortId(event.branchId)} -> Epoch ${event.epochNo}`;
+        lastNotice = `◎ Compacted ${shortId(event.branchId)} -> Epoch ${event.epochNo} (kept ${event.keptEvents} recent)`;
+        appendNotice(
+          ansi.gray(
+            `  ◎ [compact] Epoch ${event.epochNo} committed on ${shortId(event.branchId)} (kept ${event.keptEvents} recent event(s))`,
+          ),
+        );
         break;
       case "branch_error":
         lastNotice = `✗ ${shortId(event.branchId)} error`;

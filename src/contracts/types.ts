@@ -259,6 +259,8 @@ export interface CheckpointEventPayload {
   summary: string;
   rescuedConstraints: string[];
   openQuestions: string[];
+  keyDecisions?: string[];
+  userIntentVerbatim?: string[];
   derivedFromEventIds: string[];
   derivedFromCardIds: string[];
   taintCeiling: ScopeTag[];
