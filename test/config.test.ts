@@ -53,6 +53,36 @@ describe("Ithaca ~/.ithaca Configuration & Credential Store", () => {
     assert.equal(flagPaths.homeDir, overrideHome);
   });
 
+  it("defaults to copied workers and clean joins, allowing only tighter project overrides", () => {
+    const paths = resolveIthacaPaths({ workspaceRoot: makeTempDir(), env: { ITHACA_HOME: makeTempDir() } });
+    ensureIthacaHome(paths);
+    const load = () => loadIthacaConfig({ paths, env: {} });
+    const modes = () => {
+      const { workWorkspaceMode, proposalJoinMode } = load();
+      return { workWorkspaceMode, proposalJoinMode };
+    };
+    const defaults = { workWorkspaceMode: "worktree_copy", proposalJoinMode: "auto_clean" };
+    const restricted = { workWorkspaceMode: "virtual_overlay", proposalJoinMode: "review" };
+    assert.deepEqual(modes(), defaults);
+    assert.ok(load().defaultCapabilities.some(cap => cap.kind === "exec.bash" && cap.network));
+    initConfigFile(paths.configPath);
+    const starter = JSON.parse(readFileSync(paths.configPath, "utf8"));
+    assert.equal(starter.workWorkspaceMode, defaults.workWorkspaceMode);
+    assert.equal(starter.proposalJoinMode, defaults.proposalJoinMode);
+    mkdirSync(join(paths.workspaceRoot, ".ithaca"));
+    writeFileSync(paths.projectConfigPath, JSON.stringify(restricted));
+    assert.deepEqual(modes(), restricted);
+    assert.deepEqual(load().ignoredProjectKeys, []);
+    writeFileSync(paths.configPath, JSON.stringify(restricted));
+    writeFileSync(paths.projectConfigPath, JSON.stringify(defaults));
+    assert.deepEqual(modes(), restricted);
+    assert.deepEqual(load().ignoredProjectKeys.sort(), ["proposalJoinMode", "workWorkspaceMode"]);
+    for (const key of Object.keys(defaults)) {
+      writeFileSync(paths.projectConfigPath, JSON.stringify({ [key]: "invalid" }));
+      assert.throws(load, new RegExp(key));
+    }
+  });
+
   it("enforces layered precedence and blocks untrusted repo-local config escalation", () => {
     const homeDir = makeTempDir("ithaca-home-");
     const ws = makeTempDir("ithaca-ws-");

@@ -25,6 +25,19 @@ import {
 import { ProposalReviewOverlay } from "./review-overlay.ts";
 import { ansi, EDITOR_THEME, MARKDOWN_THEME, shortId } from "./theme.ts";
 
+function proposalNotice(event: HarnessEvent, state: CliSessionState) {
+  if (!("surfaceId" in event) || event.surfaceId !== state.activeSurfaceId) return;
+  if (event.type === "proposal_held") {
+    return ansi.yellow(`⚠ Proposal ${shortId(event.proposalId)} ${event.reason} — run /review`);
+  }
+  if (event.type === "receipt_applied" && event.automatic) {
+    return ansi.green(`✓ Joined proposal ${shortId(event.proposalId)} (${event.acceptedCount} accepted)`);
+  }
+  if (event.type === "proposal_created" && !event.autoJoin) {
+    return ansi.magenta(`📥 Proposal ${shortId(event.proposalId)} from ${shortId(event.branchId)}: ${event.summary} → run /review`);
+  }
+}
+
 function memoryNotice(event: Extract<HarnessEvent, { type: "memory_updated" }>, state: CliSessionState) {
   if (state.config?.memoryNotices === false || event.surfaceId !== state.activeSurfaceId) return;
   return ansi.dim(`· ${event.action}: ${event.title.replace(/[\p{Cc}\s]+/gu, " ").slice(0, 72)}`);
@@ -230,13 +243,15 @@ export async function runTuiApp(harness: DefaultIthacaHarness, state: CliSession
         lastNotice = `✓ ${shortId(event.branchId)} ${event.toolName}${event.isError ? " (error)" : ""}`;
         break;
       case "proposal_created":
-        lastNotice = `📥 Proposal ${shortId(event.proposalId)} ready from ${shortId(event.branchId)} — run /review`;
-        appendNotice(
-          ansi.magenta(
-            `  📥 [proposal] ${shortId(event.proposalId)} from ${shortId(event.branchId)} (${event.itemCount} item(s)): ${event.summary}  → run /review`,
-          ),
-        );
+      case "proposal_held":
+      case "receipt_applied": {
+        const notice = proposalNotice(event, state);
+        if (notice) {
+          lastNotice = "";
+          appendNotice(notice);
+        }
         break;
+      }
       case "compaction_started":
         lastNotice =
           event.mode === "async"
@@ -391,8 +406,7 @@ export async function runPlainRepl(harness: DefaultIthacaHarness, state: CliSess
     console.log(`Recovered ${recovered.interruptedBranches.length} interrupted run(s).`);
   }
   const unsubscribe = harness.onEvent(event => {
-    if (event.type !== "memory_updated") return;
-    const notice = memoryNotice(event, state);
+    const notice = event.type === "memory_updated" ? memoryNotice(event, state) : proposalNotice(event, state);
     if (notice) console.log(notice);
   });
   const rl = createInterface({ input: process.stdin, output: process.stdout, prompt: "you> " });

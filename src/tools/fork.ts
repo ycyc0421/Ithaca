@@ -5,7 +5,7 @@ type ForkArgs = Parameters<NonNullable<ToolRuntimeContext["onForkRequest"]>>[0];
 
 export const forkTool = defineTool<ForkArgs>({
   name: "fork",
-  description: "Isolate multi-step investigations or file edits in a copy-on-write branch. Edits form a reviewable proposal outside the main chat.",
+  description: "Isolate multi-step investigations or file edits in a workspace copy or copy-on-write overlay. Edits form a reviewable proposal.",
   parameters: parameters({
     goal: { ...nonempty, description: "Task and expected result." },
     scopePaths: { ...strings, description: "Limit reads and edits to these workspace-relative paths." },

@@ -2,7 +2,7 @@ import { execFile } from "node:child_process";
 import type {
   ToolExecutionResult, ToolRuntimeContext, WorkspaceWriteResult,
 } from "../contracts/interfaces.ts";
-import { allowsPath, intersectCapability } from "../policy/capabilities.ts";
+import { allowsCommand, allowsPath, intersectCapability } from "../policy/capabilities.ts";
 import { defineTool, lines, nonempty, parameters, positive, sliceLines } from "./definition.ts";
 
 function buildReadPathFilter(ctx: ToolRuntimeContext): (relativePath: string) => boolean {
@@ -165,6 +165,26 @@ const bash = defineTool<{ command: string; timeoutMs?: number }>({
 }, false, ({ command, timeoutMs }, ctx) => {
   if (ctx.workspace.mode === "virtual_overlay") {
     return { text: "Shell execution is disabled in virtual_overlay mode.", isError: true };
+  }
+  if (ctx.identity.revokedScopes.includes("cap:bash")) {
+    return { text: "Shell execution has been revoked.", isError: true };
+  }
+  // A local shell can read every file already present in the copy. After a
+  // new path revocation, only a fresh fork can guarantee physical filtering.
+  if (ctx.branch.workspaceMode === "worktree_copy") {
+    const copiedDeny = ctx.branch.capabilities.flatMap(cap => cap.kind === "fs.read" ? cap.deny ?? [] : []);
+    if (ctx.identity.revokedScopes.some(scope => scope.startsWith("path:") && !copiedDeny.includes(scope.slice(5)))) {
+      return { text: "Path access changed. Fork a fresh worktree before running shell commands.", isError: true };
+    }
+  }
+  const grants = ctx.identity.defaultCapabilities.filter(cap => cap.kind === "exec.bash");
+  const requests = ctx.branch.capabilities.filter(cap => cap.kind === "exec.bash");
+  const effective = grants.flatMap(grant => requests.map(request =>
+    intersectCapability(grant, request, ctx.branch.workspaceMode, []),
+  )).filter(cap => cap?.kind === "exec.bash" && allowsCommand(command, cap));
+  if (!effective.length) return { text: "Shell execution is not authorized.", isError: true };
+  if (!effective.some(cap => cap?.kind === "exec.bash" && cap.network)) {
+    return { text: "Shell execution with network:false requires an isolated network sandbox.", isError: true };
   }
   const boundedTimeout = Math.min(timeoutMs ?? 15_000, 120_000);
   return new Promise<ToolExecutionResult>((resolve, reject) => {

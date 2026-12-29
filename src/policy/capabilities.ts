@@ -62,7 +62,8 @@ export function intersectCapability(
     }
     case "fs.write": {
       if (requested.kind !== kind) return;
-      const roots = intersectRoots(parent.roots, requested.roots, revokedPaths);
+      // Worktree writes are checked per path at authorization and again at harvest.
+      const roots = intersectRoots(parent.roots, requested.roots, workspaceMode === "worktree_copy" ? [] : revokedPaths);
       const direct = workspaceMode !== "virtual_overlay" &&
         parent.mode === "direct" && requested.mode === "direct";
       if (roots.length) return { kind, roots, mode: direct ? "direct" : "stage_patch" };

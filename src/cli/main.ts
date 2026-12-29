@@ -246,7 +246,7 @@ async function main(): Promise<void> {
     identity = store.updateIdentityConfig(identity.id, {
       ...identity.config,
       ...fullIdentityConfig,
-    });
+    }, loadedConfig.defaultCapabilities);
     const surfaces = store.listSurfaces(identity.id);
     activeSurfaceId = surfaces.find((s) => s.audienceKind === "private")?.id ?? surfaces[0]?.id ?? "private";
   }
@@ -263,6 +263,8 @@ async function main(): Promise<void> {
     tools,
     model: driver,
     runBudgetLimit: loadedConfig.budgetLimit,
+    workWorkspaceMode: flags.demo || fallbackRoot ? "virtual_overlay" : loadedConfig.workWorkspaceMode,
+    proposalJoinMode: flags.demo || fallbackRoot ? "review" : loadedConfig.proposalJoinMode,
     autoProposeBackground: true,
     autoDistillBackground: loadedConfig.autoDistillBackground,
     autoCompactBackground: loadedConfig.autoCompactBackground,

@@ -50,6 +50,7 @@ import type {
   TrapDecision,
   WorkspaceMode,
   WorkspaceOverlayMap,
+  WorktreeManifest,
 } from "./types.ts";
 
 // ============================================================================
@@ -324,7 +325,7 @@ export interface IthacaStore {
     mainBranch: BranchRecord;
   };
   getIdentity(identityId: string): IdentityRecord | null;
-  updateIdentityConfig(identityId: string, config: IdentityConfig): IdentityRecord;
+  updateIdentityConfig(identityId: string, config: IdentityConfig, capabilities?: Capability[]): IdentityRecord;
   revokeScopes(
     identityId: string,
     scopes: ScopeTag[],
@@ -347,6 +348,10 @@ export interface IthacaStore {
     runStatus: BranchRunStatus,
     fencing?: { runId: string; executionGeneration: number },
   ): BranchRecord;
+  saveWorktreeManifest(branchId: string, manifest: WorktreeManifest): void;
+  getWorktreeManifest(branchId: string): WorktreeManifest | null;
+  listAbandonedWorktrees(identityId: string): BranchRecord[];
+  clearWorktree(branchId: string): void;
   updateBranchOverlay(branchId: string, overlay: WorkspaceOverlayMap): BranchRecord;
   updateBranchTaint(branchId: string, additionalTaint: ScopeTag[]): BranchRecord;
   cancelBranch(branchId: string, reason?: string): {

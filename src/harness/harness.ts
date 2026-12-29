@@ -1,4 +1,4 @@
-import { existsSync } from "node:fs";
+import { existsSync, realpathSync, rmSync } from "node:fs";
 import { resolve } from "node:path";
 import {
   compactionUntrustedTokens,
@@ -10,7 +10,9 @@ import {
 } from "../policy/index.ts";
 import { matchesAudience } from "../policy/audience.ts";
 import type { AssistantMessage, JsonObject, ToolCall } from "@earendil-works/pi-ai";
-import { newId } from "../contracts/ids.ts";
+import { newId, sha256Hex } from "../contracts/ids.ts";
+import type { ProposalJoinMode, WorkWorkspaceMode } from "../config/config.ts";
+import { allowsPath } from "../policy/capabilities.ts";
 import {
   BudgetExceededError,
   IthacaError,
@@ -58,7 +60,9 @@ import type {
   WorkspaceMode,
   WorkspaceOverlayMap,
 } from "../contracts/types.ts";
-import { createWorkspaceView } from "../workspace/index.ts";
+import {
+  allocateWorktree, createWorkspaceView, harvestWorktree, materializeWorktree, removeResolvedPatches, removeWorktree, workspaceDeny,
+} from "../workspace/index.ts";
 import {
   buildCompactInstruction,
   extractJsonObject,
@@ -78,8 +82,9 @@ export type HarnessEvent =
   | { type: "assistant_message"; branchId: string; eventId: string; text: string; isForeground: boolean }
   | { type: "model_usage"; branchId: string; role: BranchRole; prefixDigest: string; inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheWriteTokens: number }
   | { type: "turn_interrupted"; branchId: string; reason: string }
-  | { type: "proposal_created"; proposalId: string; branchId: string; summary: string; itemCount: number }
-  | { type: "receipt_applied"; receiptId: string; proposalId: string; acceptedCount: number; rejectedCount: number }
+  | { type: "proposal_created"; surfaceId: string; proposalId: string; branchId: string; summary: string; itemCount: number; autoJoin: boolean }
+  | { type: "proposal_held"; surfaceId: string; proposalId: string; reason: string }
+  | { type: "receipt_applied"; surfaceId: string; receiptId: string; proposalId: string; automatic: boolean; acceptedCount: number; rejectedCount: number }
   | { type: "compaction_started"; branchId: string; tokenEstimate: number; softLimitTokens: number; mode: "async" | "sync_hard_limit" | "manual" }
   | { type: "compaction_discarded"; branchId: string; reason: string }
   | { type: "checkpoint_committed"; branchId: string; eventId: string; epochNo: number; summary: string; keptEvents: number }
@@ -110,6 +115,8 @@ export interface HarnessOptions {
   tools: ToolRegistry;
   model: ModelDriver;
   hooks?: HarnessHooks;
+  proposalJoinMode?: ProposalJoinMode;
+  workWorkspaceMode?: WorkWorkspaceMode;
   /** Current CLI limits may be tighter than the persisted identity's defaults. */
   runBudgetLimit?: BudgetLimits;
   /** Automatically run background forks and package their final reply + staged patches into a Proposal (no extra LLM turn). */
@@ -190,6 +197,8 @@ export class DefaultIthacaHarness implements IthacaHarness {
   private readonly compactionAbortControllers = new Map<string, AbortController>();
   private readonly pendingCompactions = new Map<string, PreparedCompaction>();
   private readonly listeners = new Set<HarnessEventListener>();
+  readonly workWorkspaceMode: WorkWorkspaceMode;
+  private proposalJoinMode: ProposalJoinMode;
   private readonly autoProposeBackground: boolean;
   private readonly autoDistillBackground: boolean;
   private readonly autoCompactBackground: boolean;
@@ -203,10 +212,20 @@ export class DefaultIthacaHarness implements IthacaHarness {
     this.tools = options.tools;
     this.model = options.model;
     this.hooks = options.hooks ?? {};
+    this.workWorkspaceMode = options.workWorkspaceMode ?? "virtual_overlay";
+    this.proposalJoinMode = options.proposalJoinMode ?? "review";
     this.runBudgetLimit = options.runBudgetLimit;
     this.autoProposeBackground = options.autoProposeBackground ?? false;
     this.autoDistillBackground = options.autoDistillBackground ?? false;
     this.autoCompactBackground = options.autoCompactBackground ?? false;
+  }
+
+  getProposalJoinMode(): ProposalJoinMode {
+    return this.proposalJoinMode;
+  }
+
+  setProposalJoinMode(mode: ProposalJoinMode): void {
+    this.proposalJoinMode = mode;
   }
 
   onEvent(listener: HarnessEventListener): () => void {
@@ -237,6 +256,30 @@ export class DefaultIthacaHarness implements IthacaHarness {
     }
   }
 
+  private worktreeOptions(branch: BranchRecord) {
+    const identity = this.requireIdentity();
+    const capabilities = this.policy.attenuateCapabilities(identity.defaultCapabilities, branch.capabilities, {
+      role: branch.role, workspaceMode: branch.workspaceMode, revokedScopes: identity.revokedScopes,
+    });
+    return {
+      branch, store: this.store, workspaceRoot: this.workspaceRoot, capabilities,
+      deny: workspaceDeny(identity, branch.capabilities),
+    };
+  }
+
+  private workPatches(branch: BranchRecord) {
+    if (branch.workspaceMode !== "worktree_copy") return this.makeWorkspace(branch).buildPendingPatchDrafts();
+    const manifest = this.store.getWorktreeManifest(branch.id);
+    if (!manifest || !branch.workspaceRef || !existsSync(branch.workspaceRef)) return [];
+    return harvestWorktree(this.worktreeOptions(branch), manifest);
+  }
+
+  private previousWorktreeProposal(branch: BranchRecord) {
+    if (branch.workspaceMode !== "worktree_copy") return;
+    return this.store.listProposals(this.identityId, { branchId: branch.id })
+      .findLast(proposal => proposal.sourceHeadEventId === branch.headEventId);
+  }
+
   /**
    * Package a completed work branch's final assistant reply and staged CoW patches
    * directly into a Proposal without burning an extra LLM distill turn.
@@ -245,6 +288,8 @@ export class DefaultIthacaHarness implements IthacaHarness {
     const branch = this.requireBranch(branchId);
     if (branch.lifecycleStatus !== "active" || !branch.headEventId) return null;
 
+    const previous = this.previousWorktreeProposal(branch);
+    if (previous) return previous;
     const ancestry = this.store.getAncestry(branch.headEventId);
     const originAnchor = branch.originAnchorId ? this.store.getAnchor(branch.originAnchorId) : null;
     const originIdx = originAnchor ? ancestry.findIndex((e) => e.id === originAnchor.eventId) : -1;
@@ -291,8 +336,7 @@ export class DefaultIthacaHarness implements IthacaHarness {
       });
     }
 
-    const workspace = this.makeWorkspace(branch);
-    for (const patchDraft of workspace.buildPendingPatchDrafts()) {
+    for (const patchDraft of this.workPatches(branch)) {
       items.push({
         itemId: newId("pi"),
         kind: "patch",
@@ -306,7 +350,10 @@ export class DefaultIthacaHarness implements IthacaHarness {
       });
     }
 
-    if (!items.length) return null;
+    if (!items.length) {
+      removeWorktree(branch, this.store);
+      return null;
+    }
     const summary = conciseSummary(lastAssistantText || branch.goal || `Completed work ${branch.id}`);
     return this.propose(branchId, { summary, items });
   }
@@ -380,7 +427,15 @@ export class DefaultIthacaHarness implements IthacaHarness {
   }
 
   private workspaceRootFor(branch: BranchRecord): string {
-    if (branch.workspaceMode !== "worktree_copy" && (branch.role === "main" || this.sessionOverlays.has(branch.id))) {
+    if (branch.workspaceMode === "worktree_copy") {
+      const dir = branch.workspaceRef;
+      if (!dir || !existsSync(dir) || realpathSync(dir) !== dir ||
+          this.store.getWorktreeManifest(branch.id)?.workspaceKey !== resolve(this.workspaceRoot)) {
+        throw new RequestConflictError("Worktree is unavailable for this project");
+      }
+      return dir;
+    }
+    if (branch.role === "main" || this.sessionOverlays.has(branch.id)) {
       return this.workspaceRoot;
     }
     return branch.workspaceRef && existsSync(branch.workspaceRef) ? branch.workspaceRef : this.workspaceRoot;
@@ -449,7 +504,9 @@ export class DefaultIthacaHarness implements IthacaHarness {
   }
 
   recover() {
-    return this.store.recoverInterruptedRuns(this.identityId);
+    const result = this.store.recoverInterruptedRuns(this.identityId);
+    for (const branch of this.store.listAbandonedWorktrees(this.identityId)) removeWorktree(branch, this.store);
+    return result;
   }
 
   async waitForBackgroundWork(): Promise<void> {
@@ -460,7 +517,7 @@ export class DefaultIthacaHarness implements IthacaHarness {
     const branch = this.requireBranch(branchId);
     const anchor = this.store.createAnchor(branchId, "files");
     if (this.usesSessionOverlay(branch)) {
-      const overlaySnapshot = this.sessionOverlays.get(branchId) ?? {};
+      const overlaySnapshot = structuredClone(this.sessionOverlays.get(branchId) ?? {});
       this.sessionOverlays.set(anchor.id, overlaySnapshot);
       return { ...anchor, overlaySnapshot };
     }
@@ -527,7 +584,7 @@ export class DefaultIthacaHarness implements IthacaHarness {
     const cards = this.store.listMemoryCards(this.identityId, { status: ["active", "stale"] });
     const hasBash = attenuated.some((c) => c.kind === "exec.bash");
     const selection = this.policy.selectCardsForFork({
-      cards,
+      cards: cards.filter(card => !card.workspaceKey || card.workspaceKey === resolve(this.workspaceRoot)),
       surface: targetSurface,
       branchSecrecyCeiling: childClearance,
       revokedScopes: identity.revokedScopes,
@@ -562,7 +619,7 @@ export class DefaultIthacaHarness implements IthacaHarness {
       goal: opts.goal,
       workInstructions:
         role === "work"
-          ? "You are operating inside an isolated background work branch. Explore, read, and stage changes freely; your outputs stay isolated until explicitly reviewed and joined."
+          ? "You are operating inside an isolated background work branch. Explore, read, and stage changes freely; your changes are submitted as a proposal when you finish."
           : undefined,
       injectedCardIds: selection.selectedCards.map((c) => c.id),
       injectedCardSnippets: selection.selectedCards.map((c) => ({
@@ -576,23 +633,49 @@ export class DefaultIthacaHarness implements IthacaHarness {
       staleWarnings: selection.staleWarnings,
     };
 
-    let created = this.store.forkFromAnchor({
-      identityId: this.identityId,
-      surfaceId: targetSurface.id,
-      anchorId: anchor.id,
-      role,
-      goal: opts.goal,
-      capabilities: attenuated,
-      workspaceMode,
-      workspaceRef: this.workspaceRootFor(parent),
-      secrecyCeiling: childClearance,
-      taint: initialTaint,
-      budgetLimit: defaultBudgetForChild(parent.budgetLimit, opts.budgetLimit),
-      declassifiedStart: !canSharePrefix,
-      forkContext,
-    });
-    if (canSharePrefix && this.usesSessionOverlay(parent)) {
-      created = this.store.updateBranchOverlay(created.id, this.sessionOverlays.get(anchorId) ?? {});
+    const sourceRoot = this.workspaceRootFor(parent);
+    if (workspaceMode === "worktree_copy" && parent.workspaceMode !== "worktree_copy" &&
+        resolve(sourceRoot) !== resolve(this.workspaceRoot)) {
+      throw new RequestConflictError("Parent branch belongs to another workspace");
+    }
+    const id = newId("br");
+    const worktree = workspaceMode === "worktree_copy" ? allocateWorktree(this.workspaceRoot, id) : null;
+    let created: BranchRecord;
+    try {
+      created = this.store.forkFromAnchor({
+        id,
+        identityId: this.identityId,
+        surfaceId: targetSurface.id,
+        anchorId: anchor.id,
+        role,
+        goal: opts.goal,
+        capabilities: attenuated,
+        workspaceMode,
+        workspaceRef: worktree ?? sourceRoot,
+        secrecyCeiling: childClearance,
+        taint: initialTaint,
+        budgetLimit: defaultBudgetForChild(parent.budgetLimit, opts.budgetLimit),
+        declassifiedStart: !canSharePrefix,
+        forkContext,
+      });
+      const sessionOverlay = canSharePrefix && this.usesSessionOverlay(parent)
+        ? this.sessionOverlays.get(anchorId) ?? {} : undefined;
+      if (worktree) {
+        const manifest = materializeWorktree({
+          ...this.worktreeOptions(created), sourceRoot, overlay: sessionOverlay ?? created.overlay,
+          parentManifest: this.store.getWorktreeManifest(parent.id) ?? undefined,
+        });
+        this.store.saveWorktreeManifest(id, manifest);
+        created = this.requireBranch(id);
+      } else if (sessionOverlay) {
+        created = this.store.updateBranchOverlay(id, sessionOverlay);
+      }
+    } catch (error) {
+      if (worktree) {
+        rmSync(worktree, { recursive: true, force: true });
+        if (this.store.getBranch(id)) this.cancel(id, "Worktree provisioning failed");
+      }
+      throw error;
     }
     this.emit({
       type: "branch_forked",
@@ -660,17 +743,36 @@ export class DefaultIthacaHarness implements IthacaHarness {
       items: input.items,
       secrecy: branch.taint.length ? branch.taint : branch.secrecyCeiling,
     });
+    removeWorktree(branch, this.store);
+    const autoJoin = this.proposalJoinMode === "auto_clean" && branch.role === "work" &&
+      branch.lifecycleStatus === "active" && branch.runStatus !== "interrupted";
     this.emit({
-      type: "proposal_created",
+      type: "proposal_created", surfaceId: created.surfaceId,
+      autoJoin,
       proposalId: created.id,
       branchId: created.branchId,
       summary: created.summary,
       itemCount: created.items.length,
     });
+    if (autoJoin) {
+      try {
+        const targetBranchId = this.requireSurface(created.surfaceId).foregroundBranchId;
+        if (!targetBranchId) throw new RequestConflictError("Missing foreground branch");
+        return this.join({
+          proposalId: created.id, targetBranchId, requestId: "auto-join:" + created.id,
+          selections: created.items.map(item => ({ itemId: item.itemId, action: "accept" })),
+        }, true).proposal;
+      } catch (error) {
+        this.emit({
+          type: "proposal_held", surfaceId: created.surfaceId, proposalId: created.id,
+          reason: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }
     return created;
   }
 
-  join(request: JoinRequest): { receipt: ReceiptRecord; proposal: ProposalRecord; replay: boolean } {
+  join(request: JoinRequest, automatic = false): { receipt: ReceiptRecord; proposal: ProposalRecord; replay: boolean } {
     const identity = this.requireIdentity();
     const proposal = this.store.getProposal(request.proposalId);
     if (!proposal || proposal.identityId !== this.identityId) {
@@ -680,6 +782,21 @@ export class DefaultIthacaHarness implements IthacaHarness {
     if (!targetBranchId) throw new RequestConflictError("Missing foreground branch for join");
     const targetBranch = this.requireBranch(targetBranchId);
     const targetSurface = this.requireSurface(targetBranch.surfaceId);
+    if (automatic && (targetBranch.lifecycleStatus !== "active" || targetSurface.foregroundBranchId !== targetBranchId)) {
+      throw new RequestConflictError("Foreground changed during automatic join");
+    }
+
+    const commitWorkspace = createWorkspaceView({
+      mode: "direct", rootDir: this.workspaceRoot, artifactStore: this.store,
+      identityId: this.identityId, branchId: targetBranch.id, secrecy: targetBranch.taint,
+    });
+    // Check revocations against each concrete path so a narrow exception
+    // underneath a broad commit root doesn't disable unrelated commits.
+    const commitRoots = this.policy.attenuateCapabilities(identity.defaultCapabilities, targetBranch.capabilities, {
+      role: targetBranch.role, workspaceMode: "direct",
+    }).flatMap(cap => cap.kind === "commit.workspace" ? cap.roots : []);
+    const deny = workspaceDeny(identity, targetBranch.capabilities);
+    const checked = new Set<string>();
 
     // Pre-validate audience flow & T11 policy revocations for accepted items before entering SQLite tx.
     for (const sel of request.selections) {
@@ -692,15 +809,25 @@ export class DefaultIthacaHarness implements IthacaHarness {
           `Proposal item ${item.itemId} secrecy cannot flow into surface ${targetSurface.id} without explicit declassification`,
         );
       }
-      if (item.kind === "patch" && item.patchDraft) {
-        const commitCaps = this.policy.attenuateCapabilities(
-          identity.defaultCapabilities,
-          targetBranch.capabilities,
-          { role: targetBranch.role, workspaceMode: "direct", revokedScopes: identity.revokedScopes },
-        );
-        const canCommit = commitCaps.some((cap) => cap.kind === "commit.workspace" && cap.roots.length > 0);
-        if (!canCommit) {
-          throw new PolicyDeniedError(`Workspace commit capability is not granted on branch ${targetBranch.id}`);
+      if (item.kind !== "patch") continue;
+      const patch = item.patchDraft;
+      if (!patch || !allowsPath(patch.relativePath, commitRoots, deny)) {
+        throw new PolicyDeniedError(`Workspace commit capability is not granted for ${patch?.relativePath}`);
+      }
+      if (automatic) {
+        const path = patch.relativePath;
+        if (checked.has(path)) throw new RequestConflictError("Duplicate patch path");
+        checked.add(path);
+        const bytes = commitWorkspace.readPatchBase(path);
+        const hash = bytes === null ? null : sha256Hex(bytes);
+        if (hash !== patch.baseSha256 && hash !== patch.targetSha256) {
+          throw new RequestConflictError("has concurrent file changes");
+        }
+        if (patch.operation !== "delete") {
+          const content = patch.stagedArtifactId && this.store.readArtifactContent(patch.stagedArtifactId);
+          if (content == null || sha256Hex(content) !== patch.targetSha256) {
+            throw new RequestConflictError("Invalid staged artifact");
+          }
         }
       }
     }
@@ -720,16 +847,6 @@ export class DefaultIthacaHarness implements IthacaHarness {
       }
     }
     const referencedEvents = [...referencedEventsMap.values()];
-
-    // Dedicated commit-time workspace view for T07 3-way hash-verified patch application.
-    const commitWorkspace = createWorkspaceView({
-      mode: "direct",
-      rootDir: this.workspaceRootFor(targetBranch),
-      artifactStore: this.store,
-      identityId: this.identityId,
-      branchId: targetBranch.id,
-      secrecy: targetBranch.taint,
-    });
 
     const patchApplicator: PatchApplicator = {
       applyPatch: (patch) => {
@@ -751,7 +868,7 @@ export class DefaultIthacaHarness implements IthacaHarness {
     );
 
     const joined = this.store.joinProposal(request, {
-      workspaceKey: resolve(this.workspaceRootFor(targetBranch)),
+      workspaceKey: resolve(this.workspaceRoot),
       validatePersonalEvidence: (effectiveItem) => {
         const draft = effectiveItem.cardDraft;
         if (!draft) return;
@@ -769,6 +886,12 @@ export class DefaultIthacaHarness implements IthacaHarness {
       patchApplicator,
     });
     if (!joined.replay) {
+      const parentOverlay = sourceBranch.parentBranchId && this.sessionOverlays.get(sourceBranch.parentBranchId);
+      if (parentOverlay) {
+        removeResolvedPatches(parentOverlay, joined.proposal.items.flatMap(item =>
+          item.patchDraft && ["accepted", "already_satisfied", "rejected"].includes(item.decision) ? [item.patchDraft] : [],
+        ));
+      }
       if (sourceBranch.role === "work") {
         for (const card of this.visibleMemoryCards(targetSurface.id)) {
           if (card.originReceiptId === joined.receipt.id && card.memoryTier === "auto_fact") {
@@ -776,8 +899,16 @@ export class DefaultIthacaHarness implements IthacaHarness {
           }
         }
       }
+      const needsReview = automatic && joined.receipt.decisions.some(decision =>
+        decision.outcome === "conflict" || decision.outcome === "error");
+      if (needsReview) {
+        this.emit({
+          type: "proposal_held", surfaceId: proposal.surfaceId, proposalId: proposal.id,
+          reason: "encountered changes during application",
+        });
+      }
       this.emit({
-        type: "receipt_applied",
+        type: "receipt_applied", surfaceId: targetSurface.id, automatic: automatic && !needsReview,
         receiptId: joined.receipt.id,
         proposalId: joined.proposal.id,
         acceptedCount: joined.receipt.decisions.filter((d) => d.outcome === "accepted" || d.outcome === "already_satisfied").length,
@@ -793,7 +924,7 @@ export class DefaultIthacaHarness implements IthacaHarness {
     this.suffixControllers.get(branchId)?.controller.abort(new Error(reason ?? "Branch cancelled"));
     this.abortControllers.get(branchId)?.abort(new Error(reason ?? "Branch cancelled"));
     this.preWorkAnchors.delete(branchId);
-    this.store.cancelBranch(branchId, reason);
+    removeWorktree(this.store.cancelBranch(branchId, reason).branch, this.store);
   }
 
   /**
@@ -811,7 +942,7 @@ export class DefaultIthacaHarness implements IthacaHarness {
     this.requireBranch(branchId);
     this.cancelBranchCompaction(branchId, "branch_archived");
     this.preWorkAnchors.delete(branchId);
-    this.store.archiveBranch(branchId);
+    removeWorktree(this.store.archiveBranch(branchId), this.store);
   }
 
   inspect(ref: string, surfaceId: string): InspectResult {
@@ -868,7 +999,8 @@ export class DefaultIthacaHarness implements IthacaHarness {
     return {
       policy: this.policy, identityId: identity.id, surface, revokedScopes: identity.revokedScopes,
       clearance: surface.allowedScopes.filter(scope => branch.secrecyCeiling.includes(scope)),
-      workspaceKey: resolve(this.workspaceRootFor(branch)), nowMs: Date.now(),
+      workspaceKey: resolve(this.workspaceRoot), nowMs: Date.now(),
+      unsandboxedExec: branch.role === "work" && branch.capabilities.some(cap => cap.kind === "exec.bash"),
     };
   }
 
@@ -902,7 +1034,7 @@ export class DefaultIthacaHarness implements IthacaHarness {
       modelTools,
       suffixInstruction,
     });
-    input.workspaceKey = resolve(this.workspaceRootFor(branch));
+    input.workspaceKey = resolve(this.workspaceRoot);
     return this.projector.projectTurn(input);
   }
 
@@ -951,7 +1083,7 @@ export class DefaultIthacaHarness implements IthacaHarness {
         keepEventIds: this.userEventsSinceAnchor(current, anchorId),
         newUserMessage: {
           text: input.text,
-          workspaceKey: resolve(this.workspaceRootFor(current)),
+          workspaceKey: resolve(this.workspaceRoot),
           actorId: input.actorId,
           idempotencyKey: input.idempotencyKey,
         },
@@ -972,7 +1104,7 @@ export class DefaultIthacaHarness implements IthacaHarness {
         surfaceId: surface.id,
         branchId: current.id,
         kind: "user",
-        payload: { text: input.text, actorId: input.actorId, workspaceKey: resolve(this.workspaceRootFor(current)) },
+        payload: { text: input.text, actorId: input.actorId, workspaceKey: resolve(this.workspaceRoot) },
         secrecy: surface.allowedScopes,
         audience: surface.allowedScopes,
         evidenceKind: "user_statement",
@@ -1444,7 +1576,7 @@ export class DefaultIthacaHarness implements IthacaHarness {
         const ctx: ToolRuntimeContext = {
           branch,
           surface,
-          identity,
+          identity: this.requireIdentity(),
           workspace,
           store: this.store,
           signal,
@@ -1454,6 +1586,7 @@ export class DefaultIthacaHarness implements IthacaHarness {
             const requestedCapabilities: Capability[] | undefined = scopePaths?.length
               ? [
                   { kind: "fs.read", roots: scopePaths },
+                  { kind: "exec.bash", network: true },
                   { kind: "fs.write", roots: scopePaths, mode: "stage_patch" },
                   { kind: "branch.fork", allowedRoles: ["work"], maxDepth: Math.max(0, branch.budgetLimit.maxDepth - 1) },
                 ]
@@ -1462,10 +1595,12 @@ export class DefaultIthacaHarness implements IthacaHarness {
               role: "work",
               goal,
               requestedCapabilities,
-              workspaceMode: "virtual_overlay",
+              workspaceMode: this.workWorkspaceMode,
             });
             if (mode === "foreground") {
               await this.runBranch(child.id);
+              if (this.autoDistillBackground) await this.distill(child.id);
+              else if (this.autoProposeBackground) this.finalizeWorkProposal(child.id);
               return { branchId: child.id, status: "completed" };
             }
             if (this.autoDistillBackground || this.autoProposeBackground) {
@@ -1538,6 +1673,8 @@ export class DefaultIthacaHarness implements IthacaHarness {
     if (!branch.headEventId) {
       throw new RequestConflictError(`Branch ${branchId} has no events to distill`);
     }
+    const previous = this.previousWorktreeProposal(branch);
+    if (previous) return previous;
     const projected = this.project(branchId, {
       kind: "distill",
       instruction:
@@ -1644,9 +1781,7 @@ export class DefaultIthacaHarness implements IthacaHarness {
       }
     }
 
-    // Automatically attach clean net staged patches from branch's VirtualOverlayFS!
-    const workspace = this.makeWorkspace(branch);
-    for (const patchDraft of workspace.buildPendingPatchDrafts()) {
+    for (const patchDraft of this.workPatches(branch)) {
       items.push({
         itemId: newId("pi"),
         kind: "patch",
@@ -1669,7 +1804,7 @@ export class DefaultIthacaHarness implements IthacaHarness {
   ): CompactionPlan | null {
     const modelTools = this.effectiveToolsForBranch(branch);
     const snapshot = this.store.getBranchProjectionInput(branch.id, { modelTools });
-    snapshot.workspaceKey = resolve(this.workspaceRootFor(snapshot.branch));
+    snapshot.workspaceKey = resolve(this.workspaceRoot);
     const { identity, activeCheckpoint, ancestryEvents: ancestry, toolInvocationsByAssistantEvent } = snapshot;
     const inputHeadEventId = snapshot.branch.headEventId;
     if (!inputHeadEventId) return null;

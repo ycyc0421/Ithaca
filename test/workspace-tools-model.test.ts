@@ -427,6 +427,7 @@ describe("role-scoped tools", () => {
   for (const mode of ["direct", "worktree_copy"] as const) {
     it(`writes atomically and runs shell commands in ${mode}`, async () => {
       const ctx = runtime(mode);
+      ctx.branch.capabilities = ctx.identity.defaultCapabilities = [...capabilities, { kind: "exec.bash", network: true }];
       const bash = registry.getDefinition("bash")!;
       assert.equal(ctx.workspace.writeFile("dir/a", "hello").staged, false);
       ctx.workspace.editFile("dir/a", "hello", "world");
