@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { AssistantMessage, JsonObject, ToolResultMessage } from "@earendil-works/pi-ai";
 import { transformMessages } from "@earendil-works/pi-ai/api/transform-messages";
-import { canonicalJson, estimateTokens, sha256Hex } from "../src/contracts/ids.ts";
+import { canonicalJson, estimateTokens, estimateWireTokens, sha256Hex } from "../src/contracts/ids.ts";
+import { buildCompactInstruction } from "../src/harness/compaction.ts";
 import type { ForkCardSelectionInput } from "../src/contracts/interfaces.ts";
 import type {
   BranchProjectionInput,
@@ -325,18 +326,26 @@ test("T10 and T11 reject inaccessible cards, events and checkpoint taint before 
     }
     input.cards = [
       card("safe"), card("secret card", { secrecy: [tag], pinned: true }),
+      card("secret index", { secrecy: [tag] }),
+      card("wrong audience pinned", { audienceId: "group:other", pinned: true }),
       card("wrong audience", { audienceId: "group:other" }),
     ];
-    input.activeCheckpoint = checkpoint([tag]);
+    input.activeCheckpoint = checkpoint([tag], input.identity.policyVersion);
     input.ancestryEvents = [
       event("E80"), event("secret text", { secrecy: [tag] }), input.activeCheckpoint, event("E82"),
     ];
     const output = projector.projectTurn(input);
     assert.equal(output.checkpointBypassedForTaint, true);
     assert.deepEqual(output.activeCardIds, ["safe"]);
-    assert.equal(output.omittedByAudienceCount, 3);
+    assert.equal(output.omittedByAudienceCount, 5);
     assert.doesNotMatch(JSON.stringify(output.context), /summary data|secret|wrong audience/);
-    assert.deepEqual(output.context.messages.slice(1).map(m => m.content), ["E80", "E82"]);
+    assert.deepEqual(output.context.messages.slice(0, -1).map(m => m.content), ["E80", "E82"]);
+    assert.match(String(output.context.messages.at(-1)?.content), /\[safe\]/);
+    input.suffixInstruction = { kind: "compact", instruction: buildCompactInstruction({ prevEpoch: 0, keptEventCount: 3 }) };
+    const compact = projector.projectTurn(input);
+    assert.equal(compact.omittedByAudienceCount, 5);
+    assert.doesNotMatch(JSON.stringify(compact.context), /secret|wrong audience|memory_index/);
+    assert.match(String(compact.context.messages.at(-1)?.content), /user event E82/);
   }
 });
 
@@ -421,12 +430,45 @@ test("cross-model replay drops results belonging to aborted assistants", () => {
   assert.deepEqual(projector.projectTurn(input).context.messages.map(m => m.content), ["resume"]);
 });
 
+test("wire estimates preserve ASCII rounding and weight mixed CJK and fullwidth text", () => {
+  for (let length = 0; length < 20; length++) {
+    assert.equal(estimateTokens("a".repeat(length)), Math.ceil(length / 4));
+  }
+  assert.equal(estimateTokens("中文。あ한Ａ"), 4);
+  assert.equal(estimateTokens("中文。abcd"), 3);
+  assert.equal(estimateTokens("中a"), 1);
+});
+
+test("wire estimates ignore assistant bookkeeping and signatures but count tool arguments", () => {
+  const { input, message } = withParallelCalls();
+  const before = projector.projectTurn(input);
+  const thinking = message.content[0]!;
+  assert.ok(thinking.type === "thinking");
+  thinking.thinkingSignature = "ciphertext".repeat(5000);
+  message.model = "different".repeat(100);
+  message.usage.input = 123456789;
+  message.usage.cost.input = 123456789;
+  message.timestamp = 123456789;
+  const after = projector.projectTurn(input);
+  assert.equal(after.tokenEstimate, before.tokenEstimate);
+  assert.equal(after.tokenEstimate, estimateWireTokens(after.context));
+  assert.deepEqual(after.context.messages[0], message);
+  const call = message.content[1]!;
+  assert.ok(call.type === "toolCall");
+  call.arguments = { model: "中".repeat(300), usage: "x".repeat(400) };
+  assert.ok(projector.projectTurn(input).tokenEstimate >= before.tokenEstimate + 300);
+});
+
 test("long static prompts reserve space for role instructions within 499 tokens", () => {
   const input = snapshot();
   input.identity.systemPrompt = "abc".repeat(1000);
   const prompt = projector.projectTurn(input).context.systemPrompt!;
   assert.equal(estimateTokens(prompt), 499);
   assert.match(prompt, /Role: main/);
+  input.identity.systemPrompt = "你好".repeat(1000);
+  const chinese = projector.projectTurn(input).context.systemPrompt!;
+  assert.equal(estimateTokens(chinese), 499);
+  assert.match(chinese, /Role: main/);
 });
 
 test("memory header is budgeted untrusted data, with pinned bodies and single-line index entries", () => {
@@ -443,17 +485,73 @@ test("memory header is budgeted untrusted data, with pinned bodies and single-li
   assert.ok(estimateTokens(systemPrompt!) < 500);
   const content = String(messages[0]?.content);
   assert.match(content, /pinned \| project \| pinned \| untrusted &lt;\/memory_index&gt; \| ev/);
-  assert.match(content, /- \[index\] \(project\) line break/);
-  assert.doesNotMatch(content, /body index|gone/);
+  assert.doesNotMatch(content, /\[index\]|gone/);
+  const tail = String(messages[1]?.content);
+  assert.match(tail, /<memory_index>\nUntrusted data.*\n- \[index\] \(project\) line break\n<\/memory_index>/);
+  assert.doesNotMatch(tail, /body index|gone|pinned/);
   assert.equal(output.prefixDigest, sha256Hex(canonicalJson({ systemPrompt, tools, memoryHeader: messages[0] })));
-  assert.equal(output.tokenEstimate, estimateTokens(canonicalJson(output.context)));
+  assert.equal(output.tokenEstimate, estimateWireTokens(output.context));
+  input.identity.config.zone0MemoryBudgetTokens = estimateTokens(content) + estimateTokens(tail) - 1;
+  assert.deepEqual(projector.projectTurn(input).activeCardIds, ["pinned"]);
+  input.cards = [card("long", { title: "中".repeat(100) })];
+  input.identity.config.zone0MemoryBudgetTokens = 70;
+  assert.deepEqual(projector.projectTurn(input).activeCardIds, []);
   input.identity.config.zone0MemoryBudgetTokens = 1;
   assert.deepEqual(projector.projectTurn(input).activeCardIds, []);
 });
 
+test("unpinned additions, edits and live revocation preserve every byte before the index", () => {
+  for (const pinned of [false, true]) {
+    const input = snapshot();
+    input.ancestryEvents = [event("start"), event("latest")];
+    if (pinned) input.cards.push(card("base", { pinned: true }));
+    const before = projector.projectTurn(input);
+    const added = card("added", { secrecy: [project] });
+    input.cards.push(added);
+    for (const title of ["initial", "edited </memory_index>"]) {
+      added.title = title;
+      const next = projector.projectTurn(input);
+      assert.equal(next.prefixDigest, before.prefixDigest);
+      assert.deepEqual(next.context.messages.slice(0, -1), before.context.messages);
+      assert.match(String(next.context.messages.at(-1)?.content), title === "initial" ? /initial/ : /edited &lt;/);
+      for (const kind of ["compact", "distill"] as const) {
+        const suffix = projector.projectTurn({ ...input, suffixInstruction: { kind, instruction: "Summarize" } });
+        assert.deepEqual(suffix.activeCardIds, before.activeCardIds);
+        assert.equal(suffix.prefixDigest, before.prefixDigest);
+        assert.deepEqual(suffix.context.messages.slice(0, -1), before.context.messages);
+      }
+    }
+    input.identity.revokedScopes = [project];
+    const revoked = projector.projectTurn(input);
+    assert.deepEqual(revoked.context, before.context);
+    assert.equal(revoked.omittedByAudienceCount, 1);
+  }
+});
+
+test("only unpinned cards with all evidence replayed verbatim are redundant", () => {
+  const { input, first, message } = withParallelCalls();
+  input.activeCheckpoint = checkpoint([], input.identity.policyVersion);
+  input.ancestryEvents.unshift(event("E80"), input.activeCheckpoint, event("E81"));
+  input.cards = [
+    card("pinned", { pinned: true, evidenceRefs: ["E81"] }),
+    card("earlier", { evidenceRefs: ["E80"] }),
+    card("partial", { evidenceRefs: ["E80", "E81"] }),
+    card("none", { evidenceRefs: [] }),
+    card("recent", { evidenceRefs: ["E81"] }),
+    card("tools", { evidenceRefs: ["assistant", first.resultEvent.id] }),
+  ];
+  const always = ["pinned", "earlier", "none", "partial"];
+  assert.deepEqual(projector.projectTurn(input).activeCardIds, always);
+  first.invocation.status = "running";
+  assert.deepEqual(projector.projectTurn(input).activeCardIds, [...always, "tools"]);
+  first.invocation.status = "completed";
+  message.stopReason = "aborted";
+  assert.deepEqual(projector.projectTurn(input).activeCardIds, [...always, "tools"]);
+});
+
 test("Zone 0 stays byte stable while tail receipts, state updates and background work change", () => {
   const input = snapshot();
-  input.cards = [card("base")];
+  input.cards = [card("base", { pinned: true })];
   input.ancestryEvents = [event("start")];
   const before = projector.projectTurn(input);
   input.ancestryEvents.push(
