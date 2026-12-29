@@ -1,3 +1,4 @@
+import { isUtf8 } from "node:buffer";
 import {
   accessSync, closeSync, constants, fchmodSync, fsyncSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync,
   realpathSync, renameSync, statSync, unlinkSync, writeFileSync,
@@ -47,7 +48,9 @@ function atomicWrite(path: string, content: string | Buffer, canReplace?: () => 
     try {
       writeFileSync(fd, content);
       let permissions = mode === undefined ? 0o666 & ~process.umask() : mode & 0o777;
-      if (executable === true && !(permissions & 0o111)) permissions = 0o755;
+      if (executable === true && !(permissions & 0o111)) {
+        permissions |= ((permissions & 0o444) >> 2) || 0o100;
+      }
       if (executable === false) permissions &= ~0o111;
       fchmodSync(fd, permissions);
       fsyncSync(fd);
@@ -142,7 +145,7 @@ function isLikelyBinary(bytes: Buffer): boolean {
   for (let i = 0; i < checkLen; i++) {
     if (bytes[i] === 0) return true;
   }
-  return false;
+  return !isUtf8(bytes);
 }
 
 export function removeResolvedPatches(
@@ -284,9 +287,11 @@ export class VirtualOverlayWorkspace implements WorkspaceView {
   }
 
   private baseline(rel: string, bytes: Buffer | null): OverlayEntry {
+    const binary = bytes !== null && isLikelyBinary(bytes);
     return {
       baseSha256: bytes === null ? null : sha256Hex(bytes),
-      baseArtifactId: bytes === null ? null : this.save(rel, bytes.toString("utf8")),
+      baseArtifactId: bytes === null || binary ? null : this.save(rel, bytes.toString("utf8")),
+      ...(binary ? { binary: true } : {}),
       stagedArtifactId: null, stagedSha256: null, deleted: false,
     };
   }
@@ -610,7 +615,7 @@ export class VirtualOverlayWorkspace implements WorkspaceView {
 
       const entry = virtual ? this.overlay[rel] : undefined;
       if (entry) {
-        if (entry.deleted) continue;
+        if (entry.deleted || entry.binary) continue;
         const id = entry.stagedArtifactId ?? entry.baseArtifactId;
         const hash = entry.stagedArtifactId !== null ? entry.stagedSha256 : entry.baseSha256;
         if (id && hash) {
@@ -671,6 +676,18 @@ export class VirtualOverlayWorkspace implements WorkspaceView {
     if (entry?.deleted) {
       throw Object.assign(new Error(`ENOENT: no such file, '${rel}'`), { code: "ENOENT" });
     }
+    if (entry?.binary && entry.stagedArtifactId !== null) {
+      const sha256 = entry.stagedSha256;
+      if (sha256 === null) throw new Error(`Missing workspace hash for ${rel}`);
+      const raw = this.options.artifactStore?.readArtifactBytes?.(entry.stagedArtifactId);
+      if (!raw || sha256Hex(raw) !== sha256) throw new Error(`Artifact hash mismatch: ${entry.stagedArtifactId}`);
+      return {
+        content: `[binary file: ${raw.length} bytes, sha256 ${sha256}]`,
+        sha256,
+        byteLength: raw.length,
+        fromOverlay: true,
+      };
+    }
     const id = entry?.stagedArtifactId ?? entry?.baseArtifactId;
     if (entry && id) {
       const staged = entry.stagedArtifactId !== null;
@@ -716,7 +733,7 @@ export class VirtualOverlayWorkspace implements WorkspaceView {
 
   private draft(rel: string, entry: OverlayEntry, content?: string): ProposalPatchDraft {
     const { baseSha256, baseArtifactId, stagedArtifactId, stagedSha256, deleted } = entry;
-    const base = baseArtifactId ? this.load(baseArtifactId, baseSha256) : null;
+    const base = !entry.binary && baseArtifactId ? this.load(baseArtifactId, baseSha256) : null;
     const target = deleted || entry.binary || !stagedArtifactId ? null : content ?? this.load(stagedArtifactId, stagedSha256);
     const operation = deleted ? "delete" : baseSha256 === null ? "create" : "modify";
     return {

@@ -135,3 +135,117 @@ test("headless runs require credentials or explicit --demo", () => {
   assert.match(child.stderr, /No live model credentials configured/);
   assert.equal(existsSync(join(root, "queue.json")), false);
 });
+
+test("review regressions: chmod +x respects 0600->0700 privacy, binary overlay never hash-mismatches read/grep, and headless fails on worker error", async () => {
+  const { root, paths, base, cli } = sandbox();
+  const config = loadIthacaConfig({ paths, env: {} });
+  const store = openSqliteStore(paths.dbPath, { blobDir: paths.blobDir });
+  cleanups.push(() => store.close());
+  const { identity, mainBranch, privateSurface } = store.bootstrapIdentity({
+    name: "Test", systemPrompt: config.systemPrompt, workspaceRoot: root,
+    config: { ...config.identityConfigBase, defaultModel: { provider: "test", modelId: "scripted" }, blobDir: paths.blobDir },
+    defaultCapabilities: config.defaultCapabilities, budgetLimit: config.budgetLimit,
+  });
+  const model = new ScriptedModelDriver(() => assistantText("Done"));
+  const policy = createPolicyEngine();
+  const harness = createHarness({
+    identityId: identity.id, workspaceRoot: root, store, model, policy, projector: createProjector(policy),
+    tools: createToolRegistry({ foregroundWriteMode: "fork_only" }),
+    workWorkspaceMode: "worktree_copy", proposalJoinMode: "auto_clean", autoProposeBackground: true,
+  });
+
+  // 1. 0o600 file made executable becomes 0o700 (NOT world-readable 0o755)
+  const rawBin = Buffer.from([0xff, 0xfe, 0x00, 0x42]);
+  writeFileSync(join(root, "owner_only.sh"), "#!/bin/sh\necho secret\n", { mode: 0o600 });
+  writeFileSync(join(root, "bad_utf8.bin"), rawBin);
+  writeFileSync(join(root, "note.txt"), "needle_here\n");
+
+  // Main reads invalid-UTF8 binary file twice + greps workspace without Artifact hash mismatch!
+  model.enqueueForRole("main",
+    assistantToolCalls([{ name: "read", arguments: { path: "bad_utf8.bin" } }]),
+    assistantToolCalls([
+      { name: "read", arguments: { path: "bad_utf8.bin" } },
+      { name: "grep", arguments: { pattern: "needle_here" } },
+      { name: "fork", arguments: { goal: "chmod and stage binary" } },
+    ]),
+  );
+  model.enqueueForRole("work",
+    assistantToolCalls([{ name: "bash", arguments: { command: "chmod u+x owner_only.sh && printf '\\377\\376\\000\\077' > staged.bin" } }]),
+  );
+  await harness.submitUserMessage({ surfaceId: privateSurface.id, text: "Check binary and chmod" });
+  await harness.waitForBackgroundWork();
+  assert.equal(statSync(join(root, "owner_only.sh")).mode & 0o777, 0o700);
+
+  // Nested copyToOverlay with binary staged file also survives read/grep and inspect() returns binary metadata
+  const wtParent = harness.fork(harness.anchor(mainBranch.id).id, { goal: "wt", workspaceMode: "worktree_copy" });
+  writeFileSync(join(wtParent.workspaceRef!, "child.bin"), rawBin);
+  const vChild = harness.fork(harness.anchor(wtParent.id).id, { goal: "vo", workspaceMode: "virtual_overlay" });
+  model.enqueueForBranch(vChild.id,
+    assistantToolCalls([
+      { name: "grep", arguments: { pattern: "needle_here" } },
+      { name: "read", arguments: { path: "child.bin" } },
+    ]),
+    assistantText("Virtual child read binary safely"),
+  );
+  await harness.runBranch(vChild.id);
+  const binArtifactId = vChild.overlay["child.bin"]?.stagedArtifactId!;
+  const inspected = harness.inspect(binArtifactId, privateSurface.id);
+  assert.equal(inspected.allowed, true);
+  assert.match(String((inspected.data as { content: string }).content), /^\[binary artifact: 4 bytes/);
+  harness.cancel(vChild.id);
+  harness.cancel(wtParent.id);
+
+  // 2. Headless CLI exits non-zero (1) with ok: false when background worker hits an upstream API error!
+  const { createServer } = await import("node:http");
+  const { spawn } = await import("node:child_process");
+  let mainCalls = 0;
+  const srv = createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (c: Buffer) => chunks.push(c));
+    req.on("end", () => {
+      const body = Buffer.concat(chunks).toString("utf8");
+      if (body.includes("fork_context")) {
+        res.writeHead(400, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: { message: "Upstream worker API boom" } }));
+        return;
+      }
+      mainCalls++;
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      if (mainCalls === 1) {
+        res.end([
+          `data: ${JSON.stringify({ id: "c1", object: "chat.completion.chunk", choices: [{ index: 0, delta: { role: "assistant", tool_calls: [{ index: 0, id: "call_1", type: "function", function: { name: "fork", arguments: JSON.stringify({ goal: "fail in bg" }) } }] }, finish_reason: null }] })}`,
+          `data: ${JSON.stringify({ id: "c1", object: "chat.completion.chunk", choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }], usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 } })}`,
+          "data: [DONE]",
+          "",
+        ].join("\n\n"));
+      } else {
+        res.end([
+          `data: ${JSON.stringify({ id: "c2", object: "chat.completion.chunk", choices: [{ index: 0, delta: { role: "assistant", content: "Started worker" }, finish_reason: null }] })}`,
+          `data: ${JSON.stringify({ id: "c2", object: "chat.completion.chunk", choices: [{ index: 0, delta: {}, finish_reason: "stop" }], usage: { prompt_tokens: 12, completion_tokens: 4, total_tokens: 16 } })}`,
+          "data: [DONE]",
+          "",
+        ].join("\n\n"));
+      }
+    });
+  });
+  await new Promise<void>(resolve => srv.listen(0, "127.0.0.1", resolve));
+  cleanups.push(() => srv.close());
+  const port = (srv.address() as { port: number }).port;
+  writeFileSync(paths.configPath, JSON.stringify({
+    defaultModel: "mock/mock-model",
+    providers: { mock: { api: "openai-completions", baseUrl: `http://127.0.0.1:${port}/v1`, allowKeyless: true, models: ["mock-model"] } },
+  }));
+  const errOut = join(base, "err-result.json");
+  const exitCode = await new Promise<number | null>((resolve) => {
+    const proc = spawn(process.execPath, ["src/cli/main.ts", "--workspace", root, "--task", "Trigger background failure", "--result-json", errOut], {
+      env: { ITHACA_HOME: paths.homeDir, HOME: base, PATH: process.env.PATH },
+      stdio: "ignore",
+    });
+    proc.on("exit", (code) => resolve(code));
+  });
+  assert.equal(exitCode, 1);
+  const errReport = JSON.parse(readFileSync(errOut, "utf8"));
+  assert.equal(errReport.ok, false);
+  assert.equal(errReport.activity.branchErrors.length, 1);
+  assert.ok(typeof errReport.error === "string" && errReport.error.length > 0);
+});

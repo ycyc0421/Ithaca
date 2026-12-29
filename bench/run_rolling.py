@@ -112,15 +112,20 @@ def prune_task_images(batch: tuple[TaskConfig, ...], before: set[str]) -> None:
         )
         image_id = result.stdout.strip()
         if result.returncode == 0 and image_id in new_ids:
-            removed = subprocess.run(["docker", "image", "rm", "--no-prune", image_id])
+            removed = subprocess.run(["docker", "image", "rm", "--no-prune", ref])
             if removed.returncode == 0:
-                new_ids.remove(image_id)
+                still = subprocess.run(
+                    ["docker", "image", "inspect", "--format", "{{.Id}}", "--", image_id],
+                    capture_output=True, text=True,
+                )
+                if still.returncode != 0:
+                    new_ids.discard(image_id)
 
 
 def run_batch(args: argparse.Namespace, dataset: str, batch: tuple[TaskConfig, ...], job: Path) -> int:
     command = [
         str(Path(sys.executable).with_name("harbor")), "run",
-        "--dataset", dataset, "--agent-import-path", "bench.ithaca_agent:IthacaAgent",
+        "--dataset", dataset, "--agent", "bench.ithaca_agent:IthacaAgent",
         "--model", args.model, "--ak", f"work_mode={args.work_mode}",
         "--jobs-dir", str(job.parent), "--job-name", job.name,
         "--n-concurrent", str(args.n_concurrent),

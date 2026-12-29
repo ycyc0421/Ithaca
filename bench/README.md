@@ -30,7 +30,7 @@ Use Harbor directly for additional agent options. Each task defaults to a 2,000,
 
 ```sh
 PYTHONPATH=. harbor run -d harbor/hello-world --n-tasks 1 --jobs-dir bench/jobs \
-  --agent-import-path bench.ithaca_agent:IthacaAgent --model openai/gpt-6-astra \
+  --agent bench.ithaca_agent:IthacaAgent --model openai/gpt-6-astra \
   --ak work_mode=worktree_copy --ak foreground_write=fork_only --ak join_mode=auto_clean \
   --ak max_tokens_budget=2000000 --ak max_turns_budget=200
 ```

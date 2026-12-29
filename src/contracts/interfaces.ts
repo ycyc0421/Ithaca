@@ -633,7 +633,7 @@ export interface ToolRuntimeContext {
   store: Pick<
     IthacaStore,
     "createArtifact" | "getArtifact" | "readArtifactContent" | "getMemoryCard" | "listMemoryCards" | "getAncestry"
-  >;
+  > & Partial<Pick<IthacaStore, "readArtifactBytes">>;
   signal?: AbortSignal;
   onForkRequest?: (args: {
     goal: string;

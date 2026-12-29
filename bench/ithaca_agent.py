@@ -178,13 +178,13 @@ class IthacaAgent(BaseInstalledAgent):
         defaults = {
             "openai": ("openai-responses", "OPENAI_API_KEY", "https://api.openai.com/v1"),
             "anthropic": ("anthropic-messages", "ANTHROPIC_API_KEY", "https://api.anthropic.com"),
-            "google": ("google-generative-ai", "GEMINI_API_KEY", "https://generativelanguage.googleapis.com"),
+            "google": ("google-generative-ai", "GEMINI_API_KEY", "https://generativelanguage.googleapis.com/v1beta"),
         }
         if provider == "gemini":
             provider = "google"
         api, key_name, default_url = defaults.get(provider, ("openai-completions", "OPENAI_API_KEY", None))
         endpoint = opts.base_url or access.execution_base_url
-        if api.startswith("openai-"):
+        if provider == "openai":
             endpoint = endpoint or self._get_env("OPENAI_BASE_URL")
         key = None
         if opts.api_key_env:

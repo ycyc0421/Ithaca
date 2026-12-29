@@ -265,20 +265,22 @@ async function runTask(
     if (call.costUsd != null) usage.costUsd = (usage.costUsd ?? 0) + call.costUsd;
   }
   usage.totalInputTokens = usage.inputUncachedTokens + usage.cacheReadTokens + usage.cacheWriteTokens;
-  const ok = error === undefined && (completed || activity.receiptsApplied > 0);
+  const firstBranchError = activity.branchErrors[0];
+  const effectiveError = error ?? (firstBranchError ? `${firstBranchError.branchId}: ${firstBranchError.message}` : undefined);
+  const ok = effectiveError === undefined && (completed || activity.receiptsApplied > 0);
   if (answer) console.log(answer);
   for (const receipt of receipts) console.log(receipt);
   for (const failure of activity.branchErrors) console.error(failure.branchId, failure.message);
   if (resultPath) {
     const result = {
-      ok, error, model: model.provider + "/" + model.modelId, workspaceRoot: state.workspaceRoot,
+      ok, error: effectiveError, model: model.provider + "/" + model.modelId, workspaceRoot: state.workspaceRoot,
       workWorkspaceMode: harness.workWorkspaceMode, foregroundWriteMode: state.config.foregroundWriteMode,
       proposalJoinMode: harness.getProposalJoinMode(), durationMs: Date.now() - started, usage, activity, calls,
     };
     writeFileSync(resultPath, JSON.stringify(result, null, 2) + "\n");
   }
   if (!ok) {
-    console.error(error ?? "Task ended without a completed response");
+    console.error(effectiveError ?? "Task ended without a completed response");
     process.exitCode = 1;
   }
 }

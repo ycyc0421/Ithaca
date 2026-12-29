@@ -199,16 +199,25 @@ export function materializeWorktree(options: WorktreeOptions & {
     if (entry.stagedArtifactId) inheritedArtifacts[rel] = entry.stagedArtifactId;
     const dest = resolve(dir, rel);
     if (relative(dir, dest) !== rel || !inside(dir, dest)) throw new Error("Unsafe inherited overlay path");
-    if (entry.baseSha256 === null) delete hashes[rel];
-    else hashes[rel] = entry.baseSha256;
+    if (entry.baseSha256 === null) {
+      delete hashes[rel];
+      executable.delete(rel);
+      binary.delete(rel);
+    } else {
+      hashes[rel] = entry.baseSha256;
+      if (entry.baseExecutable === true) executable.add(rel);
+      else if (entry.baseExecutable === false) executable.delete(rel);
+    }
     if (entry.deleted) continue;
     const content = store.readArtifactBytes(entry.stagedArtifactId!);
     if (content === null || sha256Hex(content) !== entry.stagedSha256) throw new Error("Invalid inherited artifact");
     mkdirSync(dirname(dest), { recursive: true });
     writeFileSync(dest, content, { flag: "wx" });
     const original = lstatSync(join(source, rel), { throwIfNoEntry: false });
-    if (entry.executable !== undefined) chmodSync(dest, entry.executable ? 0o755 : 0o644);
-    else if (original?.isFile()) chmodSync(dest, original.mode & 0o777);
+    let perms = original?.isFile() ? original.mode & 0o777 : 0o666 & ~process.umask();
+    if (entry.executable === true && !(perms & 0o111)) perms |= ((perms & 0o444) >> 2) || 0o100;
+    else if (entry.executable === false) perms &= ~0o111;
+    chmodSync(dest, perms);
   }
 
   // Install links last so no copy or overlay write can traverse them.

@@ -1,3 +1,4 @@
+import { isUtf8 } from "node:buffer";
 import { existsSync, realpathSync } from "node:fs";
 import { resolve } from "node:path";
 import {
@@ -997,10 +998,16 @@ export class DefaultIthacaHarness implements IthacaHarness {
     const artifact = this.store.getArtifact(ref);
     if (artifact && artifact.identityId === this.identityId) {
       if (!allowed(artifact.secrecy)) return { allowed: false, kind: "artifact", reason: "Policy denied" };
+      const bytes = this.store.readArtifactBytes(ref);
+      const content = bytes === null
+        ? null
+        : bytes.includes(0) || !isUtf8(bytes)
+          ? `[binary artifact: ${bytes.length} bytes, sha256 ${artifact.sha256}]`
+          : bytes.toString("utf8");
       return {
         allowed: true,
         kind: "artifact",
-        data: { ...artifact, content: this.store.readArtifactContent(ref) },
+        data: { ...artifact, content },
       };
     }
 
