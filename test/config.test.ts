@@ -150,6 +150,38 @@ describe("Ithaca ~/.ithaca Configuration & Credential Store", () => {
     assert.equal(withCli.forkMode, "harness_driven");
   });
 
+  it("defaults to fork-only writes and allows projects to tighten the global mode", () => {
+    const env = { ITHACA_HOME: makeTempDir() };
+    const workspaceRoot = makeTempDir();
+    const paths = resolveIthacaPaths({ workspaceRoot, env });
+    const load = () => loadIthacaConfig({ paths, env });
+    const defaults = load();
+    assert.equal(defaults.foregroundWriteMode, "fork_only");
+    assert.ok(defaults.defaultCapabilities.some(cap => cap.kind === "fs.write"));
+    assert.equal(defaults.identityConfigBase.compaction.keepRecentTokens, 3_000);
+
+    mkdirSync(join(workspaceRoot, ".ithaca"));
+    writeFileSync(paths.projectConfigPath, JSON.stringify({ foregroundWriteMode: "auto_fold" }));
+    assert.equal(load().foregroundWriteMode, "fork_only");
+    assert.deepEqual(load().ignoredProjectKeys, ["foregroundWriteMode"]);
+    initConfigFile(paths.configPath);
+    assert.equal(load().identityConfigBase.compaction.keepRecentTokens, 3_000);
+    assert.equal(load().foregroundWriteMode, "fork_only");
+    assert.deepEqual(load().ignoredProjectKeys, ["foregroundWriteMode"]);
+
+    writeFileSync(paths.configPath, JSON.stringify({
+      foregroundWriteMode: "auto_fold", compaction: { keepRecentTokens: 8_000 },
+    }));
+    assert.equal(load().foregroundWriteMode, "auto_fold");
+    assert.deepEqual(load().ignoredProjectKeys, []);
+    assert.equal(load().identityConfigBase.compaction.keepRecentTokens, 8_000);
+    writeFileSync(paths.projectConfigPath, JSON.stringify({ foregroundWriteMode: "fork_only" }));
+    assert.equal(load().foregroundWriteMode, "fork_only");
+    assert.deepEqual(load().ignoredProjectKeys, []);
+    writeFileSync(paths.projectConfigPath, JSON.stringify({ foregroundWriteMode: "direct" }));
+    assert.throws(load, /foregroundWriteMode/);
+  });
+
   it("persists auth.json with 0600 permissions, supports shorthand, and integrates with pi-ai Models", async () => {
     const homeDir = makeTempDir("ithaca-auth-");
     const authPath = join(homeDir, "auth.json");
