@@ -41,6 +41,7 @@ import type {
   ProposalItem,
   ProposalPatchDraft,
   ProposalRecord,
+  ReasoningEffort,
   ReceiptRecord,
   ScopeTag,
   SurfaceAudienceKind,
@@ -639,7 +640,13 @@ export interface ToolRuntimeContext {
     goal: string;
     scopePaths?: string[];
     mode?: "background" | "foreground";
-  }) => Promise<{ branchId: string; status: string }>;
+  }) => Promise<{
+    branchId: string;
+    status: string;
+    summary?: string;
+    workspaceMode?: WorkspaceMode;
+    patchCount?: number;
+  }>;
 }
 
 export interface ToolExecutionResult {
@@ -675,6 +682,7 @@ export interface ModelCallInput {
   branch: BranchRecord;
   modelRef: ModelRef;
   projected: ProjectedModelRequest;
+  reasoningEffort?: ReasoningEffort;
   signal?: AbortSignal;
   onPayload?: (payload: unknown) => void;
   onStreamEvent?: (event: ModelStreamEvent) => void;

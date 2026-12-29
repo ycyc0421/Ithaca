@@ -91,6 +91,15 @@ export type BranchRole =
 
 export type ForkMode = "model_assisted" | "harness_driven";
 
+export type ReasoningEffort =
+  | "off"
+  | "minimal"
+  | "low"
+  | "medium"
+  | "high"
+  | "xhigh"
+  | "max";
+
 export interface ModelRef {
   provider: string;
   modelId: string;
@@ -111,6 +120,7 @@ export interface ModelOverrideConfig {
 export interface IdentityConfig {
   forkMode: ForkMode;
   defaultModel: ModelRef;
+  reasoningEffort?: ReasoningEffort;
   roleModels?: Partial<Record<BranchRole, ModelRef>>;
   modelOverrides?: Record<string, ModelOverrideConfig>;
   compaction: CompactionThresholds;

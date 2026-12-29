@@ -249,3 +249,173 @@ test("review regressions: chmod +x respects 0600->0700 privacy, binary overlay n
   assert.equal(errReport.activity.branchErrors.length, 1);
   assert.ok(typeof errReport.error === "string" && errReport.error.length > 0);
 });
+
+test("hotfix: reasoningEffort wire forwarding, absolute scopePaths normalization, direct foreground fork summary, and work-branch compaction", async () => {
+  const { root, paths, base } = sandbox();
+  mkdirSync(join(root, "sub"), { recursive: true });
+  writeFileSync(join(root, "sub", "target.txt"), "initial\n");
+
+  // 1. Custom openai-responses provider honors --reasoning-effort xhigh (enabling reasoning + encrypted_content)
+  const { buildConfiguredModels, FileCredentialStore } = await import("../src/config/index.ts");
+  const { PiAiModelDriver } = await import("../src/model/index.ts");
+  const models = buildConfiguredModels({
+    credentials: new FileCredentialStore(paths.authPath),
+    providers: {
+      magpie: {
+        api: "openai-responses",
+        baseUrl: "http://127.0.0.1:9/v1",
+        allowKeyless: true,
+        models: ["chatgpt-api/gpt-6-astra"],
+      },
+    },
+    defaultReasoning: true,
+  });
+  const registered = models.getModel("magpie", "chatgpt-api/gpt-6-astra");
+  assert.ok(registered);
+  assert.equal(registered.reasoning, true);
+
+  let capturedWire: Record<string, unknown> | undefined;
+  const driver = new PiAiModelDriver(models, "xhigh");
+  const abort = new AbortController();
+  const abortedRes = await driver.complete({
+    branch: {} as never,
+    modelRef: { provider: "magpie", modelId: "chatgpt-api/gpt-6-astra" },
+    projected: {
+      context: { systemPrompt: "Test", messages: [{ role: "user", content: "hi", timestamp: 0 }], tools: [] },
+      toolChoice: "auto",
+      prefixDigest: "p",
+      tokenEstimate: 10,
+      activeCardIds: [],
+      suffixOnly: false,
+      omittedByAudienceCount: 0,
+      omittedOpenToolGroupsCount: 0,
+      checkpointBypassedForTaint: false,
+    },
+    signal: abort.signal,
+    onPayload(payload) {
+      capturedWire = payload as Record<string, unknown>;
+      abort.abort();
+    },
+  });
+  assert.equal(abortedRes.message.stopReason, "aborted");
+  assert.deepEqual(capturedWire?.reasoning, { effort: "xhigh", summary: "auto" });
+  assert.ok(Array.isArray(capturedWire?.include) && (capturedWire.include as string[]).includes("reasoning.encrypted_content"));
+
+  // 2. Absolute workspace-contained scopePaths normalize to relative paths; external paths don't strip fs.read/fs.write;
+  //    direct-mode foreground fork returns worker summary + in-place marker; work branch runs ContextView compaction at hard limit.
+  const store = openSqliteStore(paths.dbPath, { blobDir: paths.blobDir, durability: "normal" });
+  cleanups.push(() => store.close());
+  const policy = createPolicyEngine();
+  const projector = createProjector(policy);
+  const tools = createToolRegistry({ foregroundWriteMode: "fork_only" });
+  const boot = store.bootstrapIdentity({
+    id: "id_self",
+    name: "Ithaca",
+    systemPrompt: "Test",
+    config: {
+      forkMode: "model_assisted",
+      defaultModel: { provider: "demo", modelId: "scripted" },
+      reasoningEffort: "high",
+      compaction: { softLimitTokens: 900, keepRecentTokens: 150, hardReserveTokens: 200 },
+      zone0MemoryBudgetTokens: 600,
+      forkContextBudgetTokens: 800,
+      maxConcurrentWork: 4,
+      inlineReadMaxRounds: 1,
+      inlineReadMaxBytes: 4096,
+      artifactInlineMaxBytes: 32_768,
+      blobDir: paths.blobDir,
+      durability: "normal",
+    },
+    defaultCapabilities: [
+      { kind: "fs.read", roots: ["."] },
+      { kind: "fs.write", roots: ["."], mode: "stage_patch" },
+      { kind: "exec.bash", network: true },
+      { kind: "branch.fork", allowedRoles: ["work"], maxDepth: 2 },
+      { kind: "commit.workspace", roots: ["."] },
+    ],
+    budgetLimit: { maxTokens: 500_000, maxTurns: 100, maxDepth: 3 },
+    workspaceRoot: root,
+  });
+
+  let sawForkToolResult = "";
+  let workStep = 0;
+  const scripted = new ScriptedModelDriver((input) => {
+    assert.equal(input.reasoningEffort, "high");
+    if (input.projected.suffixOnly) {
+      return assistantText(JSON.stringify({
+        summary: "Compacted long work branch context.",
+        activeConstraints: ["finish direct edit"],
+        openQuestions: [],
+      }));
+    }
+    if (input.branch.role === "main") {
+      const forkResult = input.projected.context.messages.findLast((m) => m.role === "toolResult");
+      if (forkResult) {
+        sawForkToolResult = forkResult.content.map((c) => ("text" in c ? c.text : "")).join("\n");
+        return assistantText("Main confirmed direct work completion.");
+      }
+      return assistantToolCalls([{
+        name: "fork",
+        arguments: {
+          goal: "Edit sub/target.txt and verify",
+          scopePaths: [join(root, "sub")],
+          mode: "foreground",
+        },
+      }]);
+    }
+    workStep++;
+    if (workStep === 1) {
+      return assistantToolCalls([{
+        name: "edit",
+        arguments: { path: "sub/target.txt", oldText: "initial", newText: "updated-" + "x".repeat(3200) },
+      }]);
+    }
+    if (workStep === 2) {
+      return assistantToolCalls([{ name: "read", arguments: { path: "sub/target.txt" } }]);
+    }
+    return assistantText("Root cause fixed in sub/target.txt and verified with 12/12 passing checks.");
+  });
+
+  const harness = createHarness({
+    identityId: boot.identity.id,
+    workspaceRoot: root,
+    store,
+    policy,
+    projector,
+    tools,
+    model: scripted,
+    workWorkspaceMode: "direct",
+    proposalJoinMode: "auto_clean",
+    autoProposeBackground: true,
+    autoCompactBackground: true,
+  });
+
+  const privateSurface = store.listSurfaces(boot.identity.id)[0]!;
+  await harness.submitUserMessage({ surfaceId: privateSurface.id, text: "Run task in container paths" });
+  await harness.waitForBackgroundWork();
+
+  assert.match(readFileSync(join(root, "sub", "target.txt"), "utf8"), /^updated-x+/);
+  assert.match(sawForkToolResult, /\[direct workspace: file edits and shell outputs applied in-place\]/);
+  assert.match(sawForkToolResult, /Root cause fixed in sub\/target\.txt and verified with 12\/12 passing checks\./);
+
+  const workBranches = store.listBranches(boot.identity.id, { role: "work" });
+  assert.equal(workBranches.length, 1);
+  const wb = workBranches[0]!;
+  assert.ok(wb.capabilities.some((c) => c.kind === "fs.read" && c.roots.includes("sub")));
+  assert.ok(wb.capabilities.some((c) => c.kind === "fs.write" && c.roots.includes("sub")));
+  assert.ok(wb.activeCheckpointEventId, "Expected long work branch to trigger ContextView compaction");
+
+  // External scopePaths (e.g. ["/results"]) fall back cleanly to workspace root "." instead of wiping fs.read/fs.write
+  scripted.enqueueForRole("main",
+    assistantToolCalls([{
+      name: "fork",
+      arguments: { goal: "Write external /results", scopePaths: [join(base, "external-results")], mode: "foreground" },
+    }]),
+    assistantText("Done external"),
+  );
+  scripted.enqueueForRole("work", assistantText("Wrote external output via bash."));
+  await harness.submitUserMessage({ surfaceId: privateSurface.id, text: "Second task with /results path" });
+  const wb2 = store.listBranches(boot.identity.id, { role: "work" }).find((b) => b.id !== wb.id)!;
+  assert.ok(wb2.capabilities.some((c) => c.kind === "fs.read" && c.roots.includes(".")));
+  assert.ok(wb2.capabilities.some((c) => c.kind === "fs.write" && c.roots.includes(".")));
+});

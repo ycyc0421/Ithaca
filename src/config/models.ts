@@ -64,19 +64,22 @@ function toModel(
   baseUrl: string,
   headers: Record<string, string> | undefined,
   entry: string | CustomModelEntry,
+  defaultReasoning = false,
 ): Model<Api> {
   const obj: CustomModelEntry = typeof entry === "string" ? { id: entry } : entry;
+  const reasoning = obj.reasoning ?? defaultReasoning;
   return {
     id: obj.id,
     name: obj.name ?? obj.id,
     api,
     provider: providerId,
     baseUrl,
-    reasoning: obj.reasoning ?? false,
+    reasoning,
+    ...(reasoning ? { thinkingLevelMap: { xhigh: "xhigh", max: "max" } } : {}),
     input: ["text"],
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-    contextWindow: obj.contextWindow ?? 128_000,
-    maxTokens: obj.maxTokens ?? 16_384,
+    contextWindow: obj.contextWindow ?? (reasoning ? 272_000 : 128_000),
+    maxTokens: obj.maxTokens ?? (reasoning ? 32_768 : 16_384),
     ...(headers ? { headers } : {}),
   };
 }
@@ -101,6 +104,7 @@ function wrapBuiltinProvider(base: Provider, cfg: CustomProviderConfig): Provide
 export function buildConfiguredModels(opts: {
   credentials: CredentialStore;
   providers?: Record<string, CustomProviderConfig>;
+  defaultReasoning?: boolean;
 }): MutableModels {
   const models = builtinModels({ credentials: opts.credentials });
   if (!opts.providers) return models;
@@ -114,7 +118,7 @@ export function buildConfiguredModels(opts: {
 
     const api: CustomProviderApi = cfg.api ?? "openai-completions";
     const modelEntries = (cfg.models ?? []).map((entry) =>
-      toModel(providerId, api, cfg.baseUrl, cfg.headers, entry),
+      toModel(providerId, api, cfg.baseUrl, cfg.headers, entry, opts.defaultReasoning ?? false),
     );
     const provider = createProvider({
       id: providerId,

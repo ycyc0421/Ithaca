@@ -12,6 +12,7 @@ import {
   loadIthacaConfig,
   resolveIthacaPaths,
   type LoadedIthacaConfig,
+  type ReasoningEffort,
   type WorkWorkspaceMode,
   type ForegroundWriteMode,
   type ProposalJoinMode,
@@ -34,6 +35,7 @@ interface CliFlags {
   workspace: string;
   dbPath?: string;
   model?: string;
+  reasoningEffort?: ReasoningEffort;
   forkMode?: ForkMode;
   task?: string;
   taskFile?: string;
@@ -66,6 +68,9 @@ function parseArgs(argv: string[]): CliFlags {
     else if (arg === "--workspace" && argv[i + 1]) flags.workspace = resolve(argv[++i]!);
     else if (arg === "--db" && argv[i + 1]) flags.dbPath = argv[++i]!;
     else if (arg === "--model" && argv[i + 1]) flags.model = argv[++i]!;
+    else if (arg === "--reasoning-effort") {
+      flags.reasoningEffort = option(arg, argv[++i], ["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
+    }
     else if (arg === "--task") flags.task = option(arg, argv[++i]);
     else if (arg === "--task-file") flags.taskFile = option(arg, argv[++i]);
     else if (arg === "--result-json") flags.resultJson = option(arg, argv[++i]);
@@ -94,6 +99,7 @@ function parseArgs(argv: string[]): CliFlags {
           "  --workspace <dir>         Workspace root directory (default: cwd)",
           "  --db <file>               Override SQLite database path",
           "  --model <provider/id>     Explicit model, e.g. openai/gpt-4o or anthropic/claude-sonnet-4-5",
+          "  --reasoning-effort <lvl>  off | minimal | low | medium | high | xhigh | max",
           "  --task <text>             Run one message and wait for background work",
           "  --task-file <path>        Read one complete UTF-8 task from a file",
           "  --result-json <path>      Write task usage and activity to JSON",
@@ -134,6 +140,7 @@ async function resolveModelSetup(
   const models = buildConfiguredModels({
     credentials: authStore,
     providers: loadedConfig.providers,
+    defaultReasoning: Boolean(loadedConfig.reasoningEffort && loadedConfig.reasoningEffort !== "off"),
   });
 
   const configured: Array<{ provider: string; modelId: string }> = [];
@@ -199,7 +206,7 @@ async function resolveModelSetup(
   }
 
   return {
-    driver: new PiAiModelDriver(models),
+    driver: new PiAiModelDriver(models, loadedConfig.reasoningEffort),
     defaultModel,
     modeLabel: `LIVE (${defaultModel.provider}/${defaultModel.modelId})`,
     availableModels: configured,
@@ -255,13 +262,14 @@ async function runTask(
   }).length;
   const usage = {
     inputUncachedTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, totalInputTokens: 0,
-    outputTokens: 0, costUsd: null as number | null, modelCalls: calls.length,
+    outputTokens: 0, reasoningTokens: 0, costUsd: null as number | null, modelCalls: calls.length,
   };
   for (const call of calls) {
     usage.inputUncachedTokens += call.inputTokens;
     usage.cacheReadTokens += call.cacheReadTokens;
     usage.cacheWriteTokens += call.cacheWriteTokens;
     usage.outputTokens += call.outputTokens;
+    usage.reasoningTokens += call.reasoningTokens ?? 0;
     if (call.costUsd != null) usage.costUsd = (usage.costUsd ?? 0) + call.costUsd;
   }
   usage.totalInputTokens = usage.inputUncachedTokens + usage.cacheReadTokens + usage.cacheWriteTokens;
@@ -308,6 +316,7 @@ async function main(): Promise<void> {
   const loadedConfig = loadIthacaConfig({
     paths,
     cliModel: flags.model,
+    cliReasoningEffort: flags.reasoningEffort,
     cliForkMode: flags.forkMode,
   });
   const task = flags.taskFile ? readFileSync(flags.taskFile, "utf8") : flags.task;

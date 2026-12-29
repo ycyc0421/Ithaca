@@ -161,7 +161,7 @@ const edit = defineTool<{ path: string; oldText: string; newText: string }>({
 
 const bash = defineTool<{ command: string; timeoutMs?: number }>({
   name: "bash", description: "Run a shell command in the workspace.",
-  parameters: parameters({ command: nonempty, timeoutMs: { ...positive, maximum: 120_000 } }, ["command"]),
+  parameters: parameters({ command: nonempty, timeoutMs: { ...positive, maximum: 600_000 } }, ["command"]),
 }, false, ({ command, timeoutMs }, ctx) => {
   if (ctx.workspace.mode === "virtual_overlay") {
     return { text: "Shell execution is disabled in virtual_overlay mode.", isError: true };
@@ -186,7 +186,7 @@ const bash = defineTool<{ command: string; timeoutMs?: number }>({
   if (!effective.some(cap => cap?.kind === "exec.bash" && cap.network)) {
     return { text: "Shell execution with network:false requires an isolated network sandbox.", isError: true };
   }
-  const boundedTimeout = Math.min(timeoutMs ?? 15_000, 120_000);
+  const boundedTimeout = Math.min(timeoutMs ?? 60_000, 600_000);
   return new Promise<ToolExecutionResult>((resolve, reject) => {
     execFile("/bin/sh", ["-c", command], {
       cwd: ctx.workspace.rootDir, timeout: boundedTimeout, signal: ctx.signal,

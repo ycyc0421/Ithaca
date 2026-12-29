@@ -7,9 +7,11 @@ import type {
   ForkMode,
   IdentityConfig,
   ModelRef,
+  ReasoningEffort,
 } from "../contracts/types.ts";
 import type { IthacaPaths } from "./paths.ts";
 
+export type { ReasoningEffort };
 export type CompactionPolicy = IdentityConfig["compaction"];
 export type ProposalJoinMode = "auto_clean" | "review";
 export type WorkWorkspaceMode = "worktree_copy" | "virtual_overlay" | "direct";
@@ -48,6 +50,7 @@ export interface IthacaUserConfig {
   name?: string;
   systemPrompt?: string;
   defaultModel?: string | ModelRef;
+  reasoningEffort?: ReasoningEffort;
   roleModels?: Partial<Record<BranchRole, string | ModelRef>>;
   forkMode?: ForkMode;
   foregroundWriteMode?: ForegroundWriteMode;
@@ -74,6 +77,7 @@ export interface LoadedIthacaConfig {
   name: string;
   systemPrompt: string;
   explicitModel?: ModelRef;
+  reasoningEffort?: ReasoningEffort;
   roleModels?: Partial<Record<BranchRole, ModelRef>>;
   forkMode: ForkMode;
   foregroundWriteMode: ForegroundWriteMode;
@@ -103,6 +107,15 @@ export const DEFAULT_READ_DENY = [
 ];
 
 const VALID_ROLES = new Set<BranchRole>(["main", "work", "distill", "compact", "recall", "audit"]);
+const VALID_REASONING_EFFORTS = new Set<ReasoningEffort>([
+  "off",
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+]);
 const VALID_APIS = new Set<CustomProviderApi>([
   "openai-completions",
   "openai-responses",
@@ -179,6 +192,15 @@ function validateUserConfig(raw: Record<string, unknown>, filePath: string): Ith
 
   if (raw.defaultModel !== undefined) {
     out.defaultModel = parseModelRef(raw.defaultModel as string | ModelRef, `defaultModel in ${filePath}`);
+  }
+
+  if (raw.reasoningEffort !== undefined) {
+    if (typeof raw.reasoningEffort !== "string" || !VALID_REASONING_EFFORTS.has(raw.reasoningEffort as ReasoningEffort)) {
+      throw new Error(
+        `Config field "reasoningEffort" in ${filePath} must be one of: ${[...VALID_REASONING_EFFORTS].join(", ")}.`,
+      );
+    }
+    out.reasoningEffort = raw.reasoningEffort as ReasoningEffort;
   }
 
   if (raw.roleModels !== undefined) {
@@ -388,6 +410,7 @@ function validateUserConfig(raw: Record<string, unknown>, filePath: string): Ith
 export function loadIthacaConfig(opts: {
   paths: IthacaPaths;
   cliModel?: string;
+  cliReasoningEffort?: ReasoningEffort;
   cliForkMode?: ForkMode;
   env?: NodeJS.ProcessEnv;
 }): LoadedIthacaConfig {
@@ -418,12 +441,19 @@ export function loadIthacaConfig(opts: {
     env.ITHACA_FORK_MODE === "model_assisted" || env.ITHACA_FORK_MODE === "harness_driven"
       ? env.ITHACA_FORK_MODE
       : undefined;
+  const envReasoningEffort =
+    env.ITHACA_REASONING_EFFORT && VALID_REASONING_EFFORTS.has(env.ITHACA_REASONING_EFFORT as ReasoningEffort)
+      ? (env.ITHACA_REASONING_EFFORT as ReasoningEffort)
+      : undefined;
 
   const explicitModel =
     (opts.cliModel ? parseModelRef(opts.cliModel, "--model") : undefined) ??
     envModel ??
     (projectCfg.defaultModel ? parseModelRef(projectCfg.defaultModel) : undefined) ??
     (globalCfg.defaultModel ? parseModelRef(globalCfg.defaultModel) : undefined);
+
+  const reasoningEffort =
+    opts.cliReasoningEffort ?? envReasoningEffort ?? projectCfg.reasoningEffort ?? globalCfg.reasoningEffort;
 
   const forkMode: ForkMode =
     opts.cliForkMode ?? envForkMode ?? projectCfg.forkMode ?? globalCfg.forkMode ?? "model_assisted";
@@ -496,6 +526,7 @@ export function loadIthacaConfig(opts: {
     name: globalCfg.name ?? "Ithaca",
     systemPrompt: globalCfg.systemPrompt ?? DEFAULT_SYSTEM_PROMPT,
     explicitModel,
+    ...(reasoningEffort ? { reasoningEffort } : {}),
     roleModels: Object.keys(roleModels).length > 0 ? roleModels : undefined,
     forkMode,
     foregroundWriteMode,
@@ -509,6 +540,7 @@ export function loadIthacaConfig(opts: {
     budgetLimit,
     identityConfigBase: {
       forkMode,
+      ...(reasoningEffort ? { reasoningEffort } : {}),
       ...(Object.keys(roleModels).length > 0 ? { roleModels } : {}),
       compaction,
       zone0MemoryBudgetTokens:
