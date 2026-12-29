@@ -162,9 +162,75 @@ describe("Compaction Helpers (Pure)", () => {
       summary: "Plain {ok}",
       activeConstraints: ["c1"],
     });
+  });
 
-    const plainFallback = parseCompactionOutput("<thinking>hmm</thinking>\nJust a plain summary.", "fb");
-    assert.equal(plainFallback.summary, "Just a plain summary.");
+  it("rejects missing structure, malformed fields and placeholder summaries", () => {
+    const valid = { summary: "Actual summary", activeConstraints: [], openQuestions: [] };
+    for (const raw of [
+      "", "<thinking>hmm</thinking>\nJust a plain summary.", "{}", '{"summary":"Only text"}',
+      JSON.stringify([valid]), `{"partial":${JSON.stringify(valid)}`,
+      JSON.stringify({ ...valid, summary: "  " }),
+      JSON.stringify({ ...valid, summary: "Compacted history through e2" }),
+      JSON.stringify({ ...valid, summary: "fallback" }),
+      JSON.stringify({ ...valid, activeConstraints: "wrong" }),
+      JSON.stringify({ ...valid, openQuestions: [1] }),
+      JSON.stringify({ ...valid, keyDecisions: null }),
+    ]) {
+      assert.throws(() => parseCompactionOutput(raw, "fallback"), /Invalid compaction checkpoint/);
+    }
+    assert.equal(parseCompactionOutput(JSON.stringify(valid), "fallback").summary, valid.summary);
+  });
+
+  it("keeps every unanswered prompt, including across hidden checkpoints and forced cuts", () => {
+    const ancestry = [
+      makeEvent("u1", "user", "first", 20),
+      makeEvent("a1", "assistant", "answered", 20),
+      makeEvent("c", "checkpoint", "invisible", 5000),
+      makeEvent("u2", "user", "pending", 20),
+      makeEvent("u3", "user", "also pending", 20),
+    ];
+    const input = { ancestry, toolInvocationsByAssistantEvent: {}, keepRecentTokens: 0 };
+    assert.deepEqual(selectSafeCompactionCut(input), { coveredThroughEventId: "a1", cutIndex: 1, keptCount: 3 });
+    assert.equal(selectSafeCompactionCut({ ...input, keepRecentEvents: 0 })?.coveredThroughEventId, "a1");
+    assert.equal(selectSafeCompactionCut({ ...input, explicitCoveredThroughEventId: "u2" }), null);
+    assert.equal(selectSafeCompactionCut({ ...input, force: true, prevCoveredThroughEventId: "a1" }), null);
+    assert.equal(selectSafeCompactionCut({ ...input, keepRecentTokens: 80 }), null);
+    assert.equal(selectSafeCompactionCut({ ...input, keepRecentTokens: 81, force: true })?.coveredThroughEventId, "a1");
+    assert.equal(selectSafeCompactionCut({ ...input, ancestry: ancestry.slice(0, 2) })?.coveredThroughEventId, "a1");
+    assert.equal(selectSafeCompactionCut({ ...input, ancestry: ancestry.slice(0, 2), keepRecentTokens: 1 }), null);
+    assert.equal(selectSafeCompactionCut({ ...input, explicitCoveredThroughEventId: "u1" }), null);
+  });
+
+  it("re-estimates stored assistant signatures and legacy CJK costs for the active epoch", () => {
+    const message = assistantText("done");
+    message.content.unshift({ type: "thinking", thinking: "plan", thinkingSignature: "s".repeat(50000) });
+    const response = { ...makeEvent("a", "assistant", "", 15000), payload: { message } };
+    const prompt = makeEvent("pending", "user", "next", 10);
+    const ancestry = [
+      makeEvent("previous", "assistant", "covered", 50000),
+      makeEvent("q", "user", "x", 10), response, prompt,
+    ];
+    const input = { ancestry, prevCoveredThroughEventId: "previous", toolInvocationsByAssistantEvent: {}, keepRecentTokens: 150 };
+    assert.equal(selectSafeCompactionCut(input), null);
+    prompt.payload = { text: "中".repeat(300) };
+    prompt.tokenEstimate = Math.ceil(JSON.stringify(prompt.payload).length / 4);
+    assert.equal(selectSafeCompactionCut(input)?.coveredThroughEventId, "a");
+  });
+
+  it("cannot force a checkpoint through failed answers or missing tool invocations", () => {
+    for (const message of [
+      assistantText("partial", { stopReason: "aborted" }),
+      assistantText("failed", { stopReason: "error" }),
+      assistantToolCalls([{ name: "read", arguments: { path: "a.ts" } }]),
+    ]) {
+      const ancestry = [
+        makeEvent("q", "user", "pending", 20),
+        { ...makeEvent("a", "assistant", "", 20), payload: { message } },
+      ];
+      assert.equal(selectSafeCompactionCut({
+        ancestry, toolInvocationsByAssistantEvent: {}, keepRecentTokens: 0, force: true,
+      }), null);
+    }
   });
 
   it("selectSafeCompactionCut preserves keepRecentTokens at a user boundary and never splits a tool group", () => {
@@ -210,27 +276,53 @@ describe("Compaction Helpers (Pure)", () => {
     assert.equal(cut.coveredThroughEventId, "e6");
     assert.equal(cut.keptCount, 2);
 
-    // Explicit keepRecentEvents landing on e2 (inside tool group e2->e3) must walk back to e1, never e2!
+    // Cutting at e2 splits the group. Cutting at e1 would leave a dangling assistant.
     const safeToolCut = selectSafeCompactionCut({
       ancestry,
       toolInvocationsByAssistantEvent: invs,
       keepRecentTokens: 250,
       keepRecentEvents: 6, // desiredIdx = 1 (e2)
     });
-    assert.ok(safeToolCut);
-    assert.equal(safeToolCut.coveredThroughEventId, "e1");
+    assert.equal(safeToolCut, null);
+    assert.equal(selectSafeCompactionCut({
+      ancestry, toolInvocationsByAssistantEvent: invs, keepRecentTokens: 0, explicitCoveredThroughEventId: "e2",
+    }), null);
 
     // Prompt builder reflects kept tail and multi-epoch merge.
-    const epoch1Prompt = buildCompactInstruction({ prevEpoch: 0, keptEventCount: 2 });
-    assert.match(epoch1Prompt, /latest 2 event\(s\) will remain verbatim/);
+    const keptSlice = [makeEvent("hidden", "checkpoint", "", 0), ...ancestry.slice(6)];
+    const epoch1Prompt = buildCompactInstruction({ prevEpoch: 0, keptEventCount: 3, keptSlice });
+    assert.match(epoch1Prompt, /user event e7 \("Turn 3 user"\) onward remains verbatim/);
     assert.doesNotMatch(epoch1Prompt, /earlier <compaction_checkpoint>/);
 
-    const epoch2Prompt = buildCompactInstruction({ prevEpoch: 1, keptEventCount: 2 });
+    const epoch2Prompt = buildCompactInstruction({ prevEpoch: 1, keptEventCount: 3, keptSlice });
     assert.match(epoch2Prompt, /earlier <compaction_checkpoint> is already present/);
   });
 });
 
 describe("Background Async Compaction & Streamlined Work Finalization", () => {
+  it("anchors a kept turn across checkpoint commits and rejects invalid output before advancing", async () => {
+    const { harness, model, store, mainBranch, privateSurface } = makeFixture({ autoCompactBackground: false });
+    const valid = assistantText(JSON.stringify({ summary: "Saved turn", activeConstraints: [], openQuestions: [] }));
+    const send = async (text: string) => {
+      model.enqueue(assistantText("reply"));
+      await harness.submitUserMessage({ surfaceId: privateSurface.id, text });
+    };
+    await send("one");
+    await send("two");
+    model.enqueue(valid);
+    const checkpoint = await harness.compact(mainBranch.id, { keepRecentEvents: 2 });
+    const latest = 'third "question"\n' + "中".repeat(80);
+    await send(latest);
+    const events = store.getAncestry(store.getBranch(mainBranch.id)!.headEventId!);
+    const user = events.findLast(event => event.kind === "user")!;
+    model.enqueue(assistantText("Plain prose"));
+    await assert.rejects(harness.compact(mainBranch.id, { keepRecentEvents: 2 }), /Invalid compaction checkpoint/);
+    assert.equal(store.getBranch(mainBranch.id)!.activeCheckpointEventId, checkpoint.id);
+    const suffix = String(model.capturedCalls.at(-1)!.projected.context.messages.at(-1)?.content);
+    assert.ok(suffix.includes(`user event ${user.id} (${JSON.stringify(latest.slice(0, 48) + "…")})`));
+    assert.doesNotMatch(suffix, /compaction_boundary/);
+  });
+
   it("runs soft-threshold async compaction without blocking foreground, preserves concurrent new turns, and supports multi-epoch merge", async () => {
     const compactGate1 = deferred<AssistantMessage>();
     const compactGate2 = deferred<AssistantMessage>();
@@ -368,7 +460,7 @@ describe("Background Async Compaction & Streamlined Work Finalization", () => {
       keepEventIds: [],
       workerGoal: "Demoted to work",
     });
-    gateSplit.resolve(assistantText(JSON.stringify({ summary: "Should be discarded" })));
+    gateSplit.resolve(assistantText(JSON.stringify({ summary: "Should be discarded", activeConstraints: [], openQuestions: [] })));
     await fx1.harness.waitForBackgroundWork();
 
     assert.equal(fx1.store.getBranch(splitRes.workerBranch.id)!.activeCheckpointEventId, null);
@@ -399,7 +491,7 @@ describe("Background Async Compaction & Streamlined Work Finalization", () => {
     assert.equal(fx2.harness.isCompacting(fx2.mainBranch.id), true);
 
     fx2.store.revokeScopes(fx2.identity.id, ["path:secret/**"], "T11 live revoke during compact");
-    gateRevoke.resolve(assistantText(JSON.stringify({ summary: "Stale policy checkpoint" })));
+    gateRevoke.resolve(assistantText(JSON.stringify({ summary: "Stale policy checkpoint", activeConstraints: [], openQuestions: [] })));
     await fx2.harness.waitForBackgroundWork();
 
     assert.equal(fx2.store.getBranch(fx2.mainBranch.id)!.activeCheckpointEventId, null);

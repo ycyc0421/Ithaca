@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { uuidv7 } from "@earendil-works/pi-ai";
+import type { Context, Message } from "@earendil-works/pi-ai";
 
 export type IdPrefix =
   | "id"
@@ -52,6 +53,32 @@ export function requestFingerprint(value: unknown): string {
 }
 
 export function estimateTokens(text: string): number {
-  if (!text) return 0;
-  return Math.ceil(text.length / 4);
+  // Twelfths of a token keep mixed strings exact until the final rounding.
+  let units = text.length * 3;
+  for (const _ of text.matchAll(/[\u2E80-\u9FFF\uAC00-\uD7AF\uF900-\uFAFF\uFF00-\uFFEF]/g)) {
+    units += 5;
+  }
+  return Math.ceil(units / 12);
+}
+
+function wireMessage(message: Message) {
+  if (message.role === "assistant") {
+    const content = message.content.map(block =>
+      block.type === "thinking" ? { type: block.type, thinking: block.thinking } : block);
+    return { role: message.role, content };
+  }
+  if (message.role === "toolResult") {
+    const { role, toolCallId, toolName, content, isError } = message;
+    return { role, toolCallId, toolName, content, isError };
+  }
+  const { timestamp, ...wire } = message;
+  return wire;
+}
+
+/** Estimate billed content without altering replay messages or filtering tool arguments. */
+export function estimateWireTokens(input: Context | Message): number {
+  const wire = "messages" in input
+    ? { ...input, messages: input.messages.map(wireMessage) }
+    : wireMessage(input);
+  return estimateTokens(canonicalJson(wire));
 }
