@@ -55,7 +55,10 @@ export type HarnessEvent =
   | { type: "tool_completed"; branchId: string; toolName: string; invocationId: string; isError: boolean; artifactRefs: string[] }
   | { type: "branch_forked"; branchId: string; parentBranchId: string | null; role: BranchRole; goal: string | null }
   | { type: "foreground_split"; surfaceId: string; workerBranchId: string; newForegroundBranchId: string }
+  | { type: "assistant_stream"; branchId: string; kind: "text_delta" | "thinking_delta" | "toolcall_start"; delta?: string; toolName?: string; isForeground: boolean }
   | { type: "assistant_message"; branchId: string; eventId: string; text: string; isForeground: boolean }
+  | { type: "model_usage"; branchId: string; role: BranchRole; prefixDigest: string; inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheWriteTokens: number }
+  | { type: "turn_interrupted"; branchId: string; reason: string }
   | { type: "proposal_created"; proposalId: string; branchId: string; summary: string; itemCount: number }
   | { type: "receipt_applied"; receiptId: string; proposalId: string; acceptedCount: number; rejectedCount: number }
   | { type: "compaction_started"; branchId: string; tokenEstimate: number; softLimitTokens: number; mode: "async" | "sync_hard_limit" | "manual" }
@@ -678,6 +681,17 @@ export class DefaultIthacaHarness implements IthacaHarness {
     this.store.cancelBranch(branchId, reason);
   }
 
+  /**
+   * Interrupt an in-flight generation turn (e.g. Esc key in TUI) without permanently
+   * cancelling the branch, returning an active foreground branch cleanly to `idle`.
+   */
+  abortActiveTurn(branchId: string, reason = "Interrupted by user"): boolean {
+    const controller = this.abortControllers.get(branchId);
+    if (!controller || controller.signal.aborted) return false;
+    controller.abort(new Error(reason));
+    return true;
+  }
+
   archive(branchId: string): void {
     this.requireBranch(branchId);
     this.cancelBranchCompaction(branchId, "branch_archived");
@@ -892,11 +906,25 @@ export class DefaultIthacaHarness implements IthacaHarness {
 
         let message: AssistantMessage;
         try {
+          const surfaceBeforeCall = this.requireSurface(branch.surfaceId);
+          const isForeground = surfaceBeforeCall.foregroundBranchId === branchId;
           const callResult = await this.model.complete({
             branch: this.requireBranch(branchId),
             modelRef: this.resolveModelRef(branch.role),
             projected,
             signal: controller.signal,
+            onStreamEvent: (streamEv) => {
+              if (controller.signal.aborted) return;
+              this.emit({
+                type: "assistant_stream",
+                branchId,
+                kind: streamEv.type,
+                ...(streamEv.type === "toolcall_start"
+                  ? { toolName: streamEv.name }
+                  : { delta: streamEv.delta }),
+                isForeground,
+              });
+            },
           });
           message = callResult.message;
         } catch (err) {
@@ -907,6 +935,25 @@ export class DefaultIthacaHarness implements IthacaHarness {
             cacheWriteTokens: 0,
             turns: 0,
           });
+          if (controller.signal.aborted) {
+            const afterAbort = this.store.getBranch(branchId);
+            if (
+              afterAbort &&
+              afterAbort.lifecycleStatus === "active" &&
+              afterAbort.activeRunId === fencing.runId &&
+              afterAbort.executionGeneration === fencing.executionGeneration
+            ) {
+              this.store.updateBranchRunStatus(branchId, "idle", fencing);
+              this.emit({ type: "branch_status", branchId, role: afterAbort.role, runStatus: "idle", goal: afterAbort.goal });
+              this.emit({
+                type: "turn_interrupted",
+                branchId,
+                reason: err instanceof Error ? err.message : "Interrupted",
+              });
+              return lastAssistantEvent;
+            }
+            return lastAssistantEvent;
+          }
           throw err;
         }
 
@@ -917,6 +964,32 @@ export class DefaultIthacaHarness implements IthacaHarness {
           cacheWriteTokens: message.usage.cacheWrite,
           turns: 1,
         });
+        this.emit({
+          type: "model_usage",
+          branchId,
+          role: branch.role,
+          prefixDigest: projected.prefixDigest,
+          inputTokens: message.usage.input,
+          outputTokens: message.usage.output,
+          cacheReadTokens: message.usage.cacheRead,
+          cacheWriteTokens: message.usage.cacheWrite,
+        });
+
+        // If provider returned an aborted AssistantMessage instead of throwing on signal abort, return cleanly to idle.
+        if (controller.signal.aborted || message.stopReason === "aborted") {
+          const afterAbort = this.store.getBranch(branchId);
+          if (
+            afterAbort &&
+            afterAbort.lifecycleStatus === "active" &&
+            afterAbort.activeRunId === fencing.runId &&
+            afterAbort.executionGeneration === fencing.executionGeneration
+          ) {
+            this.store.updateBranchRunStatus(branchId, "idle", fencing);
+            this.emit({ type: "branch_status", branchId, role: afterAbort.role, runStatus: "idle", goal: afterAbort.goal });
+            this.emit({ type: "turn_interrupted", branchId, reason: "Interrupted" });
+          }
+          return lastAssistantEvent;
+        }
 
         // Re-check fencing after async model call (branch might have been cancelled while waiting!).
         const afterModel = this.requireBranch(branchId);
@@ -1243,6 +1316,19 @@ export class DefaultIthacaHarness implements IthacaHarness {
       });
     }
 
+    if (message) {
+      this.emit({
+        type: "model_usage",
+        branchId,
+        role: "distill",
+        prefixDigest: projected.prefixDigest,
+        inputTokens: message.usage.input,
+        outputTokens: message.usage.output,
+        cacheReadTokens: message.usage.cacheRead,
+        cacheWriteTokens: message.usage.cacheWrite,
+      });
+    }
+
     const rawText = extractAssistantText(message);
     const parsed = extractJsonObject(rawText);
     const conclusion =
@@ -1445,6 +1531,19 @@ export class DefaultIthacaHarness implements IthacaHarness {
         cacheReadTokens: message?.usage.cacheRead ?? 0,
         cacheWriteTokens: message?.usage.cacheWrite ?? 0,
         turns: message ? 1 : 0,
+      });
+    }
+
+    if (message) {
+      this.emit({
+        type: "model_usage",
+        branchId,
+        role: "compact",
+        prefixDigest: projected.prefixDigest,
+        inputTokens: message.usage.input,
+        outputTokens: message.usage.output,
+        cacheReadTokens: message.usage.cacheRead,
+        cacheWriteTokens: message.usage.cacheWrite,
       });
     }
 

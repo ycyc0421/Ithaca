@@ -65,6 +65,17 @@ export class ScriptedModelDriver implements ModelDriver {
     if (!step) throw new Error(`No scripted response for ${branch.role} branch ${branch.id}`);
     const message = typeof step === "function" ? await step(input) : step;
     input.signal?.throwIfAborted();
+    if (input.onStreamEvent) {
+      for (const block of message.content) {
+        if (block.type === "thinking" && block.thinking) {
+          input.onStreamEvent({ type: "thinking_delta", delta: block.thinking });
+        } else if (block.type === "text" && block.text) {
+          input.onStreamEvent({ type: "text_delta", delta: block.text });
+        } else if (block.type === "toolCall") {
+          input.onStreamEvent({ type: "toolcall_start", name: block.name });
+        }
+      }
+    }
     return { message: structuredClone(message), capturedPayload };
   }
 }

@@ -168,10 +168,87 @@ describe("Local CLI / Pi-TUI Engine", () => {
     const groupInspect = await executeSlashCommand("/inspect", harness, state);
     assert.doesNotMatch(groupInspect.output ?? "", /rollback/i);
 
-    // 9. /compact on private surface succeeds
+    // 9. /compact on private surface succeeds, and /status renders context watermark & KV cache line
     await executeSlashCommand("/surface private", harness, state);
     const compactRes = await executeSlashCommand("/compact 1", harness, state);
     assert.match(compactRes.output ?? "", /Compacted foreground/);
+    const statusRes = await executeSlashCommand("/status", harness, state);
+    assert.match(statusRes.output ?? "", /Context\s+:/);
+    assert.match(statusRes.output ?? "", /KV Cache\s+:/);
+    assert.ok(seenEvents.includes("assistant_stream"));
+    assert.ok(seenEvents.includes("model_usage"));
+  });
+
+  it("supports Esc-style abortActiveTurn returning foreground cleanly to idle without cancelling branch", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "ithaca-cli-abort-"));
+    dirs.push(dir);
+    const store = openSqliteStore(join(dir, "abort.sqlite"), { blobDir: join(dir, "blobs") });
+    stores.push(store);
+    const policy = createPolicyEngine();
+    const projector = createProjector(policy);
+    const tools = createToolRegistry();
+
+    const { ScriptedModelDriver, assistantText } = await import("../src/index.ts");
+    let startedResolve!: () => void;
+    const started = new Promise<void>((r) => { startedResolve = r; });
+    let callIdx = 0;
+    const model = new ScriptedModelDriver(async (input) => {
+      callIdx++;
+      if (callIdx === 1) {
+        startedResolve();
+        return new Promise((_, reject) => {
+          input.signal?.addEventListener("abort", () => reject(input.signal?.reason ?? new Error("Aborted")));
+        });
+      }
+      return assistantText("Recovered cleanly after interrupt!");
+    });
+
+    const { identity, privateSurface, mainBranch } = store.bootstrapIdentity({
+      id: "id_abort",
+      name: "Ithaca",
+      systemPrompt: "Minimal.",
+      config: {
+        forkMode: "model_assisted",
+        defaultModel: { provider: "scripted", modelId: "s-1" },
+        compaction: { softLimitTokens: 8000, keepRecentTokens: 2000, hardReserveTokens: 1000 },
+        zone0MemoryBudgetTokens: 200,
+        forkContextBudgetTokens: 200,
+        maxConcurrentWork: 2,
+        inlineReadMaxRounds: 1,
+        inlineReadMaxBytes: 1024,
+        artifactInlineMaxBytes: 32768,
+        blobDir: join(dir, "blobs"),
+        durability: "normal",
+      },
+      defaultCapabilities: [{ kind: "fs.read", roots: ["."] }],
+      budgetLimit: { maxTokens: 50_000, maxTurns: 20, maxDepth: 2 },
+      workspaceRoot: dir,
+    });
+
+    const harness = createHarness({
+      identityId: identity.id,
+      workspaceRoot: dir,
+      store,
+      policy,
+      projector,
+      tools,
+      model,
+    });
+    const events: string[] = [];
+    harness.onEvent((ev) => events.push(ev.type));
+
+    const firstTurn = harness.submitUserMessage({ surfaceId: privateSurface.id, text: "Slow turn" });
+    await started;
+    assert.equal(harness.abortActiveTurn(mainBranch.id, "Esc pressed"), true);
+    const firstRes = await firstTurn;
+    assert.equal(firstRes.assistantEvent, null);
+    assert.ok(events.includes("turn_interrupted"));
+    assert.equal(store.getBranch(mainBranch.id)!.lifecycleStatus, "active");
+    assert.equal(store.getBranch(mainBranch.id)!.runStatus, "idle");
+
+    // Foreground remains alive and immediately answers the next turn!
+    const nextRes = await harness.submitUserMessage({ surfaceId: privateSurface.id, text: "Next turn" });
+    assert.ok(nextRes.assistantEvent);
   });
 
   it("runs src/cli/main.ts --demo --plain end-to-end with isolated ITHACA_HOME and /config /auth", () => {

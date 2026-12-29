@@ -73,6 +73,16 @@ export function resolveProposalRef(harness: DefaultIthacaHarness, identityId: st
   throw new Error(matched.length > 1 ? `Ambiguous proposal prefix: ${token}` : `Unknown proposal: ${token}`);
 }
 
+export function formatContextWatermark(tokenEstimate: number, softLimit: number, hardReserve: number): string {
+  const hardLimit = softLimit + hardReserve;
+  const pct = softLimit > 0 ? Math.round((tokenEstimate / softLimit) * 100) : 0;
+  const width = 12;
+  const filled = Math.max(0, Math.min(width, Math.round((tokenEstimate / Math.max(1, softLimit)) * width)));
+  const bar = "█".repeat(filled) + "░".repeat(width - filled);
+  const color = tokenEstimate >= hardLimit ? ansi.red : tokenEstimate >= softLimit ? ansi.yellow : ansi.green;
+  return `${color(`[${bar}]`)} ~${tokenEstimate} / soft ${softLimit} / hard ${hardLimit} tok (${pct}% of soft)`;
+}
+
 export function formatStatusBar(harness: DefaultIthacaHarness, state: CliSessionState): string {
   const identity = harness.store.getIdentity(state.identityId);
   const surface = harness.store.getSurface(state.activeSurfaceId);
@@ -85,9 +95,7 @@ export function formatStatusBar(harness: DefaultIthacaHarness, state: CliSession
   const openProposals = harness.store.listProposals(state.identityId, { surfaceId: surface.id, status: "open" });
 
   const modelStr = `${identity.config.defaultModel.provider}/${identity.config.defaultModel.modelId}`;
-  const fgBadge = fg
-    ? `${shortId(fg.id)}[${fg.runStatus}]`
-    : "none";
+  const fgBadge = fg ? `${shortId(fg.id)}[${fg.runStatus}]` : "none";
   const surfaceColor = surface.audienceKind === "private" ? ansi.green : ansi.yellow;
   const parts = [
     ansi.bold(ansi.brightCyan("Ithaca")),
@@ -104,6 +112,17 @@ export function formatStatusBar(harness: DefaultIthacaHarness, state: CliSession
   }
   if (openProposals.length > 0) {
     parts.push(ansi.magenta(`📥 ${openProposals.length} proposal${openProposals.length > 1 ? "s" : ""} (/review)`));
+  }
+  if (fg) {
+    const proj = harness.project(fg.id);
+    const pct = Math.round((proj.tokenEstimate / Math.max(1, identity.config.compaction.softLimitTokens)) * 100);
+    const ctxColor = pct >= 100 ? ansi.yellow : ansi.gray;
+    parts.push(ctxColor(`ctx:${pct}%`));
+  }
+  const cacheTotal = identity.budgetUsed.inputTokens + identity.budgetUsed.cacheReadTokens;
+  if (identity.budgetUsed.cacheReadTokens > 0 && cacheTotal > 0) {
+    const hitPct = Math.round((identity.budgetUsed.cacheReadTokens / cacheTotal) * 100);
+    parts.push(ansi.green(`cache:${hitPct}%`));
   }
   const used = identity.budgetUsed.inputTokens + identity.budgetUsed.outputTokens;
   parts.push(ansi.gray(`tok:${used}/${identity.budgetLimit.maxTokens}`));
@@ -177,6 +196,12 @@ export async function executeSlashCommand(
       const work = harness.store.listBranches(identity.id, { surfaceId: surface.id, role: "work" });
       const openProps = harness.store.listProposals(identity.id, { surfaceId: surface.id, status: "open" });
       const cards = harness.store.listMemoryCards(identity.id, { status: ["active", "stale"] });
+      const fgProj = fg ? harness.project(fg.id) : null;
+      const cacheTotal = identity.budgetUsed.inputTokens + identity.budgetUsed.cacheReadTokens;
+      const hitStr =
+        identity.budgetUsed.cacheReadTokens > 0 && cacheTotal > 0
+          ? ` (${Math.round((identity.budgetUsed.cacheReadTokens / cacheTotal) * 100)}% hit)`
+          : "";
       return {
         output: [
           ansi.bold(`Identity: ${identity.name} (${shortId(identity.id)})`),
@@ -186,9 +211,19 @@ export async function executeSlashCommand(
           `  SQLite DB  : ${state.dbPath}`,
           `  Surface    : ${surface.id} (${surface.audienceKind}) · allowed=[${surface.allowedScopes.join(", ")}]`,
           `  Foreground : ${fg ? `${fg.id} (${fg.runStatus}, headVer=${fg.headVersion})` : "none"}`,
+          ...(fgProj
+            ? [
+                `  Context    : ${formatContextWatermark(
+                  fgProj.tokenEstimate,
+                  identity.config.compaction.softLimitTokens,
+                  identity.config.compaction.hardReserveTokens,
+                )}`,
+              ]
+            : []),
           `  Model      : ${identity.config.defaultModel.provider}/${identity.config.defaultModel.modelId} · forkMode=${identity.config.forkMode}`,
           `  Policy     : v${identity.policyVersion} · revoked=[${identity.revokedScopes.join(", ")}]`,
           `  Budget     : used=${identity.budgetUsed.inputTokens + identity.budgetUsed.outputTokens}/${identity.budgetLimit.maxTokens} tok, reserved=${identity.budgetReservedTokens}, turns=${identity.budgetUsed.turns}/${identity.budgetLimit.maxTurns}`,
+          `  KV Cache   : read=${identity.budgetUsed.cacheReadTokens} tok, write=${identity.budgetUsed.cacheWriteTokens} tok${hitStr}`,
           `  Work / Box : ${work.length} work branch(es) · ${openProps.length} open proposal(s) · ${cards.length} active/stale card(s)`,
         ].join("\n"),
       };
