@@ -28,6 +28,13 @@ export type Capability =
 
 export type WorkspaceMode = "virtual_overlay" | "worktree_copy" | "direct";
 
+export interface WorktreeManifest {
+  workspaceKey: string;
+  hashes: Record<string, string>;
+  inheritedArtifacts: Record<string, string>;
+  binary: string[];
+}
+
 export interface OverlayEntry {
   baseSha256: string | null; // null if file did not exist on disk when first created
   baseArtifactId: string | null;
@@ -449,6 +456,7 @@ export type ProposalItemDecisionState =
 
 export interface ProposalCardDraft {
   scope: MemoryScope;
+  workspaceKey?: string;
   audienceId: string;
   title: string;
   body: string;
@@ -465,6 +473,8 @@ export interface ProposalPatchDraft {
   operation: "create" | "modify" | "delete";
   baseSha256: string | null;
   targetSha256: string | null;
+  /** Exact parent overlay revision replaced by a copied worker. */
+  inheritedArtifactId?: string;
   stagedArtifactId: string | null;
   diffPreview: string;
 }

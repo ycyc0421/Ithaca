@@ -1,9 +1,10 @@
 import {
-  closeSync, fsyncSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync,
+  accessSync, closeSync, constants, fsyncSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync,
   realpathSync, renameSync, statSync, unlinkSync, writeFileSync,
 } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { newId, sha256Hex } from "../contracts/ids.ts";
+import { allowsPath, WORKSPACE_WRITE_DENY } from "../policy/capabilities.ts";
 import { PolicyDeniedError } from "../contracts/interfaces.ts";
 import type {
   IthacaStore, WorkspaceFindResult, WorkspaceGrepMatch, WorkspaceGrepResult,
@@ -63,7 +64,7 @@ function atomicWrite(path: string, content: string, canReplace?: () => boolean):
   }
 }
 
-function diffPreview(rel: string, base: string | null, target: string | null): string {
+export function diffPreview(rel: string, base: string | null, target: string | null): string {
   const oldLines = base?.split("\n") ?? [];
   const newLines = target?.split("\n") ?? [];
   let start = 0;
@@ -145,6 +146,31 @@ function isLikelyBinary(bytes: Buffer): boolean {
   return false;
 }
 
+export function removeResolvedPatches(
+  overlay: WorkspaceOverlayMap, patches: ProposalPatchDraft[], appliedPaths: string[] = [],
+) {
+  let changed = false;
+  for (const path of appliedPaths) {
+    const entry = overlay[path];
+    if (entry && !entry.stagedArtifactId && !entry.deleted) {
+      delete overlay[path];
+      changed = true;
+    }
+  }
+  for (const patch of patches) {
+    const entry = overlay[patch.relativePath];
+    if (!entry) continue;
+    const inherited = !entry.deleted && patch.inheritedArtifactId && patch.inheritedArtifactId === entry.stagedArtifactId;
+    const exact = entry.baseSha256 === patch.baseSha256 && entry.stagedArtifactId === patch.stagedArtifactId &&
+      entry.stagedSha256 === patch.targetSha256 && entry.deleted === (patch.operation === "delete");
+    if (inherited || exact) {
+      delete overlay[patch.relativePath];
+      changed = true;
+    }
+  }
+  return changed;
+}
+
 export class VirtualOverlayWorkspace implements WorkspaceView {
   readonly mode: WorkspaceMode;
   readonly rootDir: string;
@@ -162,7 +188,7 @@ export class VirtualOverlayWorkspace implements WorkspaceView {
     }
   }
 
-  private resolvePath(input: string) {
+  private resolvePath(input: string, allowLinks = true) {
     const deny = () => new PolicyDeniedError(`Unsafe workspace path: ${input}`);
     if (realpathSync(this.rootDir) !== this.rootDir) throw deny();
     const withinRoot = (path: string) => {
@@ -175,6 +201,7 @@ export class VirtualOverlayWorkspace implements WorkspaceView {
     for (const part of rel.split(sep)) {
       path = join(path, part);
       if (lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink()) {
+        if (!allowLinks) throw deny();
         try {
           path = realpathSync(path);
         } catch {
@@ -185,6 +212,37 @@ export class VirtualOverlayWorkspace implements WorkspaceView {
       }
     }
     return { path, rel: withinRoot(path) };
+  }
+
+  private writeTarget(input: string, allowLinks: boolean) {
+    const target = this.resolvePath(input, allowLinks);
+    if (!allowsPath(toPosix(target.rel), ["."], WORKSPACE_WRITE_DENY) ||
+        !allowsPath(toPosix(relative(this.rootDir, resolve(this.rootDir, input))), ["."], WORKSPACE_WRITE_DENY)) {
+      throw new PolicyDeniedError(`Protected workspace path: ${input}`);
+    }
+    return target;
+  }
+
+  // Atomic replacement and deletion both need a writable parent. For a new
+  // subtree, mkdir needs access to the nearest directory that already exists.
+  checkPatchParent(input: string) {
+    let dir = dirname(this.writeTarget(input, false).path);
+    while (dir !== this.rootDir && !lstatSync(dir, { throwIfNoEntry: false })) dir = dirname(dir);
+    if (!lstatSync(dir).isDirectory() || realpathSync(dir) !== dir) {
+      throw new PolicyDeniedError(`Unsafe patch parent: ${input}`);
+    }
+    accessSync(dir, constants.W_OK | constants.X_OK);
+  }
+
+  // A patch path names one regular file. Reject redirected paths and special
+  // files before reading bytes, including FIFOs that would block the harness.
+  readPatchBase(input: string): Buffer | null {
+    const { path, rel } = this.writeTarget(input, false);
+    if (rel !== input) throw new PolicyDeniedError(`Non-canonical patch path: ${input}`);
+    const stat = lstatSync(path, { throwIfNoEntry: false });
+    if (!stat) return null;
+    if (!stat.isFile()) throw new PolicyDeniedError(`Invalid patch target: ${input}`);
+    return readDisk(path);
   }
 
   private save(rel: string, content: string): string {
@@ -620,7 +678,7 @@ export class VirtualOverlayWorkspace implements WorkspaceView {
   }
 
   writeFile(relativePath: string, content: string): WorkspaceWriteResult {
-    const { path, rel } = this.resolvePath(relativePath);
+    const { path, rel } = this.writeTarget(relativePath, true);
     if (this.mode !== "virtual_overlay") {
       atomicWrite(path, content);
       return { relativePath: rel, staged: false, overlay: this.getOverlay() };
@@ -671,7 +729,7 @@ export class VirtualOverlayWorkspace implements WorkspaceView {
   }
 
   applyPatchToDisk(patch: ProposalPatchDraft): ReturnType<WorkspaceView["applyPatchToDisk"]> {
-    const { path } = this.resolvePath(patch.relativePath);
+    const { path } = this.writeTarget(patch.relativePath, false);
     let beforeSha256: string | null = null;
     const target = patch.operation === "delete" ? null : patch.targetSha256;
     const unchanged = (hash: string | null): ReturnType<WorkspaceView["applyPatchToDisk"]> => {
@@ -687,7 +745,7 @@ export class VirtualOverlayWorkspace implements WorkspaceView {
       if (patch.operation !== "delete") {
         if (!patch.stagedArtifactId) throw new Error("Missing staged artifact ID");
         candidate = this.load(patch.stagedArtifactId, target);
-        if (this.resolvePath(patch.relativePath).path !== path) {
+        if (this.resolvePath(patch.relativePath, false).path !== path) {
           throw new PolicyDeniedError("Workspace path changed during patch");
         }
       }
@@ -699,7 +757,7 @@ export class VirtualOverlayWorkspace implements WorkspaceView {
         // Recheck after artifact I/O and fsync, before replacing the original inode.
         let current = beforeSha256;
         const replaced = atomicWrite(path, candidate, () => {
-          if (this.resolvePath(patch.relativePath).path !== path) {
+          if (this.resolvePath(patch.relativePath, false).path !== path) {
             throw new PolicyDeniedError("Workspace path changed during patch");
           }
           current = diskHash(path);

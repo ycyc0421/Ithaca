@@ -11,6 +11,8 @@ import type {
 import type { IthacaPaths } from "./paths.ts";
 
 export type CompactionPolicy = IdentityConfig["compaction"];
+export type ProposalJoinMode = "auto_clean" | "review";
+export type WorkWorkspaceMode = "worktree_copy" | "virtual_overlay";
 export type ForegroundWriteMode = "fork_only" | "auto_fold";
 
 export type CustomProviderApi =
@@ -49,6 +51,8 @@ export interface IthacaUserConfig {
   roleModels?: Partial<Record<BranchRole, string | ModelRef>>;
   forkMode?: ForkMode;
   foregroundWriteMode?: ForegroundWriteMode;
+  workWorkspaceMode?: WorkWorkspaceMode;
+  proposalJoinMode?: ProposalJoinMode;
   memoryNotices?: boolean;
   autoCompactBackground?: boolean;
   autoDistillBackground?: boolean;
@@ -73,6 +77,8 @@ export interface LoadedIthacaConfig {
   roleModels?: Partial<Record<BranchRole, ModelRef>>;
   forkMode: ForkMode;
   foregroundWriteMode: ForegroundWriteMode;
+  workWorkspaceMode: WorkWorkspaceMode;
+  proposalJoinMode: ProposalJoinMode;
   memoryNotices?: boolean;
   autoCompactBackground: boolean;
   autoDistillBackground: boolean;
@@ -201,6 +207,20 @@ function validateUserConfig(raw: Record<string, unknown>, filePath: string): Ith
       throw new Error(`Config field "foregroundWriteMode" in ${filePath} must be "fork_only" or "auto_fold".`);
     }
     out.foregroundWriteMode = raw.foregroundWriteMode;
+  }
+
+  if (raw.workWorkspaceMode !== undefined) {
+    if (raw.workWorkspaceMode !== "worktree_copy" && raw.workWorkspaceMode !== "virtual_overlay") {
+      throw new Error(`Config field "workWorkspaceMode" in ${filePath} must be "worktree_copy" or "virtual_overlay".`);
+    }
+    out.workWorkspaceMode = raw.workWorkspaceMode;
+  }
+
+  if (raw.proposalJoinMode !== undefined) {
+    if (raw.proposalJoinMode !== "auto_clean" && raw.proposalJoinMode !== "review") {
+      throw new Error(`Config field "proposalJoinMode" in ${filePath} must be "auto_clean" or "review".`);
+    }
+    out.proposalJoinMode = raw.proposalJoinMode;
   }
 
   if (raw.memoryNotices !== undefined) {
@@ -415,6 +435,14 @@ export function loadIthacaConfig(opts: {
     ignoredProjectKeys.push("foregroundWriteMode");
   }
 
+  let workWorkspaceMode = globalCfg.workWorkspaceMode ?? "worktree_copy";
+  if (projectCfg.workWorkspaceMode === "virtual_overlay") workWorkspaceMode = "virtual_overlay";
+  else if (projectCfg.workWorkspaceMode && workWorkspaceMode === "virtual_overlay") ignoredProjectKeys.push("workWorkspaceMode");
+
+  let proposalJoinMode = globalCfg.proposalJoinMode ?? "auto_clean";
+  if (projectCfg.proposalJoinMode === "review") proposalJoinMode = "review";
+  else if (projectCfg.proposalJoinMode && proposalJoinMode === "review") ignoredProjectKeys.push("proposalJoinMode");
+
   const roleModels: Partial<Record<BranchRole, ModelRef>> = {};
   for (const source of [globalCfg.roleModels, projectCfg.roleModels]) {
     if (!source) continue;
@@ -451,6 +479,7 @@ export function loadIthacaConfig(opts: {
   const defaultCapabilities: Capability[] = [
     { kind: "fs.read", roots: ["."], deny: mergedDeny },
     { kind: "fs.write", roots: ["."], mode: "stage_patch" },
+    { kind: "exec.bash", network: true },
     { kind: "branch.fork", allowedRoles: ["work"], maxDepth: Math.max(1, budgetLimit.maxDepth - 1) },
     { kind: "commit.workspace", roots: ["."] },
     { kind: "commit.memory", scopes: ["personal", "project", "working"], autoApprove: false },
@@ -470,6 +499,8 @@ export function loadIthacaConfig(opts: {
     roleModels: Object.keys(roleModels).length > 0 ? roleModels : undefined,
     forkMode,
     foregroundWriteMode,
+    workWorkspaceMode,
+    proposalJoinMode,
     memoryNotices: globalCfg.memoryNotices ?? true,
     autoCompactBackground: projectCfg.autoCompactBackground ?? globalCfg.autoCompactBackground ?? true,
     autoDistillBackground: projectCfg.autoDistillBackground ?? globalCfg.autoDistillBackground ?? false,
@@ -502,6 +533,8 @@ export const STARTER_CONFIG: IthacaUserConfig = {
   name: "Ithaca",
   forkMode: "model_assisted",
   foregroundWriteMode: "fork_only",
+  workWorkspaceMode: "worktree_copy",
+  proposalJoinMode: "auto_clean",
   memoryNotices: true,
   autoCompactBackground: true,
   compaction: {

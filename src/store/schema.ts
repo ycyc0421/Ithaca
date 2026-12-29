@@ -1,6 +1,11 @@
 export const SCHEMA_VERSION = 1;
 
 // Shared by fresh databases and the in-place upgrade of existing v1 stores.
+export const WORKTREE_COLUMNS = {
+  worktree_owner: "TEXT",
+  worktree_manifest_json: "TEXT CHECK (worktree_manifest_json IS NULL OR json_valid(worktree_manifest_json))",
+};
+
 export const MEMORY_COLUMNS = {
   memory_tier: "TEXT NOT NULL DEFAULT 'explicit' CHECK (memory_tier IN ('explicit', 'auto_fact') AND (memory_tier = 'explicit' OR pinned = 0))",
   canonical_key: "TEXT",
@@ -84,6 +89,8 @@ CREATE TABLE IF NOT EXISTS branches (
   workspace_mode TEXT NOT NULL DEFAULT 'virtual_overlay'
     CHECK (workspace_mode IN ('virtual_overlay', 'worktree_copy', 'direct')),
   workspace_ref TEXT,
+  worktree_owner ${WORKTREE_COLUMNS.worktree_owner},
+  worktree_manifest_json ${WORKTREE_COLUMNS.worktree_manifest_json},
   overlay_json TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(overlay_json)),
   secrecy_ceiling_json TEXT NOT NULL CHECK (json_valid(secrecy_ceiling_json)),
   taint_json TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(taint_json)),

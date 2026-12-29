@@ -10,7 +10,7 @@ import type {
   WorkspaceMode,
 } from "../contracts/types.ts";
 import { matchesAudience } from "./audience.ts";
-import { allowsCommand, allowsPath, intersectCapability } from "./capabilities.ts";
+import { allowsCommand, allowsPath, intersectCapability, WORKSPACE_WRITE_DENY } from "./capabilities.ts";
 
 const kernelTools: Partial<Record<BranchRole, string[]>> = {
   distill: ["emit_digest", "inspect_artifact", "card_propose"],
@@ -51,9 +51,14 @@ export class DefaultPolicyEngine implements PolicyEngine {
         if (!allowedForRole) continue;
       }
       if (grant.kind === "exec.bash" && revokedScopes.includes("cap:bash")) continue;
+      if (grant.kind === "commit.memory" && revokedScopes.includes("cap:commit.memory")) continue;
       for (const request of requested ?? [grant]) {
         if (request.kind !== grant.kind) continue;
         const intersection = intersectCapability(grant, request, workspaceMode, revokedPaths, decrementForkDepth);
+        if (intersection?.kind === "commit.memory") {
+          intersection.scopes = intersection.scopes.filter(scope => !revokedScopes.includes(scope));
+          if (!intersection.scopes.length) continue;
+        }
         if (intersection) result.push(intersection);
       }
     }
@@ -124,6 +129,7 @@ export class DefaultPolicyEngine implements PolicyEngine {
       case "write":
       case "edit": {
         const deny = [
+          ...WORKSPACE_WRITE_DENY,
           ...[...identity.defaultCapabilities, ...branch.capabilities]
             .flatMap(cap => cap.kind === "fs.read" ? cap.deny ?? [] : []),
           ...revokedPaths,

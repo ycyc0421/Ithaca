@@ -3,7 +3,7 @@ import { join, resolve } from "node:path";
 import { DatabaseSync, type SQLOutputValue, type StatementSync } from "node:sqlite";
 import { threadId } from "node:worker_threads";
 import { forbiddenMemoryDomain, sharesAutoFactTopic } from "../policy/auto-memory.ts";
-import { createWorkspaceView } from "../workspace/index.ts";
+import { createWorkspaceView, removeResolvedPatches } from "../workspace/index.ts";
 import { canonicalJson, estimateTokens, newId, requestFingerprint, sha256Hex } from "../contracts/ids.ts";
 import {
   AnchorBoundaryError,
@@ -38,6 +38,7 @@ import type {
   BranchRecord,
   BranchRunStatus,
   BudgetUsage,
+  Capability,
   CarryEventPayload,
   CheckpointEventPayload,
   EventPayload,
@@ -58,8 +59,9 @@ import type {
   SurfaceRecord,
   ToolInvocationRecord,
   WorkspaceOverlayMap,
+  WorktreeManifest,
 } from "../contracts/types.ts";
-import { buildInitPragmas, MEMORY_COLUMNS, SCHEMA_DDL, SCHEMA_VERSION } from "./schema.ts";
+import { buildInitPragmas, MEMORY_COLUMNS, SCHEMA_DDL, SCHEMA_VERSION, WORKTREE_COLUMNS } from "./schema.ts";
 
 type StoreOptions = { blobDir?: string; durability?: "normal" | "full" };
 type Binding = string | number | boolean | null | undefined;
@@ -70,6 +72,7 @@ type PatchResult = ReturnType<PatchApplicator["applyPatch"]>;
 // Stored once on the first applying patch. Each patch's immutable draft holds
 // its base and target hashes. The original selections preserve edits and IFC.
 interface JoinIntent {
+  automatic?: boolean;
   requestId: string;
   fingerprint: string;
   receiptId: string;
@@ -85,22 +88,6 @@ type StoredItem = ProposalItem & { joinIntent?: JoinIntent };
 
 function pendingJoin(proposal: ProposalRecord) {
   return (proposal.items as StoredItem[]).find(item => item.joinIntent)?.joinIntent;
-}
-
-function removeResolvedPatches(overlay: WorkspaceOverlayMap, patches: ProposalPatchDraft[]) {
-  let changed = false;
-  for (const patch of patches) {
-    const entry = overlay[patch.relativePath];
-    if (
-      entry && entry.baseSha256 === patch.baseSha256 &&
-      entry.stagedArtifactId === patch.stagedArtifactId && entry.stagedSha256 === patch.targetSha256 &&
-      entry.deleted === (patch.operation === "delete")
-    ) {
-      delete overlay[patch.relativePath];
-      changed = true;
-    }
-  }
-  return changed;
 }
 
 // SQLite has no lease expiry column. Record the local process and a unique
@@ -229,6 +216,7 @@ export class SqliteIthacaStore implements IthacaStore {
   private readonly blobDir?: string;
   private readonly owner = newOwner();
   private refLookup?: StatementSync;
+  private readonly branchColumns: string;
 
   constructor(dbPath: string, opts: StoreOptions = {}) {
     this.db = new DatabaseSync(dbPath);
@@ -236,22 +224,30 @@ export class SqliteIthacaStore implements IthacaStore {
     try {
       this.db.exec(buildInitPragmas(opts.durability));
       this.withImmediateTx(() => {
+        if (this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_meta'").get()) {
+          const version = this.db.prepare("SELECT value FROM schema_meta WHERE key = 'version'").get();
+          if (version && version.value !== String(SCHEMA_VERSION)) {
+            throw new IthacaError("SCHEMA_VERSION", `Unsupported schema version ${version.value}`);
+          }
+        }
         // Add columns before creating the partial index that references them.
-        const columns = this.db.prepare("PRAGMA table_info(memory_cards)").all();
-        if (columns.length) {
-          for (const [name, definition] of Object.entries(MEMORY_COLUMNS)) {
+        for (const [table, additions] of Object.entries({ memory_cards: MEMORY_COLUMNS, branches: WORKTREE_COLUMNS })) {
+          const columns = this.db.prepare(`PRAGMA table_info(${table})`).all();
+          if (!columns.length) continue;
+          for (const [name, definition] of Object.entries(additions)) {
             if (!columns.some(column => column.name === name)) {
-              this.db.exec(`ALTER TABLE memory_cards ADD COLUMN ${name} ${definition}`);
+              this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${definition}`);
             }
           }
         }
         this.db.exec(SCHEMA_DDL);
         this.run("INSERT OR IGNORE INTO schema_meta(key, value) VALUES ('version', ?)", String(SCHEMA_VERSION));
-        const version = this.db.prepare("SELECT value FROM schema_meta WHERE key = 'version'").get();
-        if (version?.value !== String(SCHEMA_VERSION)) {
-          throw new IthacaError("SCHEMA_VERSION", `Unsupported schema version ${version?.value}`);
-        }
       });
+      // Keep large manifests out of normal branch reads, projections and inspection.
+      this.branchColumns = this.db.prepare("PRAGMA table_info(branches)").all()
+        .map(column => String(column.name))
+        .filter(name => !Object.hasOwn(WORKTREE_COLUMNS, name))
+        .map(name => '"' + name.replaceAll('"', '""') + '"').join(", ");
       localOwners.add(this.owner);
     } catch (error) {
       this.db.close();
@@ -302,7 +298,7 @@ export class SqliteIthacaStore implements IthacaStore {
   }
 
   private find<K extends Table>(table: K, id: string): Tables[K] | null {
-    const row = this.db.prepare(`SELECT * FROM ${table} WHERE id = ?`).get(id);
+    const row = this.db.prepare(`SELECT ${table === "branches" ? this.branchColumns : "*"} FROM ${table} WHERE id = ?`).get(id);
     return row ? decode<Tables[K]>(row) : null;
   }
 
@@ -314,7 +310,7 @@ export class SqliteIthacaStore implements IthacaStore {
 
   private rows<K extends Table>(table: K, where: string, ...args: Binding[]): Tables[K][] {
     return this.db
-      .prepare(`SELECT * FROM ${table} WHERE ${where}`)
+      .prepare(`SELECT ${table === "branches" ? this.branchColumns : "*"} FROM ${table} WHERE ${where}`)
       .all(...args.map(bind))
       .map(decode<Tables[K]>);
   }
@@ -398,7 +394,7 @@ export class SqliteIthacaStore implements IthacaStore {
     });
   }
 
-  updateIdentityConfig(id: string, config: IdentityConfig) {
+  updateIdentityConfig(id: string, config: IdentityConfig, capabilities?: Capability[]) {
     return this.withImmediateTx(() => {
       this.run(
         "UPDATE identities SET config_json = ?, updated_at = ? WHERE id = ?",
@@ -406,6 +402,14 @@ export class SqliteIthacaStore implements IthacaStore {
         Date.now(),
         id,
       );
+      if (capabilities) {
+        const json = JSON.stringify(capabilities);
+        this.run("UPDATE identities SET default_capabilities_json = ? WHERE id = ?", json, id);
+        this.run(`UPDATE branches SET capabilities_json = ?, updated_at = ?
+          WHERE identity_id = ? AND role = 'main' AND id IN (
+            SELECT foreground_branch_id FROM surfaces WHERE identity_id = ? AND audience_kind = 'private'
+          ) AND capabilities_json <> ?`, json, Date.now(), id, id, json);
+      }
       return this.require("identities", id);
     });
   }
@@ -540,6 +544,9 @@ export class SqliteIthacaStore implements IthacaStore {
         Date.now(),
         branchId,
       );
+      if (current.workspaceMode === "worktree_copy") {
+        this.run("UPDATE branches SET worktree_owner = ? WHERE id = ? AND worktree_owner IS NOT NULL", this.owner, branchId);
+      }
       const branch = this.require("branches", branchId);
       return { branch, runId, executionGeneration: branch.executionGeneration };
     });
@@ -558,6 +565,30 @@ export class SqliteIthacaStore implements IthacaStore {
       );
       return this.require("branches", branchId);
     });
+  }
+
+  saveWorktreeManifest(branchId: string, manifest: WorktreeManifest) {
+    const result = this.db.prepare(`UPDATE branches SET worktree_manifest_json = ?, overlay_json = '{}'
+      WHERE id = ? AND worktree_owner = ? AND lifecycle_status = 'active'`)
+      .run(JSON.stringify(manifest), branchId, this.owner);
+    if (!result.changes) throw new RequestConflictError("Worktree is no longer active");
+  }
+
+  getWorktreeManifest(branchId: string): WorktreeManifest | null {
+    const row = this.db.prepare("SELECT worktree_manifest_json FROM branches WHERE id = ?").get(branchId);
+    return row?.worktree_manifest_json ? JSON.parse(String(row.worktree_manifest_json)) : null;
+  }
+
+  listAbandonedWorktrees(identityId: string) {
+    const rows = this.db.prepare(`SELECT id, worktree_owner, lifecycle_status, run_status FROM branches
+      WHERE identity_id = ? AND worktree_owner IS NOT NULL`).all(identityId);
+    return rows.filter(row => row.lifecycle_status !== "active" || row.run_status === "interrupted" ||
+      (row.run_status !== "running" && row.run_status !== "suspended" && !ownerAlive(String(row.worktree_owner))))
+      .map(row => this.require("branches", String(row.id)));
+  }
+
+  clearWorktree(branchId: string) {
+    this.run("UPDATE branches SET worktree_owner = NULL, worktree_manifest_json = NULL WHERE id = ?", branchId);
   }
 
   updateBranchOverlay(branchId: string, overlay: WorkspaceOverlayMap) {
@@ -1025,6 +1056,9 @@ export class SqliteIthacaStore implements IthacaStore {
         headEventId: input.declassifiedStart ? null : anchor.eventId,
         activeCheckpointEventId: input.declassifiedStart ? null : anchor.checkpointEventId,
       });
+      if (input.workspaceMode === "worktree_copy" && input.workspaceRef) {
+        this.run("UPDATE branches SET worktree_owner = ? WHERE id = ?", this.owner, child.id);
+      }
       if (input.forkContext) {
         this.append({
           identityId,
@@ -1579,6 +1613,7 @@ export class SqliteIthacaStore implements IthacaStore {
         throw new RequestConflictError(`Proposal is ${proposal.status}`);
       }
       const intent: JoinIntent = {
+        automatic: options.automatic,
         requestId, fingerprint, owner, receiptId: newId("rc"), targetBranchId: targetId,
         targetWorkspaceRoot: options.workspaceKey ?? (target.workspaceRef ? resolve(target.workspaceRef) : null),
         policyVersion, selections, decisions: [],
@@ -1647,6 +1682,7 @@ export class SqliteIthacaStore implements IthacaStore {
         // Claim the lineage now. The nullable receipt FK is linked in Tx2.
         const card = this.insertCard({
           ...draft,
+          workspaceKey: draft.workspaceKey ?? (draft.scope === "project" ? options.workspaceKey : undefined),
           memoryTier: "explicit",
           canonicalKey: null,
           identityId: proposal.identityId,
@@ -1686,13 +1722,8 @@ export class SqliteIthacaStore implements IthacaStore {
 
   private inspectPatch(rootDir: string, patch: ProposalPatchDraft): PatchResult | undefined {
     const workspace = createWorkspaceView({ mode: "direct", rootDir });
-    let hash: string | null;
-    try {
-      hash = workspace.readFile(patch.relativePath).sha256;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-      hash = null;
-    }
+    const bytes = workspace.readPatchBase(patch.relativePath);
+    const hash = bytes === null ? null : sha256Hex(bytes);
     const hashes = { beforeSha256: hash, afterSha256: hash };
     if (hash === patch.targetSha256) return { ...hashes, outcome: "already_satisfied" };
     if (hash === patch.baseSha256) return undefined;
@@ -1739,7 +1770,8 @@ export class SqliteIthacaStore implements IthacaStore {
       if (result) {
         Object.assign(decision, result);
         item.errorText = result.errorText ?? null;
-        item.decision = result.outcome === "error" ? "pending" : result.outcome;
+        item.decision = result.outcome === "error" || (intent.automatic && result.outcome === "conflict")
+          ? "pending" : result.outcome;
       }
       const adopted = decision.outcome === "accepted" || decision.outcome === "already_satisfied";
       if (item.kind === "patch" && item.patchDraft && (adopted || decision.outcome === "rejected")) {
@@ -1767,7 +1799,7 @@ export class SqliteIthacaStore implements IthacaStore {
     for (const id of acceptedCardIds) {
       this.run("UPDATE memory_cards SET origin_receipt_id = ? WHERE id = ?", receiptId, id);
     }
-    if (resolved.length) this.resolveOverlay(proposal, resolved);
+    if (resolved.length) this.resolveOverlay(proposal, targetBranchId, resolved, appliedPatchPaths);
     const status = proposal.items.some(item => item.decision === "pending") ? "open" : "resolved";
     this.run(
       "UPDATE proposals SET items_json = ?, status = ? WHERE id = ?",
@@ -1821,12 +1853,13 @@ export class SqliteIthacaStore implements IthacaStore {
     };
   }
 
-  private resolveOverlay(proposal: ProposalRecord, patches: ProposalPatchDraft[]) {
+  private resolveOverlay(proposal: ProposalRecord, targetId: string, patches: ProposalPatchDraft[], appliedPaths: string[]) {
     const source = this.branchFor(proposal.identityId, proposal.branchId);
-    const branches = [source];
-    if (source.parentBranchId) branches.push(this.branchFor(proposal.identityId, source.parentBranchId));
-    for (const branch of branches) {
-      if (removeResolvedPatches(branch.overlay, patches)) {
+    for (const id of new Set([source.id, source.parentBranchId, targetId])) {
+      if (!id) continue;
+      const branch = id === source.id ? source : this.branchFor(proposal.identityId, id);
+      const inherited = id === source.id || id === source.parentBranchId;
+      if (removeResolvedPatches(branch.overlay, inherited ? patches : [], appliedPaths)) {
         this.run("UPDATE branches SET overlay_json = ?, updated_at = ? WHERE id = ?",
           JSON.stringify(branch.overlay), Date.now(), branch.id);
       }

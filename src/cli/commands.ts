@@ -6,6 +6,10 @@ import type { DefaultIthacaHarness } from "../harness/harness.ts";
 import type { BranchRecord, JoinSelectionItem, ProposalRecord } from "../contracts/types.ts";
 import { ansi, shortId } from "./theme.ts";
 
+function workerModes(harness: DefaultIthacaHarness) {
+  return `workWorkspaceMode=${harness.workWorkspaceMode} · proposalJoinMode=${harness.getProposalJoinMode()}`;
+}
+
 export interface CliSessionState {
   identityId: string;
   activeSurfaceId: string;
@@ -45,6 +49,7 @@ export const SLASH_COMMANDS: SlashCommand[] = [
   { name: "surface", description: "Switch or create an audience surface (e.g. private, group:lab)", argumentHint: "<surfaceId>" },
   { name: "revoke", description: "Live-revoke a scope or glob path (T11)", argumentHint: "<scope>" },
   { name: "cancel", description: "Cancel a background work branch", argumentHint: "<branchId>" },
+  { name: "join-mode", description: "Show or switch proposal handling", argumentHint: "[auto_clean|review]" },
   { name: "mode", description: "Switch forkMode: model_assisted | harness_driven", argumentHint: "<forkMode>" },
   { name: "model", description: "Show or switch default model (provider/modelId)", argumentHint: "[provider/modelId]" },
   { name: "config", description: "Show ~/.ithaca paths & active config (or /config init)", argumentHint: "[init]" },
@@ -246,6 +251,7 @@ export async function executeSlashCommand(
           `  Mode       : ${state.modeLabel}`,
           ...(state.paths ? [`  Home Dir   : ${state.paths.homeDir}`] : []),
           `  Workspace  : ${state.workspaceRoot}`,
+          `  Workers    : ${workerModes(harness)}`,
           `  SQLite DB  : ${state.dbPath}`,
           `  Surface    : ${surface.id} (${surface.audienceKind}) · allowed=[${surface.allowedScopes.join(", ")}]`,
           `  Foreground : ${fg ? `${fg.id} (${fg.runStatus}, headVer=${fg.headVersion})` : "none"}`,
@@ -302,7 +308,7 @@ export async function executeSlashCommand(
         return { output: ansi.yellow("Send at least one message first so there is an anchor to fork from.") };
       }
       const anchor = harness.anchor(fg.id);
-      const worker = harness.fork(anchor.id, { goal: rest, role: "work", workspaceMode: "virtual_overlay" });
+      const worker = harness.fork(anchor.id, { goal: rest, role: "work", workspaceMode: harness.workWorkspaceMode });
       void harness.launchBackgroundWork(worker.id);
       return {
         output: `${ansi.green("✓ Forked")} ${ansi.cyan(shortId(worker.id))} from ${shortId(anchor.id)} · running in background: "${rest}"`,
@@ -368,6 +374,9 @@ export async function executeSlashCommand(
         targetId = work.at(-1)!.id;
       }
       const proposal = await harness.distill(targetId);
+      if (proposal.status === "resolved") {
+        return { output: ansi.green(`Proposal ${shortId(proposal.id)} resolved`) };
+      }
       if (opts?.interactiveTui) {
         return {
           output: `${ansi.green("✓ Distilled")} ${shortId(targetId)} -> Proposal ${ansi.magenta(shortId(proposal.id))} (${proposal.items.length} item(s)). Opening review...`,
@@ -554,6 +563,12 @@ export async function executeSlashCommand(
       return { output: `${ansi.yellow("✓ Cancelled")} branch ${shortId(targetId)}` };
     }
 
+    case "join-mode": {
+      if (rest === "auto_clean" || rest === "review") harness.setProposalJoinMode(rest);
+      else if (rest) return { output: ansi.yellow("Usage: /join-mode [auto_clean|review]") };
+      return { output: `proposalJoinMode=${harness.getProposalJoinMode()}` };
+    }
+
     case "mode": {
       if (rest !== "model_assisted" && rest !== "harness_driven") {
         return {
@@ -591,7 +606,7 @@ export async function executeSlashCommand(
     case "config": {
       const paths = state.paths;
       if (!paths) {
-        return { output: ansi.gray(`SQLite DB: ${state.dbPath} (no home config attached)`) };
+        return { output: ansi.gray(`SQLite DB: ${state.dbPath} (no home config attached)\n${workerModes(harness)}`) };
       }
       if (rest === "init") {
         const res = initConfigFile(paths.configPath);
@@ -619,6 +634,7 @@ export async function executeSlashCommand(
           `  Auth Store     : ${paths.authPath} (${storedCreds.length} stored provider(s): ${storedCreds.map((c) => `${c.providerId}:${c.type}`).join(", ") || "none"})`,
           `  SQLite DB      : ${paths.dbPath}`,
           `  Blob Store     : ${paths.blobDir}`,
+          `  Workers        : ${workerModes(harness)}`,
           `  Fork Mode      : ${identity.config.forkMode} · autoCompact=${cfg?.autoCompactBackground ?? true} · autoDistill=${cfg?.autoDistillBackground ?? false}`,
           `  Role Models    : ${roleModelLines.join(", ") || "(defaultModel for all roles)"}`,
           `  Custom Provs   : ${customProviders.map(([id, p]) => `${id} -> ${p.baseUrl}`).join(", ") || "(built-in only)"}`,

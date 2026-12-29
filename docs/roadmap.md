@@ -35,8 +35,9 @@ M1 已打牢全部核心不变量与预埋字段，M2 补齐真正长期运行�
    - 后台 `work` 分支正常完工直接以最终回复 + CoW 补丁收口成待审 `Proposal`（零多余 LLM 轮次），`distill` 保留给手动与失败分支抽诊断。
    - 接入 `pi-ai` `streamSimple` 实时流式输出、`Esc` 优雅中断生成、KV Cache 命中率观测与 `/status` 上下文水位条。
    - 后续补齐：可配置自动 `split` 规则触发器（按连续工具轮数、工具输出累计体积、超时宽限窗）与多槽并发调度。
-2. **隔离工作区后端（`worktree_copy` 真实生命周期）与可控 `bash`**
-   - 为需要运行 `bash` / 测试套件的 `work` 分支自动创建与回收隔离 `git worktree`（或 `cp --reflink=auto` 目录副本），执行结束后自动提取真实 diff 回流为 `Proposal` 补丁项，安全解锁 `exec.bash`。
+2. **工作区副本与自动合入**（✅ 已完成）
+   - CLI 默认使用 `worktree_copy`，按读取权限复制文件，跳过 `.git` 与 `node_modules`，收集工具与 `bash` 产生的净变更。审核期间保留副本，提案处理完毕、分支取消或归档时回收。`bash` 使用宿主机权限，要求禁用网络时拒绝执行。
+   - `proposalJoinMode` 默认 `auto_clean`，整份提案通过预检后沿用两阶段合入与回执。冲突留给 `/review`，可用 `/join-mode review` 切换为手动审核。
 3. **崩溃核验与非文件外部副作用协议（`external_effects`）**
    - 补齐补丁落盘处于 `applying` 状态时发生崩溃的启动自动哈希对账；按需新增 `external_effects` 表支撑非幂等外部命令/API 提交的 `prepare -> revalidate -> execute -> verify` 四段式恢复。
 4. **缺页记忆与潜意识联想召回（`recall`）及失效传播**
