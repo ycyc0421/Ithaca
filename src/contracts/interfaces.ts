@@ -273,7 +273,7 @@ export interface CreateArtifactInput {
   eventId?: string | null;
   kind: ArtifactKind;
   path?: string | null;
-  content: string;
+  content: string | Uint8Array;
   secrecy: ScopeTag[];
   evidenceKind: EvidenceKind;
 }
@@ -409,6 +409,7 @@ export interface IthacaStore {
   // Artifacts (Inline <=32KB / Disk Blob >32KB)
   createArtifact(input: CreateArtifactInput): ArtifactRecord;
   getArtifact(artifactId: string): ArtifactRecord | null;
+  readArtifactBytes(artifactId: string): Buffer | null;
   readArtifactContent(artifactId: string): string | null;
 
   // Proposals & Receipts (ACID CAS + T06/T07/T12)
@@ -632,7 +633,7 @@ export interface ToolRuntimeContext {
   store: Pick<
     IthacaStore,
     "createArtifact" | "getArtifact" | "readArtifactContent" | "getMemoryCard" | "listMemoryCards" | "getAncestry"
-  >;
+  > & Partial<Pick<IthacaStore, "readArtifactBytes">>;
   signal?: AbortSignal;
   onForkRequest?: (args: {
     goal: string;

@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { ModelDriver } from "../contracts/interfaces.ts";
@@ -12,8 +12,11 @@ import {
   loadIthacaConfig,
   resolveIthacaPaths,
   type LoadedIthacaConfig,
+  type WorkWorkspaceMode,
+  type ForegroundWriteMode,
+  type ProposalJoinMode,
 } from "../config/index.ts";
-import { createHarness } from "../harness/index.ts";
+import { createHarness, type DefaultIthacaHarness, type HarnessEvent } from "../harness/index.ts";
 import { PiAiModelDriver } from "../model/index.ts";
 import { createPolicyEngine } from "../policy/index.ts";
 import { createProjector } from "../projector/index.ts";
@@ -32,6 +35,19 @@ interface CliFlags {
   dbPath?: string;
   model?: string;
   forkMode?: ForkMode;
+  task?: string;
+  taskFile?: string;
+  resultJson?: string;
+  workMode?: WorkWorkspaceMode;
+  foregroundWrite?: ForegroundWriteMode;
+  joinMode?: ProposalJoinMode;
+}
+
+function option<const T extends string>(flag: string, value: string | undefined, allowed?: readonly T[]): T {
+  if (!value || (allowed && !allowed.includes(value as T))) {
+    throw new Error("Expected " + (allowed?.join(" | ") ?? "a value") + " for " + flag);
+  }
+  return value as T;
 }
 
 function parseArgs(argv: string[]): CliFlags {
@@ -50,6 +66,12 @@ function parseArgs(argv: string[]): CliFlags {
     else if (arg === "--workspace" && argv[i + 1]) flags.workspace = resolve(argv[++i]!);
     else if (arg === "--db" && argv[i + 1]) flags.dbPath = argv[++i]!;
     else if (arg === "--model" && argv[i + 1]) flags.model = argv[++i]!;
+    else if (arg === "--task") flags.task = option(arg, argv[++i]);
+    else if (arg === "--task-file") flags.taskFile = option(arg, argv[++i]);
+    else if (arg === "--result-json") flags.resultJson = option(arg, argv[++i]);
+    else if (arg === "--work-mode") flags.workMode = option(arg, argv[++i], ["worktree_copy", "virtual_overlay", "direct"]);
+    else if (arg === "--foreground-write") flags.foregroundWrite = option(arg, argv[++i], ["fork_only", "auto_fold"]);
+    else if (arg === "--join-mode") flags.joinMode = option(arg, argv[++i], ["auto_clean", "review"]);
     else if (arg === "--fork-mode" && (argv[i + 1] === "model_assisted" || argv[i + 1] === "harness_driven")) {
       flags.forkMode = argv[++i] as ForkMode;
     } else if (arg === "--help" || arg === "-h") {
@@ -72,12 +94,20 @@ function parseArgs(argv: string[]): CliFlags {
           "  --workspace <dir>         Workspace root directory (default: cwd)",
           "  --db <file>               Override SQLite database path",
           "  --model <provider/id>     Explicit model, e.g. openai/gpt-4o or anthropic/claude-sonnet-4-5",
+          "  --task <text>             Run one message and wait for background work",
+          "  --task-file <path>        Read one complete UTF-8 task from a file",
+          "  --result-json <path>      Write task usage and activity to JSON",
+          "  --work-mode <mode>        worktree_copy | virtual_overlay | direct",
+          "  --foreground-write <mode> fork_only | auto_fold",
+          "  --join-mode <mode>        auto_clean | review",
           "  --fork-mode <mode>        model_assisted (default) | harness_driven",
         ].join("\n"),
       );
       process.exit(0);
     }
   }
+  if (flags.task && flags.taskFile) throw new Error("Choose either --task or --task-file");
+  if (flags.resultJson && !flags.task && !flags.taskFile) throw new Error("--result-json requires a task");
   return flags;
 }
 
@@ -91,7 +121,7 @@ async function resolveModelSetup(
   modeLabel: string;
   fallbackRoot?: string;
   availableModels: Array<{ provider: string; modelId: string }>;
-}> {
+} | null> {
   if (flags.demo) {
     return {
       driver: createDemoModelDriver(loadedConfig.paths.workspaceRoot),
@@ -143,6 +173,7 @@ async function resolveModelSetup(
     } catch {
       authCheck = undefined;
     }
+    if (!authCheck && flags.model && (flags.task || flags.taskFile)) return null;
     if (!knownModel || !authCheck) {
       // If user explicitly passed --model on CLI, honor it so PiAiModelDriver gives the exact error if misconfigured;
       // if it only came from config without credentials yet, fall back to any configured provider or DEMO.
@@ -155,6 +186,7 @@ async function resolveModelSetup(
   }
 
   if (!defaultModel) {
+    if (flags.task || flags.taskFile) return null;
     const fallbackRoot = mkdtempSync(join(tmpdir(), "ithaca-demo-"));
     process.once("exit", () => rmSync(fallbackRoot, { recursive: true, force: true }));
     return {
@@ -172,6 +204,85 @@ async function resolveModelSetup(
     modeLabel: `LIVE (${defaultModel.provider}/${defaultModel.modelId})`,
     availableModels: configured,
   };
+}
+
+async function runTask(
+  harness: DefaultIthacaHarness,
+  state: CliSessionState & { config: LoadedIthacaConfig },
+  model: ModelRef,
+  text: string,
+  resultPath?: string,
+) {
+  const started = Date.now();
+  const calls: Extract<HarnessEvent, { type: "model_usage" }>[] = [];
+  const activity = {
+    forks: 0, splits: 0, compactions: 0, proposalsCreated: 0, receiptsApplied: 0, openProposals: 0,
+    branchErrors: [] as { branchId: string; message: string }[],
+  };
+  let answer = "";
+  const receipts: string[] = [];
+  const unsubscribe = harness.onEvent(event => {
+    switch (event.type) {
+      case "model_usage": calls.push(event); break;
+      case "branch_forked": activity.forks++; break;
+      case "foreground_split": activity.splits++; break;
+      case "compaction_started": activity.compactions++; break;
+      case "proposal_created": activity.proposalsCreated++; break;
+      case "branch_error": activity.branchErrors.push({ branchId: event.branchId, message: event.message }); break;
+      case "assistant_message":
+        if (event.isForeground) answer = event.text;
+        break;
+      case "receipt_applied":
+        activity.receiptsApplied++;
+        receipts.push("Receipt " + event.receiptId + " applied (" + event.acceptedCount + " accepted)");
+        break;
+    }
+  });
+  let error: string | undefined;
+  let completed = false;
+  try {
+    harness.recover();
+    const turn = await harness.submitUserMessage({ surfaceId: state.activeSurfaceId, text });
+    completed = turn.assistantEvent !== null;
+  } catch (cause) {
+    error = cause instanceof Error ? cause.message : String(cause);
+  } finally {
+    await harness.waitForBackgroundWork();
+    unsubscribe();
+  }
+  activity.openProposals = harness.store.listProposals(state.identityId, {
+    surfaceId: state.activeSurfaceId, status: "open",
+  }).length;
+  const usage = {
+    inputUncachedTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, totalInputTokens: 0,
+    outputTokens: 0, costUsd: null as number | null, modelCalls: calls.length,
+  };
+  for (const call of calls) {
+    usage.inputUncachedTokens += call.inputTokens;
+    usage.cacheReadTokens += call.cacheReadTokens;
+    usage.cacheWriteTokens += call.cacheWriteTokens;
+    usage.outputTokens += call.outputTokens;
+    if (call.costUsd != null) usage.costUsd = (usage.costUsd ?? 0) + call.costUsd;
+  }
+  usage.totalInputTokens = usage.inputUncachedTokens + usage.cacheReadTokens + usage.cacheWriteTokens;
+  const firstBranchError = activity.branchErrors[0];
+  const effectiveError = error ?? (firstBranchError ? `${firstBranchError.branchId}: ${firstBranchError.message}` : undefined);
+  const ok = effectiveError === undefined && (completed || activity.receiptsApplied > 0);
+  if (answer) console.log(answer);
+  for (const receipt of receipts) console.log(receipt);
+  for (const failure of activity.branchErrors) console.error(failure.branchId, failure.message);
+  if (resultPath) {
+    const result = {
+      ok, error: effectiveError, model: model.provider + "/" + model.modelId, workspaceRoot: state.workspaceRoot,
+      workWorkspaceMode: harness.workWorkspaceMode, foregroundWriteMode: state.config.foregroundWriteMode,
+      proposalJoinMode: harness.getProposalJoinMode(), durationMs: Date.now() - started, usage, activity, calls,
+    };
+    writeFileSync(resultPath, JSON.stringify(result, null, 2) + "\n");
+  }
+  if (!ok) {
+    console.error(effectiveError ?? "Task ended without a completed response");
+    process.exitCode = 1;
+  }
 }
 
 async function main(): Promise<void> {
@@ -199,13 +310,20 @@ async function main(): Promise<void> {
     cliModel: flags.model,
     cliForkMode: flags.forkMode,
   });
+  const task = flags.taskFile ? readFileSync(flags.taskFile, "utf8") : flags.task;
+  if (task !== undefined && !task.trim()) throw new Error("Task cannot be empty");
+  if (flags.foregroundWrite) loadedConfig.foregroundWriteMode = flags.foregroundWrite;
+  if (flags.workMode) loadedConfig.workWorkspaceMode = flags.workMode;
+  if (flags.joinMode) loadedConfig.proposalJoinMode = flags.joinMode;
   const authStore = new FileCredentialStore(paths.authPath);
 
-  const { driver, defaultModel, modeLabel, availableModels, fallbackRoot } = await resolveModelSetup(
-    flags,
-    loadedConfig,
-    authStore,
-  );
+  const setup = await resolveModelSetup(flags, loadedConfig, authStore);
+  if (!setup) {
+    console.error("No live model credentials configured for --task/--task-file; pass --demo to test offline");
+    process.exitCode = 2;
+    return;
+  }
+  const { driver, defaultModel, modeLabel, availableModels, fallbackRoot } = setup;
   if (fallbackRoot) {
     // Keep /auth and /config pointed at the user's home, but isolate all demo data and tools.
     paths.workspaceRoot = fallbackRoot;
@@ -263,14 +381,14 @@ async function main(): Promise<void> {
     tools,
     model: driver,
     runBudgetLimit: loadedConfig.budgetLimit,
-    workWorkspaceMode: flags.demo || fallbackRoot ? "virtual_overlay" : loadedConfig.workWorkspaceMode,
-    proposalJoinMode: flags.demo || fallbackRoot ? "review" : loadedConfig.proposalJoinMode,
+    workWorkspaceMode: (flags.demo || fallbackRoot) && !flags.workMode ? "virtual_overlay" : loadedConfig.workWorkspaceMode,
+    proposalJoinMode: (flags.demo || fallbackRoot) && !flags.joinMode ? "review" : loadedConfig.proposalJoinMode,
     autoProposeBackground: true,
     autoDistillBackground: loadedConfig.autoDistillBackground,
     autoCompactBackground: loadedConfig.autoCompactBackground,
   });
 
-  const state: CliSessionState = {
+  const state = {
     identityId: identity.id,
     activeSurfaceId,
     workspaceRoot: paths.workspaceRoot,
@@ -281,6 +399,15 @@ async function main(): Promise<void> {
     authStore,
     availableModels,
   };
+
+  if (task !== undefined) {
+    try {
+      await runTask(harness, state, defaultModel, task, flags.resultJson);
+    } finally {
+      store.close();
+    }
+    return;
+  }
 
   const useTui = !flags.plain && process.stdin.isTTY && process.stdout.isTTY;
   if (useTui) {

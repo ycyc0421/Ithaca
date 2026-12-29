@@ -1,5 +1,6 @@
+import { isUtf8 } from "node:buffer";
 import {
-  accessSync, closeSync, constants, fsyncSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync,
+  accessSync, closeSync, constants, fchmodSync, fsyncSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync,
   realpathSync, renameSync, statSync, unlinkSync, writeFileSync,
 } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
@@ -18,7 +19,7 @@ export interface WorkspaceOptions {
   mode: WorkspaceMode;
   rootDir: string;
   overlay?: WorkspaceOverlayMap;
-  artifactStore?: Pick<IthacaStore, "createArtifact" | "readArtifactContent">;
+  artifactStore?: Pick<IthacaStore, "createArtifact" | "readArtifactContent"> & Partial<Pick<IthacaStore, "readArtifactBytes">>;
   identityId?: string;
   branchId?: string;
   secrecy?: ScopeTag[];
@@ -36,21 +37,22 @@ function readDisk(path: string): Buffer | null {
   }
 }
 
-function diskHash(path: string): string | null {
-  const bytes = readDisk(path);
-  return bytes === null ? null : sha256Hex(bytes);
-}
-
-function atomicWrite(path: string, content: string, canReplace?: () => boolean): boolean {
+function atomicWrite(path: string, content: string | Buffer, canReplace?: () => boolean, executable?: boolean): boolean {
   const dir = dirname(path);
   mkdirSync(dir, { recursive: true });
   const temp = join(dir, `.ithaca.tmp.${newId("id")}`);
   const mode = lstatSync(path, { throwIfNoEntry: false })?.mode;
-  const fd = openSync(temp, "wx", mode);
+  const fd = openSync(temp, "wx", 0o600);
   let renamed = false;
   try {
     try {
       writeFileSync(fd, content);
+      let permissions = mode === undefined ? 0o666 & ~process.umask() : mode & 0o777;
+      if (executable === true && !(permissions & 0o111)) {
+        permissions |= ((permissions & 0o444) >> 2) || 0o100;
+      }
+      if (executable === false) permissions &= ~0o111;
+      fchmodSync(fd, permissions);
       fsyncSync(fd);
     } finally {
       closeSync(fd);
@@ -143,7 +145,7 @@ function isLikelyBinary(bytes: Buffer): boolean {
   for (let i = 0; i < checkLen; i++) {
     if (bytes[i] === 0) return true;
   }
-  return false;
+  return !isUtf8(bytes);
 }
 
 export function removeResolvedPatches(
@@ -245,6 +247,17 @@ export class VirtualOverlayWorkspace implements WorkspaceView {
     return readDisk(path);
   }
 
+  inspectPatch(patch: ProposalPatchDraft) {
+    const bytes = this.readPatchBase(patch.relativePath);
+    const hash = bytes === null ? null : sha256Hex(bytes);
+    const executable = bytes !== null && (lstatSync(join(this.rootDir, patch.relativePath)).mode & 0o111) !== 0;
+    const satisfied = hash === patch.targetSha256 &&
+      (hash === null || patch.executable === undefined || executable === patch.executable);
+    const baseline = hash === patch.baseSha256 &&
+      (hash === null || patch.baseExecutable === undefined || executable === patch.baseExecutable);
+    return { hash, satisfied, conflict: !satisfied && !baseline };
+  }
+
   private save(rel: string, content: string): string {
     const { artifactStore, identityId, branchId, secrecy } = this.options;
     if (artifactStore) {
@@ -274,9 +287,11 @@ export class VirtualOverlayWorkspace implements WorkspaceView {
   }
 
   private baseline(rel: string, bytes: Buffer | null): OverlayEntry {
+    const binary = bytes !== null && isLikelyBinary(bytes);
     return {
       baseSha256: bytes === null ? null : sha256Hex(bytes),
-      baseArtifactId: bytes === null ? null : this.save(rel, bytes.toString("utf8")),
+      baseArtifactId: bytes === null || binary ? null : this.save(rel, bytes.toString("utf8")),
+      ...(binary ? { binary: true } : {}),
       stagedArtifactId: null, stagedSha256: null, deleted: false,
     };
   }
@@ -600,7 +615,7 @@ export class VirtualOverlayWorkspace implements WorkspaceView {
 
       const entry = virtual ? this.overlay[rel] : undefined;
       if (entry) {
-        if (entry.deleted) continue;
+        if (entry.deleted || entry.binary) continue;
         const id = entry.stagedArtifactId ?? entry.baseArtifactId;
         const hash = entry.stagedArtifactId !== null ? entry.stagedSha256 : entry.baseSha256;
         if (id && hash) {
@@ -661,6 +676,18 @@ export class VirtualOverlayWorkspace implements WorkspaceView {
     if (entry?.deleted) {
       throw Object.assign(new Error(`ENOENT: no such file, '${rel}'`), { code: "ENOENT" });
     }
+    if (entry?.binary && entry.stagedArtifactId !== null) {
+      const sha256 = entry.stagedSha256;
+      if (sha256 === null) throw new Error(`Missing workspace hash for ${rel}`);
+      const raw = this.options.artifactStore?.readArtifactBytes?.(entry.stagedArtifactId);
+      if (!raw || sha256Hex(raw) !== sha256) throw new Error(`Artifact hash mismatch: ${entry.stagedArtifactId}`);
+      return {
+        content: `[binary file: ${raw.length} bytes, sha256 ${sha256}]`,
+        sha256,
+        byteLength: raw.length,
+        fromOverlay: true,
+      };
+    }
     const id = entry?.stagedArtifactId ?? entry?.baseArtifactId;
     if (entry && id) {
       const staged = entry.stagedArtifactId !== null;
@@ -685,7 +712,7 @@ export class VirtualOverlayWorkspace implements WorkspaceView {
     }
     const base = this.overlay[rel] ?? this.baseline(rel, readDisk(path));
     const entry = {
-      ...base, stagedArtifactId: this.save(rel, content),
+      ...base, binary: false, stagedArtifactId: this.save(rel, content),
       stagedSha256: sha256Hex(content), deleted: false,
     };
     const patchDraft = this.draft(rel, entry, content);
@@ -706,23 +733,27 @@ export class VirtualOverlayWorkspace implements WorkspaceView {
 
   private draft(rel: string, entry: OverlayEntry, content?: string): ProposalPatchDraft {
     const { baseSha256, baseArtifactId, stagedArtifactId, stagedSha256, deleted } = entry;
-    const base = baseArtifactId ? this.load(baseArtifactId, baseSha256) : null;
-    const target = deleted || !stagedArtifactId ? null : content ?? this.load(stagedArtifactId, stagedSha256);
+    const base = !entry.binary && baseArtifactId ? this.load(baseArtifactId, baseSha256) : null;
+    const target = deleted || entry.binary || !stagedArtifactId ? null : content ?? this.load(stagedArtifactId, stagedSha256);
     const operation = deleted ? "delete" : baseSha256 === null ? "create" : "modify";
     return {
       relativePath: rel, operation, baseSha256,
+      binary: entry.binary, executable: entry.executable, baseExecutable: entry.baseExecutable,
       targetSha256: deleted ? null : stagedSha256,
       stagedArtifactId: deleted ? null : stagedArtifactId,
-      diffPreview: baseSha256 && base === null
-        ? `${operation} ${rel} (baseline ${baseSha256})`
-        : diffPreview(rel, base, target),
+      diffPreview: entry.binary
+        ? `binary ${operation} ${rel}`
+        : baseSha256 && base === null
+          ? `${operation} ${rel} (baseline ${baseSha256})`
+          : diffPreview(rel, base, target),
     };
   }
 
   buildPendingPatchDrafts(): ProposalPatchDraft[] {
     const patches: ProposalPatchDraft[] = [];
     for (const [rel, entry] of Object.entries(this.overlay)) {
-      if (!entry.deleted && (!entry.stagedArtifactId || entry.stagedSha256 === entry.baseSha256)) continue;
+      const sameMode = entry.executable === undefined || entry.executable === entry.baseExecutable;
+      if (!entry.deleted && (!entry.stagedArtifactId || (sameMode && entry.stagedSha256 === entry.baseSha256))) continue;
       patches.push(this.draft(rel, entry));
     }
     return patches;
@@ -732,41 +763,45 @@ export class VirtualOverlayWorkspace implements WorkspaceView {
     const { path } = this.writeTarget(patch.relativePath, false);
     let beforeSha256: string | null = null;
     const target = patch.operation === "delete" ? null : patch.targetSha256;
-    const unchanged = (hash: string | null): ReturnType<WorkspaceView["applyPatchToDisk"]> => {
-      if (hash === target) return { outcome: "already_satisfied", beforeSha256: hash, afterSha256: hash };
-      return {
-        outcome: "conflict", beforeSha256: hash, afterSha256: hash,
-        errorText: "File changed on disk since baseline",
-      };
-    };
+    const unchanged = ({ hash, satisfied }: ReturnType<VirtualOverlayWorkspace["inspectPatch"]>) => ({
+      outcome: satisfied ? "already_satisfied" as const : "conflict" as const,
+      beforeSha256: hash, afterSha256: hash,
+      ...(!satisfied && { errorText: "File changed on disk since baseline" }),
+    });
     try {
-      beforeSha256 = diskHash(path);
-      let candidate: string | null = null;
+      let current = this.inspectPatch(patch);
+      beforeSha256 = current.hash;
+      let candidate: string | Buffer | null = null;
       if (patch.operation !== "delete") {
         if (!patch.stagedArtifactId) throw new Error("Missing staged artifact ID");
-        candidate = this.load(patch.stagedArtifactId, target);
+        const store = this.options.artifactStore;
+        if (store?.readArtifactBytes) {
+          candidate = store.readArtifactBytes(patch.stagedArtifactId);
+          if (!candidate || sha256Hex(candidate) !== target) throw new Error("Invalid staged artifact");
+        } else {
+          candidate = this.load(patch.stagedArtifactId, target);
+        }
         if (this.resolvePath(patch.relativePath, false).path !== path) {
           throw new PolicyDeniedError("Workspace path changed during patch");
         }
       }
-      if (beforeSha256 === target || beforeSha256 !== patch.baseSha256) return unchanged(beforeSha256);
+      if (current.satisfied || current.conflict) return unchanged(current);
 
       if (candidate === null) {
         unlinkSync(path);
       } else {
         // Recheck after artifact I/O and fsync, before replacing the original inode.
-        let current = beforeSha256;
         const replaced = atomicWrite(path, candidate, () => {
           if (this.resolvePath(patch.relativePath, false).path !== path) {
             throw new PolicyDeniedError("Workspace path changed during patch");
           }
-          current = diskHash(path);
-          return current === beforeSha256;
-        });
+          current = this.inspectPatch(patch);
+          return !current.conflict && !current.satisfied;
+        }, patch.executable);
         if (!replaced) return unchanged(current);
       }
-      const afterSha256 = diskHash(path);
-      if (afterSha256 !== target) {
+      const { hash: afterSha256, satisfied } = this.inspectPatch(patch);
+      if (!satisfied) {
         return { outcome: "error", beforeSha256, afterSha256, errorText: "Patch verification failed" };
       }
       return { outcome: "accepted", beforeSha256, afterSha256 };

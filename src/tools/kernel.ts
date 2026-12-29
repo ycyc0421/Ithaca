@@ -1,3 +1,4 @@
+import { isUtf8 } from "node:buffer";
 import type { JsonObject } from "@earendil-works/pi-ai";
 import type { ToolRuntimeContext } from "../contracts/interfaces.ts";
 import { matchesAudience } from "../policy/audience.ts";
@@ -18,7 +19,16 @@ const inspectArtifact = defineTool<{ artifactId: string; offset?: number; limit?
   if (!artifact || !visible(ctx, artifact.identityId, artifact.secrecy)) {
     throw new Error(`Artifact unavailable: ${artifactId}`);
   }
-  const text = ctx.store.readArtifactContent(artifactId);
+  const bytes = ctx.store.readArtifactBytes ? ctx.store.readArtifactBytes(artifactId) : null;
+  if (bytes !== null && (bytes.includes(0) || !isUtf8(bytes))) {
+    return {
+      text: `[binary artifact: ${bytes.length} bytes, sha256 ${artifact.sha256}]`,
+      isError: false,
+      artifactRefs: [artifactId],
+      taintAdded: artifact.secrecy,
+    };
+  }
+  const text = bytes !== null ? bytes.toString("utf8") : ctx.store.readArtifactContent(artifactId);
   if (text === null) throw new Error(`Artifact not found: ${artifactId}`);
   const sliced = sliceLines(text, offset, limit);
   const maxBytes = ctx.identity.config.inlineReadMaxBytes ?? 4096;

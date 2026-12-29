@@ -155,6 +155,7 @@ export function materializeWorktree(options: WorktreeOptions & {
   const readable = (rel: string) => allowsPath(rel, roots, deny);
   const hashes: Record<string, string> = Object.create(null);
   const binary = new Set<string>();
+  const executable = new Set<string>();
   const inheritedArtifacts: Record<string, string> = Object.create(null);
   // A nested worker inherits the original project's hashes, including files
   // already deleted by the parent and creations with no original baseline.
@@ -162,6 +163,7 @@ export function materializeWorktree(options: WorktreeOptions & {
     for (const [rel, hash] of Object.entries(parentManifest.hashes)) {
       if (readable(rel)) hashes[rel] = hash;
     }
+    for (const rel of parentManifest.executable ?? []) if (readable(rel)) executable.add(rel);
     for (const rel of parentManifest.binary) if (readable(rel)) binary.add(rel);
   }
 
@@ -175,7 +177,9 @@ export function materializeWorktree(options: WorktreeOptions & {
     }
     const bytes = readCopyFile(path);
     if (!bytes) continue;
+    const mode = statSync(path).mode & 0o777;
     if (!parentManifest) {
+      if (mode & 0o111) executable.add(rel);
       hashes[rel] = sha256Hex(bytes);
       if (!textFile(bytes)) binary.add(rel);
     }
@@ -184,7 +188,7 @@ export function materializeWorktree(options: WorktreeOptions & {
     const dest = join(dir, rel);
     mkdirSync(dirname(dest), { recursive: true });
     writeFileSync(dest, bytes, { flag: "wx" });
-    chmodSync(dest, statSync(path).mode & 0o777);
+    chmodSync(dest, mode);
   }
 
   for (const [rel, entry] of Object.entries(overlay)) {
@@ -195,22 +199,35 @@ export function materializeWorktree(options: WorktreeOptions & {
     if (entry.stagedArtifactId) inheritedArtifacts[rel] = entry.stagedArtifactId;
     const dest = resolve(dir, rel);
     if (relative(dir, dest) !== rel || !inside(dir, dest)) throw new Error("Unsafe inherited overlay path");
-    if (entry.baseSha256 === null) delete hashes[rel];
-    else hashes[rel] = entry.baseSha256;
+    if (entry.baseSha256 === null) {
+      delete hashes[rel];
+      executable.delete(rel);
+      binary.delete(rel);
+    } else {
+      hashes[rel] = entry.baseSha256;
+      if (entry.baseExecutable === true) executable.add(rel);
+      else if (entry.baseExecutable === false) executable.delete(rel);
+    }
     if (entry.deleted) continue;
-    const content = store.readArtifactContent(entry.stagedArtifactId!);
+    const content = store.readArtifactBytes(entry.stagedArtifactId!);
     if (content === null || sha256Hex(content) !== entry.stagedSha256) throw new Error("Invalid inherited artifact");
     mkdirSync(dirname(dest), { recursive: true });
     writeFileSync(dest, content, { flag: "wx" });
     const original = lstatSync(join(source, rel), { throwIfNoEntry: false });
-    if (original?.isFile()) chmodSync(dest, original.mode & 0o777);
+    let perms = original?.isFile() ? original.mode & 0o777 : 0o666 & ~process.umask();
+    if (entry.executable === true && !(perms & 0o111)) perms |= ((perms & 0o444) >> 2) || 0o100;
+    else if (entry.executable === false) perms &= ~0o111;
+    chmodSync(dest, perms);
   }
 
   // Install links last so no copy or overlay write can traverse them.
   for (const { rel, path } of links) {
     if (!Object.hasOwn(overlay, rel)) copyLink(source, path, join(dir, rel), readable);
   }
-  return { workspaceKey: resolve(options.workspaceRoot), hashes, inheritedArtifacts, binary: [...binary] };
+  return {
+    workspaceKey: resolve(options.workspaceRoot), hashes, inheritedArtifacts, binary: [...binary],
+    executable: parentManifest && !parentManifest.executable ? undefined : [...executable],
+  };
 }
 
 export function harvestWorktree(options: WorktreeOptions, manifest: WorktreeManifest): ProposalPatchDraft[] {
@@ -221,17 +238,25 @@ export function harvestWorktree(options: WorktreeOptions, manifest: WorktreeMani
   }
   const roots = capabilities.flatMap(cap => cap.kind === "fs.write" ? cap.roots : []);
   const binary = new Set(manifest.binary);
-  const writable = (rel: string) => !binary.has(rel) && allowsPath(rel, roots, deny);
+  const executable = new Set(manifest.executable);
+  const writable = (rel: string) => !excluded(rel) && allowsPath(rel, roots, deny);
   const remaining = new Map(Object.entries(manifest.hashes));
   const target = createWorkspaceView({ mode: "direct", rootDir: workspaceRoot });
   const patches: ProposalPatchDraft[] = [];
 
-  function record(rel: string, baseSha256: string | null, content: string | null, targetSha256: string | null) {
-    const operation = content === null ? "delete" : baseSha256 === null ? "create" : "modify";
+  function record(
+    rel: string, baseSha256: string | null, bytes: Buffer | null, targetSha256: string | null, isExecutable?: boolean,
+  ) {
+    const operation = bytes === null ? "delete" : baseSha256 === null ? "create" : "modify";
+    const isBinary = bytes ? !textFile(bytes) : binary.has(rel);
+    const content = isBinary ? bytes : bytes?.toString("utf8") ?? null;
+    const baseExecutable = baseSha256 && manifest.executable ? executable.has(rel) : undefined;
     let base = null;
     try {
-      const bytes = baseSha256 && target.readPatchBase(rel);
-      if (bytes && sha256Hex(bytes) === baseSha256) base = bytes.toString("utf8");
+      if (baseSha256 && !isBinary && !binary.has(rel)) {
+        const original = target.readPatchBase(rel);
+        if (original && sha256Hex(original) === baseSha256) base = original.toString("utf8");
+      }
     } catch {
       // A changed path is still reviewable by hash. Join revalidates the target.
     }
@@ -239,12 +264,24 @@ export function harvestWorktree(options: WorktreeOptions, manifest: WorktreeMani
       identityId: branch.identityId, branchId: branch.id, kind: "staged_file", path: rel, content,
       secrecy: branch.taint.length ? branch.taint : branch.secrecyCeiling, evidenceKind: "tool_observation",
     }).id;
+    let preview: string;
+    if (isBinary) {
+      const size = bytes ? bytes.length + " bytes, " : "";
+      const hash = (targetSha256 ?? baseSha256)!.slice(0, 12);
+      preview = `binary ${operation} ${rel} (${size}sha256 ${hash})`;
+    } else if (baseSha256 && base === null) {
+      preview = operation + " " + rel + " (baseline " + baseSha256 + ")";
+    } else {
+      preview = diffPreview(rel, base, typeof content === "string" ? content : null);
+    }
+    if (isExecutable !== undefined && isExecutable !== (baseExecutable ?? false)) {
+      preview += isExecutable ? "\nmode +x" : "\nmode -x";
+    }
     patches.push({
       relativePath: rel, operation, baseSha256, targetSha256, stagedArtifactId,
+      binary: isBinary, baseExecutable, executable: isExecutable,
       ...(Object.hasOwn(manifest.inheritedArtifacts, rel) && { inheritedArtifactId: manifest.inheritedArtifacts[rel] }),
-      diffPreview: baseSha256 && base === null
-        ? `${operation} ${rel} (baseline ${baseSha256})`
-        : diffPreview(rel, base, content),
+      diffPreview: preview,
     });
   }
 
@@ -253,9 +290,12 @@ export function harvestWorktree(options: WorktreeOptions, manifest: WorktreeMani
     remaining.delete(rel);
     if (link || !writable(rel)) continue;
     const bytes = readCopyFile(path);
-    if (!bytes || !textFile(bytes)) continue;
+    if (!bytes) continue;
     const hash = sha256Hex(bytes);
-    if (hash !== base) record(rel, base, bytes.toString("utf8"), hash);
+    const isExecutable = (statSync(path).mode & 0o111) !== 0;
+    if (hash !== base || (manifest.executable && isExecutable !== executable.has(rel))) {
+      record(rel, base, bytes, hash, isExecutable);
+    }
   }
   const worktree = createWorkspaceView({ mode: "direct", rootDir: dir });
   for (const [rel, base] of remaining) {

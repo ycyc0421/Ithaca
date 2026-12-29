@@ -142,7 +142,7 @@ test("fork tool runs edits and real Node checks in a copy, then joins one net pr
   assert.ok(harness.inspect(proposal.id, main.surfaceId).allowed);
 });
 
-test("physical deny, revocation, links, file modes and binary filtering cover shell writes and deletes", async () => {
+test("physical deny, revocation, links, file modes and binary patches cover shell writes and deletes", async () => {
   const { root, store, harness, fork, model, identityId } = fixture();
   const denied = [".private/secret.md", ".ithaca/config.json", ".env", "nested/.env.test", "secrets/file",
     "credentials/token", ".git/config"];
@@ -168,7 +168,7 @@ test("physical deny, revocation, links, file modes and binary filtering cover sh
   assert.match(calls, /MISSING_ENV/);
   assert.doesNotMatch(calls, /hidden/);
   const result = harness.finalizeWorkProposal(worker.id)!;
-  assert.deepEqual(patches(result).map(p => p.relativePath), ["allowed"]);
+  assert.deepEqual(patches(result).map(p => p.relativePath), ["allowed", "binary", "raw"]);
   assert.equal(result.status, "resolved");
   for (const path of denied) assert.equal(readFileSync(join(root, path), "utf8"), "hidden");
   assert.equal(readFileSync(join(root, "other"), "utf8"), "old");
@@ -572,10 +572,10 @@ test("a conflict after preflight leaves a pending item visible in review", async
   write(root, "b", "before");
   const worker = fork();
   write(worker.workspaceRef!, "b", "after");
-  const read = store.readArtifactContent.bind(store);
-  store.readArtifactContent = id => {
+  const read = store.readArtifactBytes.bind(store);
+  store.readArtifactBytes = id => {
     const content = read(id);
-    if (content === "after") write(root, "b", "external");
+    if (content?.toString() === "after") write(root, "b", "external");
     return content;
   };
   const proposal = harness.finalizeWorkProposal(worker.id)!;

@@ -12,7 +12,7 @@ import type { IthacaPaths } from "./paths.ts";
 
 export type CompactionPolicy = IdentityConfig["compaction"];
 export type ProposalJoinMode = "auto_clean" | "review";
-export type WorkWorkspaceMode = "worktree_copy" | "virtual_overlay";
+export type WorkWorkspaceMode = "worktree_copy" | "virtual_overlay" | "direct";
 export type ForegroundWriteMode = "fork_only" | "auto_fold";
 
 export type CustomProviderApi =

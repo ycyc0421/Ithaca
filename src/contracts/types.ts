@@ -33,9 +33,16 @@ export interface WorktreeManifest {
   hashes: Record<string, string>;
   inheritedArtifacts: Record<string, string>;
   binary: string[];
+  executable?: string[];
 }
 
-export interface OverlayEntry {
+export interface FilePatchMetadata {
+  binary?: boolean;
+  baseExecutable?: boolean;
+  executable?: boolean;
+}
+
+export interface OverlayEntry extends FilePatchMetadata {
   baseSha256: string | null; // null if file did not exist on disk when first created
   baseArtifactId: string | null;
   stagedArtifactId: string | null;
@@ -468,7 +475,7 @@ export interface ProposalCardDraft {
   derivedFrom?: string[];
 }
 
-export interface ProposalPatchDraft {
+export interface ProposalPatchDraft extends FilePatchMetadata {
   relativePath: string;
   operation: "create" | "modify" | "delete";
   baseSha256: string | null;
