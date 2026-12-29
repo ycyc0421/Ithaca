@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, test } from "node:test";
@@ -186,6 +186,7 @@ test("startup reconciles a failed Tx2 across target, changed, and untouched file
   const request = accept(proposal.id, "done", "changed", "untouched", "card", "summary");
   failFinalization(store);
   assert.throws(() => store.joinProposal(request, {
+    workspaceKey: root,
     patchApplicator: {
       applyPatch(patch) {
         if (patch.relativePath === "done") return disk.applyPatchToDisk(patch);
@@ -209,7 +210,9 @@ test("startup reconciles a failed Tx2 across target, changed, and untouched file
   assert.equal(reopened.getProposal(proposal.id)?.items[2]?.decision, "pending");
   assert.equal(reopened.getBranch(main.id)?.headVersion, 2);
   assert.equal(reopened.listMemoryCards(main.identityId).length, 1);
-  assert.equal(reopened.getMemoryCard(receipt.decisions[3]!.createdCardId!)?.originReceiptId, receipt.id);
+  const recoveredCard = reopened.getMemoryCard(receipt.decisions[3]!.createdCardId!)!;
+  assert.equal(recoveredCard.originReceiptId, receipt.id);
+  assert.equal(recoveredCard.workspaceKey, root);
   assert.equal(reopened.joinProposal(request).replay, true);
   const note = reopened.getEvent(receipt.appliedEventId!)!.payload;
   assert.ok("appliedPatchPaths" in note);
@@ -221,6 +224,24 @@ test("startup reconciles a failed Tx2 across target, changed, and untouched file
   });
   assert.equal(retry.proposal.status, "resolved");
   assert.equal(readFileSync(join(root, "untouched"), "utf8"), "target");
+});
+
+test("recovery keeps a redirected patch pending even when its symlink target has the desired bytes", () => {
+  const { store, path, main, propose, patch, root, disk } = fixture();
+  const proposal = propose([patch("file")]);
+  failFinalization(store);
+  assert.throws(() => store.joinProposal(accept(proposal.id, "file"), {
+    patchApplicator: { applyPatch: patch => disk.applyPatchToDisk(patch) },
+  }), /simulated Tx2 failure/);
+  store.close();
+  stores.delete(store);
+  rmSync(join(root, "file"));
+  writeFileSync(join(root, "other"), "target");
+  symlinkSync("other", join(root, "file"));
+  const reopened = open(path);
+  reopened.recoverInterruptedRuns(main.identityId);
+  assert.equal(reopened.getProposal(proposal.id)?.items[0]?.decision, "pending");
+  assert.equal(reopened.getReceiptByRequestId("review"), null);
 });
 
 test("retry inspects interrupted patches and only calls the applicator for the original base", () => {

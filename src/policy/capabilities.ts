@@ -1,5 +1,7 @@
 import type { Capability, WorkspaceMode } from "../contracts/types.ts";
 
+export const WORKSPACE_WRITE_DENY = ["**/.git", "**/.git/**", "**/node_modules", "**/node_modules/**"];
+
 // Keep relative and absolute roots in separate namespaces. Never consult cwd.
 function normalize(path: string): string | undefined {
   if (!path || path.includes("\0") || path.includes("\\")) return undefined;

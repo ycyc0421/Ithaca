@@ -417,6 +417,7 @@ export interface IthacaStore {
   listProposals(identityId: string, filter?: { surfaceId?: string; status?: ProposalRecord["status"]; branchId?: string }): ProposalRecord[];
   joinProposal(request: JoinRequest, options?: {
     workspaceKey?: string;
+    automatic?: boolean;
     validatePersonalEvidence?: (item: ProposalItem, proposal: ProposalRecord) => void;
     patchApplicator?: PatchApplicator;
   }): { receipt: ReceiptRecord; proposal: ProposalRecord; replay: boolean };

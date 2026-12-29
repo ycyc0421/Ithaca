@@ -1,7 +1,7 @@
 import { isUtf8 } from "node:buffer";
 import {
   chmodSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync,
-  realpathSync, rmSync, statSync, symlinkSync, writeFileSync,
+  realpathSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
@@ -11,7 +11,7 @@ import type { IthacaStore } from "../contracts/interfaces.ts";
 import type {
   BranchRecord, Capability, IdentityRecord, ProposalPatchDraft, WorkspaceOverlayMap, WorktreeManifest,
 } from "../contracts/types.ts";
-import { allowsPath } from "../policy/capabilities.ts";
+import { allowsPath, WORKSPACE_WRITE_DENY } from "../policy/capabilities.ts";
 import { createWorkspaceView, diffPreview } from "./overlay-fs.ts";
 
 function inside(root: string, path: string) {
@@ -27,28 +27,73 @@ export function allocateWorktree(workspaceRoot: string, branchId: string) {
   return mkdtempSync(join(parent, `ithaca-wt-${branchId}-`));
 }
 
+function permissionDenied(error: unknown) {
+  const code = (error as NodeJS.ErrnoException).code;
+  return code === "EACCES" || code === "EPERM";
+}
+
+function prepareRemoval(dir: string, root: boolean) {
+  const stat = lstatSync(dir, { throwIfNoEntry: false });
+  if (!stat?.isDirectory()) return;
+  // Unlinking needs permissions on the directory only. Leave regular files
+  // alone since a build may have hard-linked them from an external cache.
+  if (stat.uid === process.getuid?.() && (stat.mode & 0o700) !== 0o700) {
+    chmodSync(dir, stat.mode | 0o700);
+  }
+  if (root) {
+    const modules = join(dir, "node_modules");
+    if (lstatSync(modules, { throwIfNoEntry: false })?.isSymbolicLink()) unlinkSync(modules);
+  }
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    if (entry.isDirectory()) prepareRemoval(join(dir, entry.name), false);
+  }
+}
+
+export function removeWorktreeDirectory(dir: string, branchId: string) {
+  // Legacy worktree_copy records can reference the real workspace.
+  if (!basename(dir).startsWith(`ithaca-wt-${branchId}-`)) return false;
+  try {
+    prepareRemoval(dir, true);
+    rmSync(dir, { recursive: true, force: true });
+    return true;
+  } catch (error) {
+    if (!permissionDenied(error)) throw error;
+    // Retain ownership metadata so recovery can retry later.
+    return false;
+  }
+}
+
 export function removeWorktree(branch: BranchRecord, store: IthacaStore) {
   const dir = branch.workspaceRef;
-  // Legacy worktree_copy records can reference the real workspace.
-  if (branch.workspaceMode !== "worktree_copy" || !dir || !basename(dir).startsWith(`ithaca-wt-${branch.id}-`)) return;
-  rmSync(dir, { recursive: true, force: true });
-  store.clearWorktree(branch.id);
+  if (branch.workspaceMode === "worktree_copy" && dir && removeWorktreeDirectory(dir, branch.id)) {
+    store.clearWorktree(branch.id);
+  }
 }
 
 export function workspaceDeny(identity: IdentityRecord, capabilities: Capability[]) {
   return [
+    ...WORKSPACE_WRITE_DENY,
     ...DEFAULT_READ_DENY,
     ...[...identity.defaultCapabilities, ...capabilities].flatMap(cap => cap.kind === "fs.read" ? cap.deny ?? [] : []),
     ...identity.revokedScopes.filter(tag => tag.startsWith("path:")).map(tag => tag.slice(5)),
-  ];
+  ].map(pattern => pattern.replace(/^(?:\.\/|\/)+/, "") || ".");
 }
 
 function excluded(path: string) {
+  // A live node_modules link would bypass descendant denies (including
+  // **/.env) and expose the host dependency tree to shell writes.
   return path.split("/").some(part => part === ".git" || part === "node_modules");
 }
 
 function* walk(root: string, deny: string[], dir = ""): Generator<{ rel: string; path: string; link: boolean }> {
-  for (const entry of readdirSync(join(root, dir), { withFileTypes: true })) {
+  let entries;
+  try {
+    entries = readdirSync(join(root, dir), { withFileTypes: true });
+  } catch (error) {
+    if (permissionDenied(error)) return;
+    throw error;
+  }
+  for (const entry of entries) {
     const rel = dir ? dir + "/" + entry.name : entry.name;
     if (excluded(rel) || !allowsPath(rel, ["."], deny)) continue;
     if (entry.isDirectory()) yield* walk(root, deny, rel);
@@ -58,11 +103,22 @@ function* walk(root: string, deny: string[], dir = ""): Generator<{ rel: string;
   }
 }
 
+function readCopyFile(path: string) {
+  try {
+    return readFileSync(path);
+  } catch (error) {
+    if (permissionDenied(error)) return null;
+    throw error;
+  }
+}
+
 function textFile(bytes: Buffer) {
   return !bytes.includes(0) && isUtf8(bytes);
 }
 
 function copyLink(source: string, path: string, dest: string, readable: (rel: string) => boolean) {
+  // An overlay may already have materialized this path as a directory.
+  if (lstatSync(dest, { throwIfNoEntry: false })) return;
   const link = readlinkSync(path);
   if (isAbsolute(link) || !inside(source, resolve(dirname(path), link))) return;
   let target: string;
@@ -117,7 +173,8 @@ export function materializeWorktree(options: WorktreeOptions & {
       links.push(entry);
       continue;
     }
-    const bytes = readFileSync(path);
+    const bytes = readCopyFile(path);
+    if (!bytes) continue;
     if (!parentManifest) {
       hashes[rel] = sha256Hex(bytes);
       if (!textFile(bytes)) binary.add(rel);
@@ -132,9 +189,10 @@ export function materializeWorktree(options: WorktreeOptions & {
 
   for (const [rel, entry] of Object.entries(overlay)) {
     if (excluded(rel) || !readable(rel)) continue;
-    const revision = entry.stagedArtifactId ?? entry.baseArtifactId;
-    if (revision) inheritedArtifacts[rel] = revision;
     if (!entry.deleted && !entry.stagedArtifactId) continue;
+    // Only a staged revision identifies an inherited edit. A read baseline
+    // can later be reused by an independent deletion on the parent.
+    if (entry.stagedArtifactId) inheritedArtifacts[rel] = entry.stagedArtifactId;
     const dest = resolve(dir, rel);
     if (relative(dir, dest) !== rel || !inside(dir, dest)) throw new Error("Unsafe inherited overlay path");
     if (entry.baseSha256 === null) delete hashes[rel];
@@ -151,11 +209,6 @@ export function materializeWorktree(options: WorktreeOptions & {
   // Install links last so no copy or overlay write can traverse them.
   for (const { rel, path } of links) {
     if (!Object.hasOwn(overlay, rel)) copyLink(source, path, join(dir, rel), readable);
-  }
-  const modules = join(realpathSync(options.workspaceRoot), "node_modules");
-  if (readable("node_modules") && !deny.some(path => path.startsWith("node_modules/")) &&
-      lstatSync(modules, { throwIfNoEntry: false })?.isDirectory()) {
-    symlinkSync(modules, join(dir, "node_modules"), "dir");
   }
   return { workspaceKey: resolve(options.workspaceRoot), hashes, inheritedArtifacts, binary: [...binary] };
 }
@@ -199,8 +252,8 @@ export function harvestWorktree(options: WorktreeOptions, manifest: WorktreeMani
     const base = remaining.get(rel) ?? null;
     remaining.delete(rel);
     if (link || !writable(rel)) continue;
-    const bytes = readFileSync(path);
-    if (!textFile(bytes)) continue;
+    const bytes = readCopyFile(path);
+    if (!bytes || !textFile(bytes)) continue;
     const hash = sha256Hex(bytes);
     if (hash !== base) record(rel, base, bytes.toString("utf8"), hash);
   }

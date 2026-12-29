@@ -456,6 +456,7 @@ export type ProposalItemDecisionState =
 
 export interface ProposalCardDraft {
   scope: MemoryScope;
+  workspaceKey?: string;
   audienceId: string;
   title: string;
   body: string;
