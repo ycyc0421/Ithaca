@@ -7,14 +7,20 @@
   "engines": {
     "node": ">=24.0.0"
   },
+  "bin": {
+    "ithaca": "./src/cli/main.ts"
+  },
   "scripts": {
+    "cli": "node src/cli/main.ts",
+    "cli:demo": "node src/cli/main.ts --demo",
     "typecheck": "tsc --noEmit",
     "test:node": "node --test \"test/**/*.test.ts\"",
     "test:bun": "bun test test/",
     "test": "pnpm run typecheck && pnpm run test:node && pnpm run test:bun"
   },
   "dependencies": {
-    "@earendil-works/pi-ai": "^1.12.0"
+    "@earendil-works/pi-ai": "^1.12.0",
+    "@earendil-works/pi-tui": "^1.12.0"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",

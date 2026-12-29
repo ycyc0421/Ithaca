@@ -42,6 +42,20 @@ import type {
 } from "../contracts/types.ts";
 import { createWorkspaceView } from "../workspace/index.ts";
 
+export type HarnessEvent =
+  | { type: "branch_status"; branchId: string; role: BranchRole; runStatus: string; goal: string | null }
+  | { type: "tool_started"; branchId: string; toolName: string; invocationId: string }
+  | { type: "tool_completed"; branchId: string; toolName: string; invocationId: string; isError: boolean; artifactRefs: string[] }
+  | { type: "branch_forked"; branchId: string; parentBranchId: string | null; role: BranchRole; goal: string | null }
+  | { type: "foreground_split"; surfaceId: string; workerBranchId: string; newForegroundBranchId: string }
+  | { type: "assistant_message"; branchId: string; eventId: string; text: string; isForeground: boolean }
+  | { type: "proposal_created"; proposalId: string; branchId: string; summary: string; itemCount: number }
+  | { type: "receipt_applied"; receiptId: string; proposalId: string; acceptedCount: number; rejectedCount: number }
+  | { type: "checkpoint_committed"; branchId: string; eventId: string; epochNo: number; summary: string }
+  | { type: "branch_error"; branchId: string; message: string };
+
+export type HarnessEventListener = (event: HarnessEvent) => void;
+
 export interface HarnessHooks {
   beforeTurn?: (branch: BranchRecord) => void | Promise<void>;
   beforeTool?: (input: {
@@ -65,6 +79,7 @@ export interface HarnessOptions {
   tools: ToolRegistry;
   model: ModelDriver;
   hooks?: HarnessHooks;
+  autoDistillBackground?: boolean;
 }
 
 function defaultBudgetForChild(parent: BudgetLimits, override?: Partial<BudgetLimits>): BudgetLimits {
@@ -116,8 +131,10 @@ export class DefaultIthacaHarness implements IthacaHarness {
   private readonly abortControllers = new Map<string, AbortController>();
   private readonly preWorkAnchors = new Map<string, string>();
   private readonly activeBackgroundTasks = new Map<string, Promise<void>>();
+  private readonly listeners = new Set<HarnessEventListener>();
+  private readonly autoDistillBackground: boolean;
 
-  constructor(options: HarnessOptions) {
+  constructor(options: HarnessOptions & { autoDistillBackground?: boolean }) {
     this.identityId = options.identityId;
     this.workspaceRoot = options.workspaceRoot;
     this.store = options.store;
@@ -126,6 +143,53 @@ export class DefaultIthacaHarness implements IthacaHarness {
     this.tools = options.tools;
     this.model = options.model;
     this.hooks = options.hooks ?? {};
+    this.autoDistillBackground = options.autoDistillBackground ?? false;
+  }
+
+  onEvent(listener: HarnessEventListener): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  private emit(event: HarnessEvent): void {
+    for (const listener of this.listeners) {
+      try {
+        listener(event);
+      } catch {
+        // Never allow UI listeners to break harness state transitions.
+      }
+    }
+  }
+
+  launchBackgroundWork(branchId: string, opts?: { autoDistill?: boolean }): Promise<void> {
+    const existing = this.activeBackgroundTasks.get(branchId);
+    if (existing) return existing;
+    const task = (async () => {
+      try {
+        await this.runBranch(branchId);
+        const finished = this.store.getBranch(branchId);
+        if (
+          finished &&
+          finished.lifecycleStatus === "active" &&
+          finished.headEventId &&
+          (opts?.autoDistill ?? this.autoDistillBackground)
+        ) {
+          await this.distill(branchId);
+        }
+      } catch (error) {
+        this.emit({
+          type: "branch_error",
+          branchId,
+          message: error instanceof Error ? error.message : String(error),
+        });
+      } finally {
+        this.activeBackgroundTasks.delete(branchId);
+      }
+    })();
+    this.activeBackgroundTasks.set(branchId, task);
+    return task;
   }
 
   private requireIdentity() {
@@ -197,6 +261,10 @@ export class DefaultIthacaHarness implements IthacaHarness {
       forkMode: identity.config.forkMode,
       depth: branch.depth,
     });
+  }
+
+  getPreWorkAnchor(branchId: string): string | undefined {
+    return this.preWorkAnchors.get(branchId);
   }
 
   recover() {
@@ -306,7 +374,7 @@ export class DefaultIthacaHarness implements IthacaHarness {
       staleWarnings: selection.staleWarnings,
     };
 
-    return this.store.forkFromAnchor({
+    const created = this.store.forkFromAnchor({
       identityId: this.identityId,
       surfaceId: targetSurface.id,
       anchorId: anchor.id,
@@ -321,11 +389,25 @@ export class DefaultIthacaHarness implements IthacaHarness {
       declassifiedStart: !canSharePrefix,
       forkContext,
     });
+    this.emit({
+      type: "branch_forked",
+      branchId: created.id,
+      parentBranchId: created.parentBranchId,
+      role: created.role,
+      goal: created.goal,
+    });
+    return created;
   }
 
   split(input: SplitForegroundInput): SplitForegroundResult {
     const result = this.store.splitForeground(input);
     this.preWorkAnchors.delete(input.oldBranchId);
+    this.emit({
+      type: "foreground_split",
+      surfaceId: input.surfaceId,
+      workerBranchId: result.workerBranch.id,
+      newForegroundBranchId: result.newForegroundBranch.id,
+    });
     return result;
   }
 
@@ -356,7 +438,7 @@ export class DefaultIthacaHarness implements IthacaHarness {
     if (!branch.headEventId) {
       throw new RequestConflictError(`Branch ${branchId} has no events to propose from`);
     }
-    return this.store.createProposal({
+    const created = this.store.createProposal({
       identityId: this.identityId,
       surfaceId: branch.surfaceId,
       branchId: branch.id,
@@ -366,6 +448,14 @@ export class DefaultIthacaHarness implements IthacaHarness {
       items: input.items,
       secrecy: branch.taint.length ? branch.taint : branch.secrecyCeiling,
     });
+    this.emit({
+      type: "proposal_created",
+      proposalId: created.id,
+      branchId: created.branchId,
+      summary: created.summary,
+      itemCount: created.items.length,
+    });
+    return created;
   }
 
   join(request: JoinRequest): { receipt: ReceiptRecord; proposal: ProposalRecord; replay: boolean } {
@@ -451,7 +541,7 @@ export class DefaultIthacaHarness implements IthacaHarness {
       request.selections.filter((s) => s.action === "accept" && s.endorseAsUserConfirmation).map((s) => s.itemId),
     );
 
-    return this.store.joinProposal(request, {
+    const joined = this.store.joinProposal(request, {
       validatePersonalEvidence: (effectiveItem) => {
         const draft = effectiveItem.cardDraft;
         if (!draft) return;
@@ -468,6 +558,16 @@ export class DefaultIthacaHarness implements IthacaHarness {
       },
       patchApplicator,
     });
+    if (!joined.replay) {
+      this.emit({
+        type: "receipt_applied",
+        receiptId: joined.receipt.id,
+        proposalId: joined.proposal.id,
+        acceptedCount: joined.receipt.decisions.filter((d) => d.outcome === "accepted" || d.outcome === "already_satisfied").length,
+        rejectedCount: joined.receipt.decisions.filter((d) => d.outcome === "rejected").length,
+      });
+    }
+    return joined;
   }
 
   cancel(branchId: string, reason?: string): void {
@@ -575,7 +675,10 @@ export class DefaultIthacaHarness implements IthacaHarness {
     let workerBranchId: string | undefined;
 
     if (isBusyForeground) {
-      const anchorId = this.preWorkAnchors.get(current.id);
+      let anchorId = this.preWorkAnchors.get(current.id);
+      if (!anchorId && current.headEventId && openTools.length === 0) {
+        anchorId = this.store.createAnchor(current.id, "files").id;
+      }
       if (!anchorId) {
         throw new RequestConflictError(`Foreground branch ${current.id} is busy without a pre-work anchor`);
       }
@@ -596,6 +699,11 @@ export class DefaultIthacaHarness implements IthacaHarness {
       didSplit = true;
       workerBranchId = splitResult.workerBranch.id;
     } else {
+      // Plant a clean pre-turn anchor when prior history exists so even a slow model call can split cleanly.
+      if (current.headEventId && openTools.length === 0 && !this.preWorkAnchors.has(current.id)) {
+        const preAnchor = this.store.createAnchor(current.id, "files");
+        this.preWorkAnchors.set(current.id, preAnchor.id);
+      }
       this.store.appendEvent({
         identityId: this.identityId,
         surfaceId: surface.id,
@@ -628,6 +736,7 @@ export class DefaultIthacaHarness implements IthacaHarness {
     const fencing = { runId: lease.runId, executionGeneration: lease.executionGeneration };
     const controller = new AbortController();
     this.abortControllers.set(branchId, controller);
+    this.emit({ type: "branch_status", branchId, role: lease.branch.role, runStatus: "running", goal: lease.branch.goal });
 
     const identity = this.requireIdentity();
     const maxRounds = opts?.maxRounds ?? Math.max(1, initial.budgetLimit.maxTurns);
@@ -705,6 +814,13 @@ export class DefaultIthacaHarness implements IthacaHarness {
             evidenceKind: "model_inference",
             fencing,
           });
+          this.emit({
+            type: "assistant_message",
+            branchId,
+            eventId: lastAssistantEvent.id,
+            text: extractAssistantText(message),
+            isForeground: surface.foregroundBranchId === branchId,
+          });
           break;
         }
 
@@ -735,6 +851,7 @@ export class DefaultIthacaHarness implements IthacaHarness {
 
         // Suspend foreground branch while tools are in flight ("main直接挂起，用户有请求再split")
         this.store.updateBranchRunStatus(branchId, "suspended", fencing);
+        this.emit({ type: "branch_status", branchId, role: afterModel.role, runStatus: "suspended", goal: afterModel.goal });
 
         if (opts?.suspendBeforeToolExecution) {
           // Test hook: leave branch cleanly suspended with open tool invocations so callers can test
@@ -779,6 +896,7 @@ export class DefaultIthacaHarness implements IthacaHarness {
         finalBranch.executionGeneration === fencing.executionGeneration
       ) {
         this.store.updateBranchRunStatus(branchId, "idle", fencing);
+        this.emit({ type: "branch_status", branchId, role: finalBranch.role, runStatus: "idle", goal: finalBranch.goal });
         // If this was a foreground branch that ended up doing heavy work with no user interruption,
         // auto-propose staged patches if any and keep the anchor clean for optional post-hoc split.
         const currentSurface = this.requireSurface(finalBranch.surfaceId);
@@ -830,6 +948,7 @@ export class DefaultIthacaHarness implements IthacaHarness {
       return;
     }
 
+    this.emit({ type: "tool_started", branchId, toolName: inv.toolName, invocationId: inv.id });
     const identity = this.requireIdentity();
     const surface = this.requireSurface(branch.surfaceId);
     const allowedTools = this.effectiveToolsForBranch(branch).map((t) => t.name);
@@ -890,6 +1009,10 @@ export class DefaultIthacaHarness implements IthacaHarness {
               await this.runBranch(child.id);
               return { branchId: child.id, status: "completed" };
             }
+            if (this.autoDistillBackground) {
+              void this.launchBackgroundWork(child.id, { autoDistill: true });
+              return { branchId: child.id, status: "running" };
+            }
             return { branchId: child.id, status: "queued" };
           },
         };
@@ -932,6 +1055,14 @@ export class DefaultIthacaHarness implements IthacaHarness {
         isError,
         timestamp: Date.now(),
       },
+    });
+    this.emit({
+      type: "tool_completed",
+      branchId,
+      toolName: inv.toolName,
+      invocationId: inv.id,
+      isError,
+      artifactRefs,
     });
   }
 
@@ -1162,6 +1293,13 @@ export class DefaultIthacaHarness implements IthacaHarness {
       secrecy: taintCeiling,
       audience: surface.allowedScopes,
       expectedPolicyVersion: identity.policyVersion,
+    });
+    this.emit({
+      type: "checkpoint_committed",
+      branchId,
+      eventId: checkpointEvent.id,
+      epochNo: payload.epochNo,
+      summary: payload.summary,
     });
     return checkpointEvent;
   }

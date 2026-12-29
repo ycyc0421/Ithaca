@@ -1,0 +1,325 @@
+import { createInterface } from "node:readline";
+import {
+  Box,
+  CombinedAutocompleteProvider,
+  Container,
+  Editor,
+  Key,
+  Markdown,
+  matchesKey,
+  ProcessTerminal,
+  Text,
+  TuiMainScreen,
+  type OverlayHandle,
+} from "@earendil-works/pi-tui";
+import type { AssistantMessage } from "@earendil-works/pi-ai";
+import type { DefaultIthacaHarness, HarnessEvent } from "../harness/harness.ts";
+import type { ProposalRecord } from "../contracts/types.ts";
+import {
+  executeSlashCommand,
+  formatProposalPlain,
+  formatStatusBar,
+  SLASH_COMMANDS,
+  type CliSessionState,
+} from "./commands.ts";
+import { ProposalReviewOverlay } from "./review-overlay.ts";
+import { ansi, EDITOR_THEME, MARKDOWN_THEME, shortId } from "./theme.ts";
+
+function assistantTextOf(payload: unknown): string {
+  const msg = (payload as { message?: AssistantMessage })?.message;
+  if (!msg) return "";
+  return msg.content
+    .flatMap((block) => (block.type === "text" ? [block.text] : []))
+    .join("\n")
+    .trim();
+}
+
+export async function runTuiApp(harness: DefaultIthacaHarness, state: CliSessionState): Promise<void> {
+  const terminal = new ProcessTerminal();
+  const tui = new TuiMainScreen(terminal);
+
+  const transcript = new Container();
+  const statusText = new Text("", 1, 0);
+  const statusBox = new Box(0, 0, ansi.bgSubtle);
+  statusBox.addChild(statusText);
+
+  const editor = new Editor(tui, EDITOR_THEME, { paddingX: 1, autocompleteMaxVisible: 8 });
+  editor.setAutocompleteProvider(new CombinedAutocompleteProvider(SLASH_COMMANDS, state.workspaceRoot, null));
+
+  const footerHint = new Text(
+    ansi.gray("Enter send · Shift+Enter newline · / commands · Ctrl+C exit · foreground never blocks on bg work"),
+    1,
+    0,
+  );
+
+  tui.addChild(transcript);
+  tui.addChild(statusBox);
+  tui.addChild(editor);
+  tui.addChild(footerHint);
+  tui.setFocus(editor);
+
+  let activeOverlay: OverlayHandle | null = null;
+  let lastNotice = "";
+  let quitting = false;
+
+  const refreshStatus = () => {
+    const bar = formatStatusBar(harness, state);
+    statusText.setText(lastNotice ? `${bar}\n${ansi.gray(lastNotice)}` : bar);
+    tui.requestRender();
+  };
+
+  const appendNotice = (line: string) => {
+    transcript.addChild(new Text(line, 1, 0));
+    tui.requestRender();
+  };
+
+  const appendUser = (text: string) => {
+    transcript.addChild(new Text(`\n${ansi.bold(ansi.green("you › "))}${ansi.white(text)}`, 1, 0));
+    tui.requestRender();
+  };
+
+  const appendAssistant = (text: string, prefix = "ithaca") => {
+    transcript.addChild(new Text(`\n${ansi.bold(ansi.brightCyan(`${prefix} ›`))}`, 1, 0));
+    transcript.addChild(new Markdown(text || ansi.gray("(empty response)"), 2, 0, MARKDOWN_THEME));
+    tui.requestRender();
+  };
+
+  const openReviewOverlay = (proposal: ProposalRecord) => {
+    if (activeOverlay) {
+      activeOverlay.hide();
+      activeOverlay = null;
+    }
+    const overlay = new ProposalReviewOverlay(proposal, {
+      requestRender: () => tui.requestRender(),
+      onCancel: () => {
+        activeOverlay?.hide();
+        activeOverlay = null;
+        tui.setFocus(editor);
+        refreshStatus();
+      },
+      onCommit: (selections) => {
+        activeOverlay?.hide();
+        activeOverlay = null;
+        tui.setFocus(editor);
+        try {
+          const { receipt } = harness.join({
+            proposalId: proposal.id,
+            requestId: `tui-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+            selections,
+          });
+          const lines = receipt.decisions.map(
+            (d) => `  • ${shortId(d.itemId)}: ${d.outcome}${d.errorText ? ` (${d.errorText})` : ""}`,
+          );
+          appendNotice(`${ansi.green("✓ Joined Proposal")} ${shortId(proposal.id)} (receipt ${shortId(receipt.id)}):\n${lines.join("\n")}`);
+        } catch (error) {
+          appendNotice(ansi.red(`✗ Join failed: ${error instanceof Error ? error.message : String(error)}`));
+        }
+        refreshStatus();
+      },
+    });
+    activeOverlay = tui.showOverlay(overlay, { anchor: "center", width: "86%", minWidth: 48 });
+    tui.requestRender();
+  };
+
+  const stop = () => {
+    if (quitting) return;
+    quitting = true;
+    unsubscribe();
+    tui.stop();
+    harness.store.close();
+  };
+
+  const unsubscribe = harness.onEvent((event: HarnessEvent) => {
+    switch (event.type) {
+      case "branch_forked":
+        lastNotice = `⚡ Forked ${shortId(event.branchId)} (${event.role}): ${event.goal ?? ""}`;
+        appendNotice(ansi.gray(`  ↳ [fork] ${shortId(event.branchId)} started: ${event.goal ?? "(work)"}`));
+        break;
+      case "foreground_split":
+        lastNotice = `⇄ Split: ${shortId(event.workerBranchId)} moved to background, foreground -> ${shortId(event.newForegroundBranchId)}`;
+        appendNotice(
+          ansi.yellow(
+            `  ⇄ [split] ${shortId(event.workerBranchId)} continues in background; clean foreground is now ${shortId(event.newForegroundBranchId)}`,
+          ),
+        );
+        break;
+      case "tool_started":
+        lastNotice = `⚙ ${shortId(event.branchId)} running ${event.toolName}…`;
+        break;
+      case "tool_completed":
+        lastNotice = `✓ ${shortId(event.branchId)} ${event.toolName}${event.isError ? " (error)" : ""}`;
+        break;
+      case "proposal_created":
+        lastNotice = `📥 Proposal ${shortId(event.proposalId)} ready from ${shortId(event.branchId)} — run /review`;
+        appendNotice(
+          ansi.magenta(
+            `  📥 [proposal] ${shortId(event.proposalId)} from ${shortId(event.branchId)} (${event.itemCount} item(s)): ${event.summary}  → run /review`,
+          ),
+        );
+        break;
+      case "checkpoint_committed":
+        lastNotice = `◎ Compacted ${shortId(event.branchId)} -> Epoch ${event.epochNo}`;
+        break;
+      case "branch_error":
+        lastNotice = `✗ ${shortId(event.branchId)} error`;
+        appendNotice(ansi.red(`  ✗ [${shortId(event.branchId)}] ${event.message}`));
+        break;
+      default:
+        break;
+    }
+    refreshStatus();
+  });
+
+  // Global Ctrl+C exit (when not inside overlay)
+  tui.addInputListener((data) => {
+    if (!activeOverlay && matchesKey(data, Key.ctrl("c"))) {
+      stop();
+      process.exit(0);
+    }
+    return undefined;
+  });
+
+  // Banner & boot recovery check
+  const recovered = harness.recover();
+  appendNotice(
+    [
+      `${ansi.bold(ansi.brightCyan("Ithaca"))} ${ansi.gray("· Minimalist Forkable Personal Agent Harness")}`,
+      ansi.gray(`workspace: ${state.workspaceRoot} · db: ${state.dbPath} · ${state.modeLabel}`),
+      ansi.gray("Type a message to chat, or /help for commands (/fork, /split, /review, /inspect, /surface)."),
+    ].join("\n"),
+  );
+  if (recovered.interruptedBranches.length > 0) {
+    appendNotice(
+      ansi.yellow(
+        `Recovered ${recovered.interruptedBranches.length} interrupted run(s) from previous process; closed ${recovered.closedInvocations.length} invocation(s).`,
+      ),
+    );
+  }
+
+  // Render brief persisted tail if reopening an existing identity!
+  const surface = harness.store.getSurface(state.activeSurfaceId);
+  const fg = surface?.foregroundBranchId ? harness.store.getBranch(surface.foregroundBranchId) : null;
+  if (fg?.headEventId) {
+    const recent = harness.store
+      .getAncestry(fg.headEventId)
+      .filter((e) => e.kind === "user" || e.kind === "assistant" || e.kind === "receipt_note")
+      .slice(-6);
+    if (recent.length > 0) {
+      appendNotice(ansi.gray(`── Resumed persisted lifeline (${recent.length} recent entries) ──`));
+      for (const ev of recent) {
+        if (ev.kind === "user") appendUser((ev.payload as { text: string }).text);
+        else if (ev.kind === "assistant") {
+          const txt = assistantTextOf(ev.payload);
+          if (txt) appendAssistant(txt);
+        } else if (ev.kind === "receipt_note") {
+          const p = ev.payload as { receiptId: string; acceptedSummary: string | null };
+          appendNotice(ansi.gray(`  ✓ [receipt ${shortId(p.receiptId)}] ${p.acceptedSummary ?? "adopted"}`));
+        }
+      }
+    }
+  }
+
+  editor.onSubmit = (rawText: string) => {
+    const text = rawText.trim();
+    if (!text) return;
+    editor.addToHistory(text);
+
+    if (text.startsWith("/")) {
+      void (async () => {
+        try {
+          const res = await executeSlashCommand(text, harness, state, { interactiveTui: true });
+          if (res.clearScreen) {
+            transcript.clear();
+          }
+          if (res.output) appendNotice(res.output);
+          if (res.openReviewProposal) openReviewOverlay(res.openReviewProposal);
+          if (res.quit) {
+            stop();
+            process.exit(0);
+          }
+        } catch (error) {
+          appendNotice(ansi.red(`✗ ${error instanceof Error ? error.message : String(error)}`));
+        }
+        refreshStatus();
+      })();
+      return;
+    }
+
+    appendUser(text);
+    lastNotice = "thinking…";
+    refreshStatus();
+
+    // Non-blocking submit: editor stays live so typing during a suspended tool turn immediately triggers split()!
+    void (async () => {
+      try {
+        const result = await harness.submitUserMessage({
+          surfaceId: state.activeSurfaceId,
+          text,
+        });
+        if (result.assistantEvent) {
+          const reply = assistantTextOf(result.assistantEvent.payload);
+          if (reply) appendAssistant(reply);
+        }
+        lastNotice = "";
+      } catch (error) {
+        lastNotice = "";
+        appendNotice(ansi.red(`✗ ${error instanceof Error ? error.message : String(error)}`));
+      }
+      refreshStatus();
+    })();
+  };
+
+  refreshStatus();
+  tui.start();
+
+  await new Promise<void>((resolve) => {
+    const onSig = () => {
+      stop();
+      resolve();
+    };
+    process.once("SIGINT", onSig);
+    process.once("SIGTERM", onSig);
+  });
+}
+
+/**
+ * Clean non-TTY plain REPL fallback (useful for piping, CI, or --plain mode).
+ */
+export async function runPlainRepl(harness: DefaultIthacaHarness, state: CliSessionState): Promise<void> {
+  const recovered = harness.recover();
+  console.log(`Ithaca (plain mode) · ${state.modeLabel} · workspace=${state.workspaceRoot}`);
+  if (recovered.interruptedBranches.length > 0) {
+    console.log(`Recovered ${recovered.interruptedBranches.length} interrupted run(s).`);
+  }
+  const rl = createInterface({ input: process.stdin, output: process.stdout, prompt: "you> " });
+  rl.prompt();
+  for await (const line of rl) {
+    const text = line.trim();
+    if (!text) {
+      rl.prompt();
+      continue;
+    }
+    try {
+      if (text.startsWith("/")) {
+        const res = await executeSlashCommand(text, harness, state, { interactiveTui: false });
+        if (res.output) console.log(res.output);
+        if (res.openReviewProposal) console.log(formatProposalPlain(res.openReviewProposal));
+        if (res.quit) break;
+      } else {
+        const res = await harness.submitUserMessage({ surfaceId: state.activeSurfaceId, text });
+        if (res.didSplit) {
+          console.log(`[split] moved ${res.workerBranchId} to background; foreground=${res.branchId}`);
+        }
+        if (res.assistantEvent) {
+          console.log(`ithaca> ${assistantTextOf(res.assistantEvent.payload)}`);
+        }
+      }
+    } catch (error) {
+      console.error(`error: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    rl.prompt();
+  }
+  rl.close();
+  await harness.waitForBackgroundWork();
+  harness.store.close();
+}

@@ -1,0 +1,481 @@
+import type { SlashCommand } from "@earendil-works/pi-tui";
+import type { DefaultIthacaHarness } from "../harness/harness.ts";
+import type { JoinSelectionItem, ProposalRecord } from "../contracts/types.ts";
+import { ansi, shortId } from "./theme.ts";
+
+export interface CliSessionState {
+  identityId: string;
+  activeSurfaceId: string;
+  workspaceRoot: string;
+  dbPath: string;
+  modeLabel: string;
+  availableModels?: Array<{ provider: string; modelId: string }>;
+}
+
+export interface CommandOutcome {
+  output?: string;
+  openReviewProposal?: ProposalRecord;
+  clearScreen?: boolean;
+  quit?: boolean;
+}
+
+export const SLASH_COMMANDS: SlashCommand[] = [
+  { name: "help", description: "Show available Ithaca commands" },
+  { name: "status", description: "Show identity, surface, model, budget, jobs & inbox summary" },
+  { name: "jobs", description: "List background work branches and staged patches" },
+  { name: "fork", description: "Fork a background work branch", argumentHint: "<goal>" },
+  { name: "split", description: "Split foreground cleanly from pre-work anchor", argumentHint: "[note]" },
+  { name: "steer", description: "Send a scoped steer update to a work branch", argumentHint: "<branchId> <text>" },
+  { name: "distill", description: "Run native Suffix-Only distillation into a Proposal", argumentHint: "[branchId]" },
+  { name: "compact", description: "Run native Suffix-Only compaction checkpoint on foreground", argumentHint: "[keepRecent]" },
+  { name: "review", description: "Open interactive Proposal review checklist", argumentHint: "[proposalId]" },
+  { name: "accept", description: "Accept proposal item(s) directly", argumentHint: "<proposalId> <itemId...>" },
+  { name: "reject", description: "Reject proposal item(s) directly", argumentHint: "<proposalId> <itemId...>" },
+  { name: "inspect", description: "Inspect exact LLM prompt/tools or an entity/artifact by ID", argumentHint: "[ref]" },
+  { name: "cards", description: "List memory cards (active, candidate, stale, revoked)" },
+  { name: "surface", description: "Switch or create an audience surface (e.g. private, group:lab)", argumentHint: "<surfaceId>" },
+  { name: "revoke", description: "Live-revoke a scope or glob path (T11)", argumentHint: "<scope>" },
+  { name: "cancel", description: "Cancel a background work branch", argumentHint: "<branchId>" },
+  { name: "mode", description: "Switch forkMode: model_assisted | harness_driven", argumentHint: "<forkMode>" },
+  { name: "model", description: "Show or switch default model (provider/modelId)", argumentHint: "[provider/modelId]" },
+  { name: "clear", description: "Clear screen (persisted SQLite history is untouched)" },
+  { name: "quit", description: "Exit Ithaca cleanly" },
+];
+
+export function resolveBranchRef(harness: DefaultIthacaHarness, identityId: string, token: string): string {
+  const exact = harness.store.getBranch(token);
+  if (exact && exact.identityId === identityId) return exact.id;
+  const all = harness.store.listBranches(identityId);
+  const matched = all.filter((b) => b.id.startsWith(token) || shortId(b.id) === token);
+  if (matched.length === 1) return matched[0]!.id;
+  throw new Error(matched.length > 1 ? `Ambiguous branch prefix: ${token}` : `Unknown branch: ${token}`);
+}
+
+export function resolveProposalRef(harness: DefaultIthacaHarness, identityId: string, token?: string): ProposalRecord {
+  if (!token) {
+    const open = harness.store.listProposals(identityId, { status: "open" });
+    if (!open.length) throw new Error("No open proposals in Review Inbox.");
+    return open.at(-1)!;
+  }
+  const exact = harness.store.getProposal(token);
+  if (exact && exact.identityId === identityId) return exact;
+  const all = harness.store.listProposals(identityId);
+  const matched = all.filter((p) => p.id.startsWith(token) || shortId(p.id) === token);
+  if (matched.length === 1) return matched[0]!;
+  throw new Error(matched.length > 1 ? `Ambiguous proposal prefix: ${token}` : `Unknown proposal: ${token}`);
+}
+
+export function formatStatusBar(harness: DefaultIthacaHarness, state: CliSessionState): string {
+  const identity = harness.store.getIdentity(state.identityId);
+  const surface = harness.store.getSurface(state.activeSurfaceId);
+  if (!identity || !surface) return "Ithaca · uninitialized";
+
+  const fg = surface.foregroundBranchId ? harness.store.getBranch(surface.foregroundBranchId) : null;
+  const activeWork = harness.store
+    .listBranches(state.identityId, { surfaceId: surface.id, lifecycleStatus: "active", role: "work" })
+    .filter((b) => b.runStatus === "running" || b.runStatus === "suspended" || b.runStatus === "queued");
+  const openProposals = harness.store.listProposals(state.identityId, { surfaceId: surface.id, status: "open" });
+
+  const modelStr = `${identity.config.defaultModel.provider}/${identity.config.defaultModel.modelId}`;
+  const fgBadge = fg
+    ? `${shortId(fg.id)}[${fg.runStatus}]`
+    : "none";
+  const surfaceColor = surface.audienceKind === "private" ? ansi.green : ansi.yellow;
+  const parts = [
+    ansi.bold(ansi.brightCyan("Ithaca")),
+    surfaceColor(`● ${surface.id}`),
+    ansi.gray(`fg:${fgBadge}`),
+    ansi.cyan(modelStr),
+    ansi.gray(`mode:${identity.config.forkMode}`),
+  ];
+  if (activeWork.length > 0) {
+    parts.push(ansi.yellow(`⚡ ${activeWork.length} bg job${activeWork.length > 1 ? "s" : ""}`));
+  }
+  if (openProposals.length > 0) {
+    parts.push(ansi.magenta(`📥 ${openProposals.length} proposal${openProposals.length > 1 ? "s" : ""} (/review)`));
+  }
+  const used = identity.budgetUsed.inputTokens + identity.budgetUsed.outputTokens;
+  parts.push(ansi.gray(`tok:${used}/${identity.budgetLimit.maxTokens}`));
+  return parts.join(ansi.gray(" · "));
+}
+
+export function formatProposalPlain(proposal: ProposalRecord): string {
+  const lines = [
+    `${ansi.bold(`Proposal ${shortId(proposal.id)}`)} (full: ${proposal.id} · from ${shortId(proposal.branchId)} · rev ${proposal.revision} · status: ${proposal.status})`,
+    `Summary: ${proposal.summary}`,
+    "",
+  ];
+  for (const [idx, item] of proposal.items.entries()) {
+    const mark =
+      item.decision === "accepted" || item.decision === "already_satisfied"
+        ? ansi.green("[accepted]")
+        : item.decision === "rejected"
+          ? ansi.gray("[rejected]")
+          : item.decision === "conflict"
+            ? ansi.red("[conflict]")
+            : ansi.yellow("[pending]");
+    lines.push(`  ${idx + 1}. ${mark} ${ansi.cyan(item.kind)} (${shortId(item.itemId)}) — ${item.summary}`);
+    if (item.cardDraft) {
+      lines.push(ansi.gray(`     card [${item.cardDraft.scope}] ${item.cardDraft.title}: ${item.cardDraft.body}`));
+    }
+    if (item.patchDraft) {
+      lines.push(ansi.gray(`     patch ${item.patchDraft.operation} ${item.patchDraft.relativePath}`));
+      for (const dline of item.patchDraft.diffPreview.split("\n").slice(0, 8)) {
+        lines.push(`       ${dline}`);
+      }
+    }
+  }
+  lines.push("");
+  lines.push(ansi.gray(`Tip: /accept ${shortId(proposal.id)} <itemId...>  or  /reject ${shortId(proposal.id)} <itemId...>`));
+  return lines.join("\n");
+}
+
+export async function executeSlashCommand(
+  rawLine: string,
+  harness: DefaultIthacaHarness,
+  state: CliSessionState,
+  opts?: { interactiveTui?: boolean },
+): Promise<CommandOutcome> {
+  const trimmed = rawLine.trim();
+  const spaceIdx = trimmed.indexOf(" ");
+  const cmd = (spaceIdx < 0 ? trimmed.slice(1) : trimmed.slice(1, spaceIdx)).toLowerCase();
+  const rest = spaceIdx < 0 ? "" : trimmed.slice(spaceIdx + 1).trim();
+
+  const identity = harness.store.getIdentity(state.identityId);
+  const surface = harness.store.getSurface(state.activeSurfaceId);
+  if (!identity || !surface) throw new Error("Identity or surface not initialized.");
+
+  switch (cmd) {
+    case "help":
+    case "h": {
+      const rows = SLASH_COMMANDS.map(
+        (c) => `  ${ansi.brightCyan("/" + c.name.padEnd(10))} ${c.argumentHint ? ansi.yellow(c.argumentHint.padEnd(20)) : " ".repeat(20)} ${c.description ?? ""}`,
+      );
+      return {
+        output: [
+          ansi.bold("Ithaca Commands (Pi Minimal Surface)"),
+          ...rows,
+          "",
+          ansi.gray("Hint: While foreground work is suspended, just type a new message to split immediately."),
+        ].join("\n"),
+      };
+    }
+
+    case "status": {
+      const fg = surface.foregroundBranchId ? harness.store.getBranch(surface.foregroundBranchId) : null;
+      const work = harness.store.listBranches(identity.id, { surfaceId: surface.id, role: "work" });
+      const openProps = harness.store.listProposals(identity.id, { surfaceId: surface.id, status: "open" });
+      const cards = harness.store.listMemoryCards(identity.id, { status: ["active", "stale"] });
+      return {
+        output: [
+          ansi.bold(`Identity: ${identity.name} (${shortId(identity.id)})`),
+          `  Mode       : ${state.modeLabel}`,
+          `  Workspace  : ${state.workspaceRoot}`,
+          `  SQLite DB  : ${state.dbPath}`,
+          `  Surface    : ${surface.id} (${surface.audienceKind}) · allowed=[${surface.allowedScopes.join(", ")}]`,
+          `  Foreground : ${fg ? `${fg.id} (${fg.runStatus}, headVer=${fg.headVersion})` : "none"}`,
+          `  Model      : ${identity.config.defaultModel.provider}/${identity.config.defaultModel.modelId} · forkMode=${identity.config.forkMode}`,
+          `  Policy     : v${identity.policyVersion} · revoked=[${identity.revokedScopes.join(", ")}]`,
+          `  Budget     : used=${identity.budgetUsed.inputTokens + identity.budgetUsed.outputTokens}/${identity.budgetLimit.maxTokens} tok, reserved=${identity.budgetReservedTokens}, turns=${identity.budgetUsed.turns}/${identity.budgetLimit.maxTurns}`,
+          `  Work / Box : ${work.length} work branch(es) · ${openProps.length} open proposal(s) · ${cards.length} active/stale card(s)`,
+        ].join("\n"),
+      };
+    }
+
+    case "jobs": {
+      const branches = harness.store.listBranches(identity.id, { surfaceId: surface.id, role: "work" });
+      if (!branches.length) return { output: ansi.gray("No background work branches on this surface.") };
+      const lines = [ansi.bold(`Background Work Branches (${surface.id}):`)];
+      for (const b of branches) {
+        const staged = Object.keys(b.overlay).filter((k) => b.overlay[k]?.stagedArtifactId || b.overlay[k]?.deleted).length;
+        const used = b.budgetUsed.inputTokens + b.budgetUsed.outputTokens;
+        lines.push(
+          `  ${ansi.cyan(shortId(b.id))} [${b.lifecycleStatus}/${b.runStatus}] ` +
+            `${b.goal ?? "(no goal)"} ${ansi.gray(`· staged=${staged} · tok=${used}`)}`,
+        );
+      }
+      return { output: lines.join("\n") };
+    }
+
+    case "fork": {
+      if (!rest) return { output: ansi.yellow("Usage: /fork <goal>") };
+      if (!surface.foregroundBranchId) throw new Error("No foreground branch to fork from.");
+      const fg = harness.store.getBranch(surface.foregroundBranchId)!;
+      if (!fg.headEventId) {
+        return { output: ansi.yellow("Send at least one message first so there is an anchor to fork from.") };
+      }
+      const anchor = harness.anchor(fg.id);
+      const worker = harness.fork(anchor.id, { goal: rest, role: "work", workspaceMode: "virtual_overlay" });
+      void harness.launchBackgroundWork(worker.id, { autoDistill: true });
+      return {
+        output: `${ansi.green("✓ Forked")} ${ansi.cyan(shortId(worker.id))} from ${shortId(anchor.id)} · running in background: "${rest}"`,
+      };
+    }
+
+    case "split": {
+      if (!surface.foregroundBranchId) throw new Error("No foreground branch.");
+      const fg = harness.store.getBranch(surface.foregroundBranchId)!;
+      if (!fg.headEventId) return { output: ansi.yellow("Foreground has no events to split.") };
+      let anchorId = harness.getPreWorkAnchor(fg.id);
+      if (!anchorId) {
+        const ancestry = harness.store.getAncestry(fg.headEventId);
+        const firstClosed = ancestry.find((e) => e.kind === "assistant") ?? ancestry[0];
+        if (!firstClosed) return { output: ansi.yellow("Cannot find an earlier anchor to split to.") };
+        // Plant an anchor on the current head if no pre-work anchor exists.
+        anchorId = harness.anchor(fg.id).id;
+      }
+      const splitRes = harness.split({
+        surfaceId: surface.id,
+        oldBranchId: fg.id,
+        anchorId,
+        keepEventIds: [],
+        workerGoal: rest || fg.goal || "Background work",
+        workerStatusNote: rest || `Moved ${shortId(fg.id)} to background.`,
+      });
+      return {
+        output: `${ansi.green("✓ Split foreground")}: old ${ansi.cyan(shortId(splitRes.workerBranch.id))} -> work, new foreground ${ansi.brightCyan(shortId(splitRes.newForegroundBranch.id))}`,
+      };
+    }
+
+    case "steer": {
+      const parts = rest.split(/\s+/);
+      const targetToken = parts[0];
+      const note = parts.slice(1).join(" ").trim();
+      if (!targetToken || !note) return { output: ansi.yellow("Usage: /steer <branchId> <instruction>") };
+      const targetId = resolveBranchRef(harness, identity.id, targetToken);
+      const fgId = surface.foregroundBranchId;
+      if (!fgId) throw new Error("No foreground branch.");
+      const fgEvent = harness.store.appendEvent({
+        identityId: identity.id,
+        surfaceId: surface.id,
+        branchId: fgId,
+        kind: "user",
+        payload: { text: `[Steer ${shortId(targetId)}] ${note}` },
+        secrecy: surface.allowedScopes,
+        audience: surface.allowedScopes,
+        evidenceKind: "user_statement",
+      });
+      const item = harness.steer(targetId, fgEvent.id, note);
+      return {
+        output: `${ansi.green("✓ Steer queued")} (${shortId(item.id)}) -> ${ansi.cyan(shortId(targetId))}: "${note}"`,
+      };
+    }
+
+    case "distill": {
+      let targetId: string;
+      if (rest) {
+        targetId = resolveBranchRef(harness, identity.id, rest);
+      } else {
+        const work = harness.store.listBranches(identity.id, { surfaceId: surface.id, role: "work" });
+        if (!work.length) return { output: ansi.yellow("No work branch found. Specify /distill <branchId>.") };
+        targetId = work.at(-1)!.id;
+      }
+      const proposal = await harness.distill(targetId);
+      if (opts?.interactiveTui) {
+        return {
+          output: `${ansi.green("✓ Distilled")} ${shortId(targetId)} -> Proposal ${ansi.magenta(shortId(proposal.id))} (${proposal.items.length} item(s)). Opening review...`,
+          openReviewProposal: proposal,
+        };
+      }
+      return { output: formatProposalPlain(proposal) };
+    }
+
+    case "compact": {
+      if (!surface.foregroundBranchId) throw new Error("No foreground branch.");
+      const keep = rest ? Number.parseInt(rest, 10) : 2;
+      if (Number.isNaN(keep) || keep < 0) return { output: ansi.yellow("Usage: /compact [keepRecent>=0]") };
+      const ckpt = await harness.compact(surface.foregroundBranchId, { keepRecentEvents: keep });
+      const payload = ckpt.payload as { epochNo: number; summary: string; coveredThroughEventId: string };
+      return {
+        output: [
+          `${ansi.green("✓ Compacted foreground")} -> Epoch ${payload.epochNo} (${shortId(ckpt.id)})`,
+          `  Covered through: ${shortId(payload.coveredThroughEventId)}`,
+          `  Summary        : ${payload.summary}`,
+        ].join("\n"),
+      };
+    }
+
+    case "review": {
+      const proposal = resolveProposalRef(harness, identity.id, rest || undefined);
+      if (opts?.interactiveTui) {
+        return { openReviewProposal: proposal };
+      }
+      return { output: formatProposalPlain(proposal) };
+    }
+
+    case "accept":
+    case "reject": {
+      const parts = rest.split(/\s+/).filter(Boolean);
+      const proposalToken = parts[0];
+      const itemTokens = parts.slice(1);
+      if (!proposalToken) return { output: ansi.yellow(`Usage: /${cmd} <proposalId> [itemId... | all]`) };
+      const proposal = resolveProposalRef(harness, identity.id, proposalToken);
+      const targets =
+        itemTokens.length === 0 || (itemTokens.length === 1 && itemTokens[0] === "all")
+          ? proposal.items.filter((i) => i.decision === "pending")
+          : itemTokens.map((tok) => {
+              const found = proposal.items.find(
+                (i) => i.itemId === tok || i.itemId.startsWith(tok) || shortId(i.itemId) === tok,
+              );
+              if (!found) throw new Error(`Unknown proposal item: ${tok}`);
+              return found;
+            });
+      if (!targets.length) return { output: ansi.gray("No matching pending items.") };
+      const selections: JoinSelectionItem[] = targets.map((item) => ({
+        itemId: item.itemId,
+        action: cmd === "accept" ? "accept" : "reject",
+      }));
+      const { receipt } = harness.join({
+        proposalId: proposal.id,
+        requestId: `cli-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+        selections,
+      });
+      const summaryLines = receipt.decisions.map(
+        (d) => `  - ${shortId(d.itemId)}: ${d.outcome}${d.errorText ? ` (${d.errorText})` : ""}`,
+      );
+      return {
+        output: [`${ansi.green("✓ Receipt")} ${shortId(receipt.id)} applied:`, ...summaryLines].join("\n"),
+      };
+    }
+
+    case "inspect": {
+      if (!rest) {
+        if (!surface.foregroundBranchId) throw new Error("No foreground branch.");
+        const proj = harness.project(surface.foregroundBranchId);
+        const toolNames = proj.context.tools?.map((t) => t.name) ?? [];
+        const msgLines = proj.context.messages.map((m, idx) => {
+          const preview =
+            typeof m.content === "string"
+              ? m.content.replace(/\s+/g, " ").slice(0, 120)
+              : JSON.stringify(m.content).slice(0, 120);
+          return `  [${idx}] ${ansi.cyan(m.role.padEnd(10))} ${preview}`;
+        });
+        return {
+          output: [
+            ansi.bold(`Projected LLM Request for foreground ${shortId(surface.foregroundBranchId)} (surface: ${surface.id})`),
+            `  prefixDigest : ${proj.prefixDigest.slice(0, 16)}…`,
+            `  tokenEst     : ~${proj.tokenEstimate} tokens`,
+            `  modelTools   : [${toolNames.join(", ")}] (${toolNames.length})`,
+            `  activeCards  : [${proj.activeCardIds.map(shortId).join(", ")}]`,
+            `  omittedByIFC : ${proj.omittedByAudienceCount} · omittedOpenGroups: ${proj.omittedOpenToolGroupsCount} · ckptBypassed: ${proj.checkpointBypassedForTaint}`,
+            ansi.gray(`  systemPrompt : ${proj.context.systemPrompt ?? ""}`),
+            ansi.bold(`  Messages (${proj.context.messages.length}):`),
+            ...msgLines,
+          ].join("\n"),
+        };
+      }
+      const res = harness.inspect(rest, surface.id);
+      if (!res.allowed) {
+        return { output: ansi.red(`✗ Inspect denied for ${rest}: ${res.reason ?? "forbidden"}`) };
+      }
+      return {
+        output: [
+          ansi.bold(`Inspect [${res.kind}] ${rest}`),
+          JSON.stringify(res.data, null, 2).slice(0, 4000),
+        ].join("\n"),
+      };
+    }
+
+    case "cards": {
+      const cards = harness.store.listMemoryCards(identity.id);
+      if (!cards.length) return { output: ansi.gray("No memory cards yet.") };
+      const lines = [ansi.bold(`Memory Cards (${cards.length}):`)];
+      for (const c of cards) {
+        const pin = c.pinned ? ansi.yellow("★ ") : "  ";
+        lines.push(
+          `${pin}${ansi.cyan(shortId(c.id))} [${c.status}/${c.scope}] ${ansi.bold(c.title)} ` +
+            ansi.gray(`(${c.evidenceKind}, aud=${c.audienceId})`),
+        );
+        lines.push(`     ${c.body}`);
+      }
+      return { output: lines.join("\n") };
+    }
+
+    case "surface": {
+      if (!rest) {
+        const surfaces = harness.store.listSurfaces(identity.id);
+        const lines = surfaces.map((s) => {
+          const active = s.id === state.activeSurfaceId ? ansi.green("* ") : "  ";
+          return `${active}${ansi.bold(s.id)} (${s.audienceKind}) · scopes=[${s.allowedScopes.join(", ")}]`;
+        });
+        return { output: [ansi.bold("Surfaces:"), ...lines].join("\n") };
+      }
+      let target = harness.store.getSurface(rest);
+      if (!target) {
+        const isGroup = rest.startsWith("group:");
+        const isShared = rest.startsWith("shared");
+        const created = harness.store.createSurface({
+          id: rest,
+          identityId: identity.id,
+          audienceKind: isGroup ? "group" : isShared ? "shared_screen" : "private",
+          allowedScopes: isGroup || isShared ? ["public", `audience:${rest}`] : ["public", "audience:private"],
+          workspaceRef: state.workspaceRoot,
+        });
+        target = created.surface;
+      }
+      state.activeSurfaceId = target.id;
+      return {
+        output: `${ansi.green("✓ Switched surface")} -> ${ansi.bold(target.id)} (${target.audienceKind}) · allowed=[${target.allowedScopes.join(", ")}]`,
+      };
+    }
+
+    case "revoke": {
+      if (!rest) return { output: ansi.yellow("Usage: /revoke <scope>  (e.g. path:**/*.env or cap:bash or project:foo)") };
+      const res = harness.store.revokeScopes(identity.id, [rest], "Revoked via CLI");
+      return {
+        output: `${ansi.yellow("✓ Revoked")} ${rest} · policyVersion -> v${res.identity.policyVersion} · cards revoked: ${res.revokedCardIds.length}`,
+      };
+    }
+
+    case "cancel": {
+      if (!rest) return { output: ansi.yellow("Usage: /cancel <branchId>") };
+      const targetId = resolveBranchRef(harness, identity.id, rest);
+      harness.cancel(targetId, "Cancelled via CLI");
+      return { output: `${ansi.yellow("✓ Cancelled")} branch ${shortId(targetId)}` };
+    }
+
+    case "mode": {
+      if (rest !== "model_assisted" && rest !== "harness_driven") {
+        return {
+          output: `Current forkMode: ${ansi.bold(identity.config.forkMode)}. Usage: /mode model_assisted | harness_driven`,
+        };
+      }
+      harness.store.updateIdentityConfig(identity.id, { ...identity.config, forkMode: rest });
+      return { output: `${ansi.green("✓ forkMode")} -> ${ansi.bold(rest)}` };
+    }
+
+    case "model": {
+      if (!rest) {
+        const avail = state.availableModels?.slice(0, 12).map((m) => `  - ${m.provider}/${m.modelId}`) ?? [];
+        return {
+          output: [
+            `Active model: ${ansi.cyan(`${identity.config.defaultModel.provider}/${identity.config.defaultModel.modelId}`)}`,
+            ...(avail.length ? ["Configured models (sample):", ...avail] : []),
+            ansi.gray("Usage: /model <provider>/<modelId>"),
+          ].join("\n"),
+        };
+      }
+      const slash = rest.indexOf("/");
+      if (slash <= 0 || slash === rest.length - 1) {
+        return { output: ansi.yellow("Usage: /model <provider>/<modelId>") };
+      }
+      const provider = rest.slice(0, slash);
+      const modelId = rest.slice(slash + 1);
+      harness.store.updateIdentityConfig(identity.id, {
+        ...identity.config,
+        defaultModel: { provider, modelId },
+      });
+      return { output: `${ansi.green("✓ Active model")} -> ${ansi.cyan(`${provider}/${modelId}`)}` };
+    }
+
+    case "clear":
+      return { clearScreen: true };
+
+    case "quit":
+    case "exit":
+      return { quit: true };
+
+    default:
+      return { output: ansi.red(`Unknown command: /${cmd}. Type /help for commands.`) };
+  }
+}

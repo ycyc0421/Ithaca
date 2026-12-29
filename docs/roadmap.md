@@ -1,0 +1,54 @@
+# Ithaca 开发路线图与当前状态
+
+## 一、已完成盘点（M1 · 核心语义与全量验收基线）
+
+**状态**：✅ 已完成并合入 `main`（`ed49dc2`），`tsc --noEmit` + **71 / 71** 测试在 **Node 24.18.0** 与 **Bun 1.4.5** 双运行时全绿。
+
+| 模块 | 已实现内容 | 代码位置 |
+|---|---|---|
+| **契约与 Schema** | 全量域类型、6 原语 Capability、IFC/EvidenceKind、`FaultRequest`、11 张 `STRICT` SQLite DDL | [src/contracts/](../src/contracts/) · [src/store/schema.ts](../src/store/schema.ts) |
+| **持久化与状态机** | `SqliteIthacaStore`：安全绑定与 `COMMIT` 回滚兜底、`surfaces` 隔离、单前驱事件树 + `carry` + 闭合 `tool_invocations`、`inbox` 队列与 `splitForeground` 原子分流、双边界 `commitCheckpoint` CAS、`joinProposal` 幂等与逐项 CAS、`memory_cards` 版本链、层级共享预算、`<=32KB` 内联 / 磁盘 blob 溢写、崩溃恢复与 `reclaimInterruptedToolInvocations` | [src/store/sqlite-store.ts](../src/store/sqlite-store.ts) |
+| **策略与纯投影** | `DefaultPolicyEngine`（零 IO 衰减、平面 IFC、glob 撤权、shell 元字符防绕过、T09 证据校验、Fork 动态选卡与无沙箱私密隔离）；`DefaultProjector`（三区布局、闭合工具组、`aborted/error` 剥离、跨模型 `pi-ai` `transformMessages`、Suffix-Only 保活、`prefixDigest`） | [src/policy/](../src/policy/) · [src/projector/](../src/projector/) |
+| **覆盖层、工具与模型** | `VirtualOverlayWorkspace`（读己所写、符号链接防逃逸、净 diff 提取、3-way 哈希核验原子落盘）；角色裁剪 `DefaultToolRegistry`（`read`/`write`/`edit`/`bash`/`fork` + 内核只读与结构化工具、大输出自动折入 artifact）；`ScriptedModelDriver` 与 `@earendil-works/pi-ai` `PiAiModelDriver` | [src/workspace/](../src/workspace/) · [src/tools/](../src/tools/) · [src/model/](../src/model/) |
+| **Harness 编排核** | `DefaultIthacaHarness`：前台挂起 + 用户发话即 `split` + 重活收口、Trap 门控、原生 Suffix-Only `distill`/`compact`、`join`、`steer`、`cancel`/`archive`、`inspect`、`recover` | [src/harness/harness.ts](../src/harness/harness.ts) |
+| **验收测试矩阵** | **T01–T14** 端到端验收 + 设计报告 §01 E40–E55 剧本 + 弱模型 `harness_driven` + 离线 `fauxProvider` 联调 | [test/acceptance-t01-t14.test.ts](../test/acceptance-t01-t14.test.ts) |
+
+---
+
+## 二、当前还差什么？（M1.5 本地 TUI + M2 核心工程化）
+
+### M1.5 · 本地 Pi 风格 TUI / CLI（✅ 已完成）
+让 Ithaca 从“库 + 单测”变成**每天能直接在终端里用起来、能真切体验到前台永不阻塞与非对称 Join 的个人智能体**（`tsc --noEmit` + **73 / 73** 双运行时全绿）：
+- [x] **Harness 异步事件总线与后台执行器**（[src/harness/harness.ts](../src/harness/harness.ts)）：支持 `onEvent` 实时事件流、真正的非阻塞后台 `work` 分支异步推进与完成后自动 Suffix-Only `distill`、以及前台忙时发话即时 `split`。
+- [x] **Pi / Claude Code 风格 TUI 与 Plain REPL（基于 `@earendil-works/pi-tui`，[src/cli/](../src/cli/)）**：
+  - 顶部极简状态栏（Identity / Surface / Model / Foreground / 后台在途任务数 / 待审提案数）；
+  - 干净主线对话流（实时推送后台任务进度与提案就绪提示，重启自动恢复最近主线上下文）；
+  - 永不锁死的底部输入框（含 `/` 斜杠命令自动补全与历史）；
+  - 交互式斜杠命令：`/jobs`、`/fork`、`/split`、`/steer`、`/distill`、`/compact`、`/review`（`ProposalReviewOverlay` 键盘逐项勾选结论/卡片/带彩色 diff 预览的补丁，支持 `e` 键将个人偏好背书为 `user_confirmation`）、`/inspect`（透视精确发送给 LLM 的 Prompt 与 Tool List）、`/cards`、`/surface`（现场演示 T10 私聊/群聊隔离）、`/revoke`、`/cancel`、`/model`、`/mode`、`/clear`、`/quit`；
+  - 内置 `--demo` 离线体验模式（零 API Key 走完 §01 全流程）+ 真实多厂商模型接入（经 `@earendil-works/pi-ai` 自动读取 `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` / `GEMINI_API_KEY` 等）。
+
+### M2 · 后台自动化、真隔离执行与缺页记忆
+M1 已打牢全部核心不变量与预埋字段，M2 补齐真正长期运行的 5 块拼图：
+1. **后台软阈值异步自动 `compact` 与并发调度器**
+   - 前台优先单/多槽推理调度；监测 `projected.tokenEstimate >= softLimitTokens` 自动在后台触发原生 Suffix-Only `compact` 分支，前台继续对话不阻塞，完成后在安全轮次边界原子提交（含 `stale` 裁决与硬阈值同步兜底）。
+   - 可配置自动 `split` 规则触发器（按连续工具轮数、工具输出累计体积、超时宽限窗），保留手动路径作对照。
+2. **隔离工作区后端（`worktree_copy` 真实生命周期）与可控 `bash`**
+   - 为需要运行 `bash` / 测试套件的 `work` 分支自动创建与回收隔离 `git worktree`（或 `cp --reflink=auto` 目录副本），执行结束后自动提取真实 diff 回流为 `Proposal` 补丁项，安全解锁 `exec.bash`。
+3. **崩溃核验与非文件外部副作用协议（`external_effects`）**
+   - 补齐补丁落盘处于 `applying` 状态时发生崩溃的启动自动哈希对账；按需新增 `external_effects` 表支撑非幂等外部命令/API 提交的 `prepare -> revalidate -> execute -> verify` 四段式恢复。
+4. **缺页记忆系统自动触发（`recall`）与失效传播**
+   - 基于 M1 预埋的 `FaultRequest`、`memory_cards(stale, derived_from, valid_under)` 与 `beforeTurn`/`beforeTool` 钩子：
+     - 实现去重与冷却期控制；
+     - 支持三类缺页自动触发：① 显式回指 / Zone 0 目录命中缺正文；② 动作前 `EvidenceRequirement` 证据契约缺失（阻塞动作直到查证，查不到返回 `unknown`）；③ 上游版本变化触发卡片标 `stale` 并按需惰性重验。
+5. **内核态越界审查插件（`audit` Fork）**
+   - 挂载到 `beforeTool` 的 `defer_to_branch("audit")` 接缝：针对规则判不清的自然语言软约束（如“先查，不要改默认值”），在写/执行高危动作前派生原生只读 `audit` 分支判别是否越界，零污染主线。
+
+---
+
+## 三、M3 · 远期演进与科研实验支撑
+
+1. **多端连接与常驻服务**：将单进程 Harness 暴露为本地 Daemon（HTTP / WebSocket 同步视图），支持 CLI、Web 与移动端多端实时接入同一 `private` Surface 及 `group` 桥接。
+2. **执行域升级与弹性算力**：对接容器 / Firecracker / VexelOS 级 CoW 沙箱，支持本地持久化核心按需向远端执行节点分发脱敏工作分支。
+3. **可观测埋点与三项科研对照实验**：
+   - 借助 `pi-ai` `onPayload` 与真实 `Usage` 记录 `prefixDigest`、`cacheRead`/`cacheWrite`、TTFT、Fork-to-first-result 延迟与前后台干扰；
+   - 支撑设计草案中的三项研究问题：① 延迟分叉相对普通压缩/独立子任务的独立价值；② 自主探索计算量对长期个人偏好认知偏移的影响；③ Fork 成本下降如何重塑智能体行为范式。
