@@ -247,7 +247,9 @@ async function main(): Promise<void> {
     projector,
     tools,
     model: driver,
+    autoProposeBackground: true,
     autoDistillBackground: loadedConfig.autoDistillBackground,
+    autoCompactBackground: loadedConfig.autoCompactBackground,
   });
 
   const state: CliSessionState = {

@@ -5,6 +5,7 @@ import {
   IthacaError,
   PolicyDeniedError,
   RequestConflictError,
+  StaleEpochError,
   type InspectResult,
   type IthacaHarness,
   type IthacaStore,
@@ -41,6 +42,12 @@ import type {
   WorkspaceMode,
 } from "../contracts/types.ts";
 import { createWorkspaceView } from "../workspace/index.ts";
+import {
+  buildCompactInstruction,
+  extractJsonObject,
+  parseCompactionOutput,
+  selectSafeCompactionCut,
+} from "./compaction.ts";
 
 export type HarnessEvent =
   | { type: "branch_status"; branchId: string; role: BranchRole; runStatus: string; goal: string | null }
@@ -51,7 +58,9 @@ export type HarnessEvent =
   | { type: "assistant_message"; branchId: string; eventId: string; text: string; isForeground: boolean }
   | { type: "proposal_created"; proposalId: string; branchId: string; summary: string; itemCount: number }
   | { type: "receipt_applied"; receiptId: string; proposalId: string; acceptedCount: number; rejectedCount: number }
-  | { type: "checkpoint_committed"; branchId: string; eventId: string; epochNo: number; summary: string }
+  | { type: "compaction_started"; branchId: string; tokenEstimate: number; softLimitTokens: number; mode: "async" | "sync_hard_limit" | "manual" }
+  | { type: "compaction_discarded"; branchId: string; reason: string }
+  | { type: "checkpoint_committed"; branchId: string; eventId: string; epochNo: number; summary: string; keptEvents: number }
   | { type: "branch_error"; branchId: string; message: string };
 
 export type HarnessEventListener = (event: HarnessEvent) => void;
@@ -79,7 +88,22 @@ export interface HarnessOptions {
   tools: ToolRegistry;
   model: ModelDriver;
   hooks?: HarnessHooks;
+  /** Automatically run background forks and package their final reply + staged patches into a Proposal (no extra LLM turn). */
+  autoProposeBackground?: boolean;
+  /** Opt-in: run an extra Suffix-Only LLM distill pass after background work finishes. */
   autoDistillBackground?: boolean;
+  /** Automatically run non-blocking background compaction when foreground crosses softLimitTokens (with sync fallback at hard limit). */
+  autoCompactBackground?: boolean;
+}
+
+interface PreparedCompaction {
+  branchId: string;
+  surfaceId: string;
+  payload: CheckpointEventPayload;
+  secrecy: ScopeTag[];
+  audience: ScopeTag[];
+  expectedPolicyVersion: number;
+  keptEvents: number;
 }
 
 function defaultBudgetForChild(parent: BudgetLimits, override?: Partial<BudgetLimits>): BudgetLimits {
@@ -103,21 +127,6 @@ function extractAssistantText(message: AssistantMessage): string {
     .trim();
 }
 
-function tryParseJsonObject(text: string): JsonObject | null {
-  const trimmed = text.trim();
-  const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
-  const candidate = fenced ? fenced[1]!.trim() : trimmed;
-  try {
-    const parsed: unknown = JSON.parse(candidate);
-    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-      return parsed as JsonObject;
-    }
-  } catch {
-    // Fallback to plain text when model doesn't emit JSON.
-  }
-  return null;
-}
-
 export class DefaultIthacaHarness implements IthacaHarness {
   readonly store: IthacaStore;
   readonly policy: PolicyEngine;
@@ -131,10 +140,15 @@ export class DefaultIthacaHarness implements IthacaHarness {
   private readonly abortControllers = new Map<string, AbortController>();
   private readonly preWorkAnchors = new Map<string, string>();
   private readonly activeBackgroundTasks = new Map<string, Promise<void>>();
+  private readonly activeCompactions = new Map<string, Promise<void>>();
+  private readonly compactionAbortControllers = new Map<string, AbortController>();
+  private readonly pendingCompactions = new Map<string, PreparedCompaction>();
   private readonly listeners = new Set<HarnessEventListener>();
+  private readonly autoProposeBackground: boolean;
   private readonly autoDistillBackground: boolean;
+  private readonly autoCompactBackground: boolean;
 
-  constructor(options: HarnessOptions & { autoDistillBackground?: boolean }) {
+  constructor(options: HarnessOptions) {
     this.identityId = options.identityId;
     this.workspaceRoot = options.workspaceRoot;
     this.store = options.store;
@@ -143,7 +157,9 @@ export class DefaultIthacaHarness implements IthacaHarness {
     this.tools = options.tools;
     this.model = options.model;
     this.hooks = options.hooks ?? {};
+    this.autoProposeBackground = options.autoProposeBackground ?? false;
     this.autoDistillBackground = options.autoDistillBackground ?? false;
+    this.autoCompactBackground = options.autoCompactBackground ?? false;
   }
 
   onEvent(listener: HarnessEventListener): () => void {
@@ -163,20 +179,95 @@ export class DefaultIthacaHarness implements IthacaHarness {
     }
   }
 
-  launchBackgroundWork(branchId: string, opts?: { autoDistill?: boolean }): Promise<void> {
+  private cancelBranchCompaction(branchId: string, reason: string): void {
+    const ctrl = this.compactionAbortControllers.get(branchId);
+    if (ctrl) {
+      ctrl.abort(new Error(reason));
+      this.compactionAbortControllers.delete(branchId);
+    }
+    if (this.pendingCompactions.delete(branchId)) {
+      this.emit({ type: "compaction_discarded", branchId, reason });
+    }
+  }
+
+  /**
+   * Package a completed work branch's final assistant reply and staged CoW patches
+   * directly into a Proposal without burning an extra LLM distill turn.
+   */
+  finalizeWorkProposal(branchId: string): ProposalRecord | null {
+    const branch = this.requireBranch(branchId);
+    if (branch.lifecycleStatus !== "active" || !branch.headEventId) return null;
+
+    const ancestry = this.store.getAncestry(branch.headEventId);
+    const originAnchor = branch.originAnchorId ? this.store.getAnchor(branch.originAnchorId) : null;
+    const originIdx = originAnchor ? ancestry.findIndex((e) => e.id === originAnchor.eventId) : -1;
+    const branchEvents = originIdx >= 0 ? ancestry.slice(originIdx + 1) : ancestry;
+
+    let lastAssistant: EventRecord | null = null;
+    let lastAssistantText = "";
+    for (let i = branchEvents.length - 1; i >= 0; i--) {
+      const ev = branchEvents[i]!;
+      if (ev.kind === "assistant") {
+        const text = extractAssistantText((ev.payload as { message: AssistantMessage }).message);
+        if (text) {
+          lastAssistant = ev;
+          lastAssistantText = text;
+          break;
+        }
+      }
+    }
+
+    const defaultSecrecy = branch.taint.length ? branch.taint : branch.secrecyCeiling;
+    const items: ProposalItem[] = [];
+    if (lastAssistant && lastAssistantText) {
+      items.push({
+        itemId: newId("pi"),
+        kind: "conclusion",
+        evidenceKind: "model_inference",
+        summary: lastAssistantText,
+        evidenceRefs: [lastAssistant.id],
+        scopeTags: defaultSecrecy,
+        decision: "pending",
+        adoptedReceiptId: null,
+      });
+    }
+
+    const workspace = this.makeWorkspace(branch);
+    for (const patchDraft of workspace.buildPendingPatchDrafts()) {
+      items.push({
+        itemId: newId("pi"),
+        kind: "patch",
+        evidenceKind: "tool_observation",
+        summary: `${patchDraft.operation} ${patchDraft.relativePath}`,
+        evidenceRefs: [branch.headEventId],
+        scopeTags: defaultSecrecy,
+        patchDraft,
+        decision: "pending",
+        adoptedReceiptId: null,
+      });
+    }
+
+    if (!items.length) return null;
+    const summary = lastAssistantText || branch.goal || `Completed work ${branch.id}`;
+    return this.propose(branchId, { summary, items });
+  }
+
+  launchBackgroundWork(
+    branchId: string,
+    opts?: { autoPropose?: boolean; autoDistill?: boolean },
+  ): Promise<void> {
     const existing = this.activeBackgroundTasks.get(branchId);
     if (existing) return existing;
     const task = (async () => {
       try {
         await this.runBranch(branchId);
         const finished = this.store.getBranch(branchId);
-        if (
-          finished &&
-          finished.lifecycleStatus === "active" &&
-          finished.headEventId &&
-          (opts?.autoDistill ?? this.autoDistillBackground)
-        ) {
-          await this.distill(branchId);
+        if (finished && finished.lifecycleStatus === "active" && finished.headEventId) {
+          if (opts?.autoDistill ?? this.autoDistillBackground) {
+            await this.distill(branchId);
+          } else if (opts?.autoPropose ?? this.autoProposeBackground) {
+            this.finalizeWorkProposal(branchId);
+          }
         }
       } catch (error) {
         this.emit({
@@ -190,6 +281,10 @@ export class DefaultIthacaHarness implements IthacaHarness {
     })();
     this.activeBackgroundTasks.set(branchId, task);
     return task;
+  }
+
+  isCompacting(branchId: string): boolean {
+    return this.activeCompactions.has(branchId) || this.pendingCompactions.has(branchId);
   }
 
   private requireIdentity() {
@@ -272,7 +367,7 @@ export class DefaultIthacaHarness implements IthacaHarness {
   }
 
   async waitForBackgroundWork(): Promise<void> {
-    await Promise.allSettled([...this.activeBackgroundTasks.values()]);
+    await Promise.allSettled([...this.activeBackgroundTasks.values(), ...this.activeCompactions.values()]);
   }
 
   anchor(branchId: string): AnchorRecord {
@@ -400,6 +495,7 @@ export class DefaultIthacaHarness implements IthacaHarness {
   }
 
   split(input: SplitForegroundInput): SplitForegroundResult {
+    this.cancelBranchCompaction(input.oldBranchId, "stale_after_split");
     const result = this.store.splitForeground(input);
     this.preWorkAnchors.delete(input.oldBranchId);
     this.emit({
@@ -572,6 +668,7 @@ export class DefaultIthacaHarness implements IthacaHarness {
 
   cancel(branchId: string, reason?: string): void {
     this.requireBranch(branchId);
+    this.cancelBranchCompaction(branchId, reason ?? "branch_cancelled");
     const controller = this.abortControllers.get(branchId);
     if (controller) {
       controller.abort(new Error(reason ?? "Branch cancelled"));
@@ -583,6 +680,7 @@ export class DefaultIthacaHarness implements IthacaHarness {
 
   archive(branchId: string): void {
     this.requireBranch(branchId);
+    this.cancelBranchCompaction(branchId, "branch_archived");
     this.preWorkAnchors.delete(branchId);
     this.store.archiveBranch(branchId);
   }
@@ -752,12 +850,43 @@ export class DefaultIthacaHarness implements IthacaHarness {
 
         if (this.hooks.beforeTurn) await this.hooks.beforeTurn(branch);
 
-        // Drain queued steers / fault results at every clean boundary before calling the model.
+        // Drain queued steers / fault results and flush any finished background compaction at clean boundary.
         if (this.store.listOpenToolInvocations(branchId).length === 0) {
           this.store.drainInboxAtBoundary(branchId);
+          this.flushPendingCompaction(branchId);
         }
 
-        const projected = this.project(branchId);
+        let projected = this.project(branchId);
+
+        // Hard-threshold synchronous fallback for foreground branches so active context never overflows.
+        if (
+          this.autoCompactBackground &&
+          branch.role === "main" &&
+          this.store.listOpenToolInvocations(branchId).length === 0
+        ) {
+          const liveIdentity = this.requireIdentity();
+          const hardLimit =
+            liveIdentity.config.compaction.softLimitTokens + liveIdentity.config.compaction.hardReserveTokens;
+          if (projected.tokenEstimate >= hardLimit) {
+            const inflight = this.activeCompactions.get(branchId);
+            if (inflight) {
+              await inflight.catch(() => undefined);
+              this.flushPendingCompaction(branchId);
+              projected = this.project(branchId);
+            }
+            if (projected.tokenEstimate >= hardLimit) {
+              try {
+                await this.compact(branchId, { mode: "sync_hard_limit" });
+                projected = this.project(branchId);
+              } catch (err) {
+                if (!(err instanceof RequestConflictError || err instanceof StaleEpochError)) {
+                  throw err;
+                }
+              }
+            }
+          }
+        }
+
         const estimatedReserve = Math.max(64, projected.tokenEstimate);
         this.store.reserveBudget(branchId, estimatedReserve);
 
@@ -926,6 +1055,18 @@ export class DefaultIthacaHarness implements IthacaHarness {
           }
         }
         this.preWorkAnchors.delete(branchId);
+
+        // Flush any compaction completed while this turn was running, and schedule non-blocking
+        // background compaction if foreground context crossed softLimitTokens.
+        this.flushPendingCompaction(branchId);
+        if (
+          this.autoCompactBackground &&
+          finalBranch.role === "main" &&
+          currentSurface.foregroundBranchId === branchId &&
+          this.store.listOpenToolInvocations(branchId).length === 0
+        ) {
+          this.maybeScheduleBackgroundCompaction(branchId);
+        }
       }
       return lastAssistantEvent;
     } finally {
@@ -1009,8 +1150,8 @@ export class DefaultIthacaHarness implements IthacaHarness {
               await this.runBranch(child.id);
               return { branchId: child.id, status: "completed" };
             }
-            if (this.autoDistillBackground) {
-              void this.launchBackgroundWork(child.id, { autoDistill: true });
+            if (this.autoDistillBackground || this.autoProposeBackground) {
+              void this.launchBackgroundWork(child.id);
               return { branchId: child.id, status: "running" };
             }
             return { branchId: child.id, status: "queued" };
@@ -1079,7 +1220,7 @@ export class DefaultIthacaHarness implements IthacaHarness {
     const projected = this.project(branchId, {
       kind: "distill",
       instruction:
-        'Summarize your findings from this branch as a compact JSON object: {"conclusion": string, "evidence": string[], "proposedCards": [{"scope": "project"|"personal"|"working", "title": string, "body": string, "evidenceRefs": string[]}]}. Do not call external tools.',
+        'Summarize your findings from this branch as a single JSON object: {"conclusion": string, "evidence": string[], "proposedCards": [{"scope": "project"|"working", "title": string, "body": string, "evidenceRefs": string[]}]}. Leave "proposedCards" empty unless there is a durable project-level fact worth reusing in future tasks; never propose "personal" preference cards from a work branch. Do not call tools.',
     });
 
     const reserve = Math.max(64, projected.tokenEstimate);
@@ -1103,7 +1244,7 @@ export class DefaultIthacaHarness implements IthacaHarness {
     }
 
     const rawText = extractAssistantText(message);
-    const parsed = tryParseJsonObject(rawText);
+    const parsed = extractJsonObject(rawText);
     const conclusion =
       (typeof parsed?.conclusion === "string" && parsed.conclusion.trim()) ||
       rawText ||
@@ -1205,29 +1346,85 @@ export class DefaultIthacaHarness implements IthacaHarness {
     return this.propose(branchId, { summary: conclusion, items });
   }
 
-  /**
-   * Native Fork Compact (`compact`):
-   * Suffix-Only prefix-preserving single-turn compaction from the branch's live native context.
-   * Preserves dual boundaries (`inputHeadEventId` vs `coveredThroughEventId`) and commits via Store CAS (T13).
-   */
-  async compact(branchId: string, opts?: { keepRecentEvents?: number; coveredThroughEventId?: string }): Promise<EventRecord> {
+  private resolveCompactionPlan(
+    branch: BranchRecord,
+    opts?: { keepRecentEvents?: number; coveredThroughEventId?: string; strictTokenBudget?: boolean },
+  ) {
+    if (!branch.headEventId) return null;
+    const identity = this.requireIdentity();
+    const ancestry = this.store.getAncestry(branch.headEventId);
+    const prevCheckpoint = branch.activeCheckpointEventId
+      ? (this.store.getEvent(branch.activeCheckpointEventId)?.payload as CheckpointEventPayload | undefined)
+      : undefined;
+
+    const modelTools = this.effectiveToolsForBranch(branch);
+    const snap = this.store.getBranchProjectionInput(branch.id, { modelTools });
+
+    let cut = selectSafeCompactionCut({
+      ancestry,
+      toolInvocationsByAssistantEvent: snap.toolInvocationsByAssistantEvent,
+      prevCoveredThroughEventId: prevCheckpoint?.coveredThroughEventId ?? null,
+      keepRecentTokens: identity.config.compaction.keepRecentTokens,
+      keepRecentEvents: opts?.keepRecentEvents,
+      explicitCoveredThroughEventId: opts?.coveredThroughEventId,
+    });
+
+    // For manual `/compact` on short histories that fit inside keepRecentTokens, fall back to keeping 2 recent events.
+    if (!cut && !opts?.strictTokenBudget && opts?.keepRecentEvents === undefined && opts?.coveredThroughEventId === undefined) {
+      cut = selectSafeCompactionCut({
+        ancestry,
+        toolInvocationsByAssistantEvent: snap.toolInvocationsByAssistantEvent,
+        prevCoveredThroughEventId: prevCheckpoint?.coveredThroughEventId ?? null,
+        keepRecentTokens: identity.config.compaction.keepRecentTokens,
+        keepRecentEvents: 2,
+      });
+    }
+
+    if (!cut) return null;
+    return {
+      ancestry,
+      prevEpoch: prevCheckpoint?.epochNo ?? 0,
+      inputHeadEventId: branch.headEventId,
+      cut,
+    };
+  }
+
+  private async prepareCompaction(
+    branchId: string,
+    opts?: {
+      keepRecentEvents?: number;
+      coveredThroughEventId?: string;
+      strictTokenBudget?: boolean;
+      mode?: "async" | "sync_hard_limit" | "manual";
+      signal?: AbortSignal;
+    },
+  ): Promise<PreparedCompaction | null> {
     const branch = this.requireBranch(branchId);
     const identity = this.requireIdentity();
     const surface = this.requireSurface(branch.surfaceId);
     if (!branch.headEventId) {
+      if (opts?.strictTokenBudget) return null;
       throw new RequestConflictError(`Branch ${branchId} has no events to compact`);
     }
 
-    const ancestry = this.store.getAncestry(branch.headEventId);
-    const inputHeadEventId = branch.headEventId;
-    const keepRecent = Math.max(0, opts?.keepRecentEvents ?? 2);
-    const defaultCutIdx = Math.max(0, ancestry.length - 1 - keepRecent);
-    const coveredThroughEventId = opts?.coveredThroughEventId ?? ancestry[defaultCutIdx]!.id;
+    const plan = this.resolveCompactionPlan(branch, opts);
+    if (!plan) {
+      if (opts?.strictTokenBudget) return null;
+      throw new RequestConflictError(`No eligible safe cut to compact on branch ${branchId}`);
+    }
 
+    const { ancestry, prevEpoch, inputHeadEventId, cut } = plan;
     const projected = this.project(branchId, {
       kind: "compact",
-      instruction:
-        'Produce a high-fidelity compaction checkpoint as JSON: {"summary": string, "activeConstraints": string[], "openQuestions": string[]}. Preserve exact disagreements, constraints, and unresolved commitments.',
+      instruction: buildCompactInstruction({ prevEpoch, keptEventCount: cut.keptCount }),
+    });
+
+    this.emit({
+      type: "compaction_started",
+      branchId,
+      tokenEstimate: projected.tokenEstimate,
+      softLimitTokens: identity.config.compaction.softLimitTokens,
+      mode: opts?.mode ?? "manual",
     });
 
     const reserve = Math.max(64, projected.tokenEstimate);
@@ -1238,6 +1435,7 @@ export class DefaultIthacaHarness implements IthacaHarness {
         branch,
         modelRef: this.resolveModelRef("compact"),
         projected,
+        signal: opts?.signal,
       });
       message = res.message;
     } finally {
@@ -1251,23 +1449,9 @@ export class DefaultIthacaHarness implements IthacaHarness {
     }
 
     const rawText = extractAssistantText(message);
-    const parsed = tryParseJsonObject(rawText);
-    const summary =
-      (typeof parsed?.summary === "string" && parsed.summary.trim()) ||
-      rawText ||
-      `Compacted history through ${coveredThroughEventId}`;
-    const rescuedConstraints = Array.isArray(parsed?.activeConstraints)
-      ? parsed.activeConstraints.filter((x): x is string => typeof x === "string")
-      : [];
-    const openQuestions = Array.isArray(parsed?.openQuestions)
-      ? parsed.openQuestions.filter((x): x is string => typeof x === "string")
-      : [];
+    const parsed = parseCompactionOutput(rawText, `Compacted history through ${cut.coveredThroughEventId}`);
 
-    const prevEpoch = branch.activeCheckpointEventId
-      ? ((this.store.getEvent(branch.activeCheckpointEventId)?.payload as CheckpointEventPayload | undefined)?.epochNo ?? 0)
-      : 0;
-
-    const cutIdx = ancestry.findIndex((e) => e.id === coveredThroughEventId);
+    const cutIdx = cut.cutIndex >= 0 ? cut.cutIndex : ancestry.findIndex((e) => e.id === cut.coveredThroughEventId);
     const coveredSlice = cutIdx >= 0 ? ancestry.slice(0, cutIdx + 1) : ancestry;
     const taintCeiling = this.policy.unionScopes(
       ...coveredSlice.map((e) => e.secrecy),
@@ -1277,31 +1461,168 @@ export class DefaultIthacaHarness implements IthacaHarness {
     const payload: CheckpointEventPayload = {
       epochNo: prevEpoch + 1,
       inputHeadEventId,
-      coveredThroughEventId,
-      summary,
-      rescuedConstraints,
-      openQuestions,
+      coveredThroughEventId: cut.coveredThroughEventId,
+      summary: parsed.summary,
+      rescuedConstraints: parsed.rescuedConstraints,
+      openQuestions: parsed.openQuestions,
+      ...(parsed.keyDecisions.length ? { keyDecisions: parsed.keyDecisions } : {}),
+      ...(parsed.userIntentVerbatim.length ? { userIntentVerbatim: parsed.userIntentVerbatim } : {}),
       derivedFromEventIds: coveredSlice.map((e) => e.id),
       derivedFromCardIds: projected.activeCardIds,
       taintCeiling,
       policyVersion: identity.policyVersion,
     };
 
-    const { checkpointEvent } = this.store.commitCheckpoint({
+    return {
       branchId,
+      surfaceId: surface.id,
       payload,
       secrecy: taintCeiling,
       audience: surface.allowedScopes,
       expectedPolicyVersion: identity.policyVersion,
+      keptEvents: cut.keptCount,
+    };
+  }
+
+  private commitPreparedCompaction(prepared: PreparedCompaction, requireForeground: boolean): EventRecord | null {
+    const branch = this.store.getBranch(prepared.branchId);
+    if (!branch || branch.lifecycleStatus !== "active") {
+      this.emit({ type: "compaction_discarded", branchId: prepared.branchId, reason: "branch_inactive" });
+      return null;
+    }
+    if (requireForeground) {
+      const surface = this.store.getSurface(prepared.surfaceId);
+      if (!surface || surface.foregroundBranchId !== prepared.branchId) {
+        this.emit({ type: "compaction_discarded", branchId: prepared.branchId, reason: "stale_after_split" });
+        return null;
+      }
+    }
+    const { checkpointEvent } = this.store.commitCheckpoint({
+      branchId: prepared.branchId,
+      payload: prepared.payload,
+      secrecy: prepared.secrecy,
+      audience: prepared.audience,
+      expectedPolicyVersion: prepared.expectedPolicyVersion,
     });
     this.emit({
       type: "checkpoint_committed",
-      branchId,
+      branchId: prepared.branchId,
       eventId: checkpointEvent.id,
-      epochNo: payload.epochNo,
-      summary: payload.summary,
+      epochNo: prepared.payload.epochNo,
+      summary: prepared.payload.summary,
+      keptEvents: prepared.keptEvents,
     });
     return checkpointEvent;
+  }
+
+  private flushPendingCompaction(branchId: string): EventRecord | null {
+    const pending = this.pendingCompactions.get(branchId);
+    if (!pending) return null;
+    if (this.store.listOpenToolInvocations(branchId).length > 0) return null;
+    this.pendingCompactions.delete(branchId);
+    try {
+      return this.commitPreparedCompaction(pending, true);
+    } catch (error) {
+      if (error instanceof StaleEpochError || error instanceof RequestConflictError) {
+        this.emit({ type: "compaction_discarded", branchId, reason: error.message });
+        return null;
+      }
+      throw error;
+    }
+  }
+
+  /**
+   * Schedule a non-blocking background Suffix-Only compaction when a foreground branch
+   * crosses `softLimitTokens`. Foreground stays completely interactive while compaction runs;
+   * the resulting checkpoint commits atomically at the next clean boundary (or discards cleanly
+   * if superseded by a split or policy revocation).
+   */
+  maybeScheduleBackgroundCompaction(branchId: string): Promise<void> | null {
+    const existing = this.activeCompactions.get(branchId);
+    if (existing) return existing;
+
+    const branch = this.store.getBranch(branchId);
+    if (!branch || branch.lifecycleStatus !== "active" || !branch.headEventId) return null;
+    const surface = this.store.getSurface(branch.surfaceId);
+    if (!surface || surface.foregroundBranchId !== branchId) return null;
+
+    const identity = this.requireIdentity();
+    const projected = this.project(branchId);
+    if (projected.tokenEstimate < identity.config.compaction.softLimitTokens) return null;
+
+    const plan = this.resolveCompactionPlan(branch, { strictTokenBudget: true });
+    if (!plan) return null;
+
+    const controller = new AbortController();
+    this.compactionAbortControllers.set(branchId, controller);
+
+    const task = (async () => {
+      try {
+        const prepared = await this.prepareCompaction(branchId, {
+          strictTokenBudget: true,
+          mode: "async",
+          signal: controller.signal,
+        });
+        if (!prepared || controller.signal.aborted) return;
+
+        const current = this.store.getBranch(branchId);
+        const currentSurface = current ? this.store.getSurface(current.surfaceId) : null;
+        if (
+          !current ||
+          current.lifecycleStatus !== "active" ||
+          !currentSurface ||
+          currentSurface.foregroundBranchId !== branchId
+        ) {
+          this.emit({ type: "compaction_discarded", branchId, reason: "stale_after_split" });
+          return;
+        }
+
+        // If foreground is idle at a clean boundary, commit immediately; otherwise defer to next turn boundary.
+        this.pendingCompactions.set(branchId, prepared);
+        if (current.runStatus === "idle" && this.store.listOpenToolInvocations(branchId).length === 0) {
+          this.flushPendingCompaction(branchId);
+        }
+      } catch (error) {
+        if (controller.signal.aborted) {
+          this.emit({ type: "compaction_discarded", branchId, reason: "aborted" });
+        } else if (error instanceof StaleEpochError || error instanceof RequestConflictError) {
+          this.emit({ type: "compaction_discarded", branchId, reason: error.message });
+        } else {
+          this.emit({
+            type: "branch_error",
+            branchId,
+            message: error instanceof Error ? error.message : String(error),
+          });
+        }
+      } finally {
+        this.compactionAbortControllers.delete(branchId);
+        this.activeCompactions.delete(branchId);
+      }
+    })();
+
+    this.activeCompactions.set(branchId, task);
+    return task;
+  }
+
+  /**
+   * Native Fork Compact (`compact`):
+   * Suffix-Only prefix-preserving single-turn compaction from the branch's live native context.
+   * Preserves recent verbatim turns per `keepRecentTokens` (or explicit `keepRecentEvents`),
+   * maintains dual boundaries (`inputHeadEventId` vs `coveredThroughEventId`), and commits via Store CAS (T13).
+   */
+  async compact(
+    branchId: string,
+    opts?: { keepRecentEvents?: number; coveredThroughEventId?: string; mode?: "manual" | "sync_hard_limit" },
+  ): Promise<EventRecord> {
+    const prepared = await this.prepareCompaction(branchId, {
+      keepRecentEvents: opts?.keepRecentEvents,
+      coveredThroughEventId: opts?.coveredThroughEventId,
+      mode: opts?.mode ?? "manual",
+    });
+    if (!prepared) {
+      throw new RequestConflictError(`No eligible safe cut to compact on branch ${branchId}`);
+    }
+    return this.commitPreparedCompaction(prepared, false)!;
   }
 }
 

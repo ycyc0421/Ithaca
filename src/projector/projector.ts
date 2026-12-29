@@ -194,9 +194,13 @@ export class DefaultProjector implements Projector {
       const boundary = events.findIndex(event => event.id === checkpoint.coveredThroughEventId);
       if (boundary >= 0 && checkpoint.policyVersion === identity.policyVersion &&
           canFlow(activeCheckpoint.secrecy) && canFlow(checkpoint.taintCeiling)) {
-        const { summary, rescuedConstraints, openQuestions } = checkpoint;
+        const { summary, rescuedConstraints, openQuestions, keyDecisions, userIntentVerbatim } = checkpoint;
         messages.push(user(dataBlock("compaction_checkpoint", {
-          summary, rescuedConstraints, openQuestions,
+          summary,
+          rescuedConstraints,
+          openQuestions,
+          ...(keyDecisions?.length ? { keyDecisions } : {}),
+          ...(userIntentVerbatim?.length ? { userIntentVerbatim } : {}),
         }), activeCheckpoint.createdAt));
         events = events.slice(boundary + 1);
       } else {

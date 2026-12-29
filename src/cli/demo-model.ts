@@ -52,7 +52,9 @@ export function createDemoModelDriver(workspaceRoot: string): ScriptedModelDrive
       return assistantText(
         JSON.stringify({
           summary: "Continued architectural discussion on Fork vs free rollback; work stayed isolated in background branches.",
+          userIntentVerbatim: ["If rollback is free, why fork?"],
           activeConstraints: ["Keep foreground clean", "Do not modify defaults without explicit review"],
+          keyDecisions: ["Isolate background edits in virtual_overlay until explicit /review join"],
           openQuestions: ["When does zero-cost rollback leave independent value for Fork?"],
         }),
       );

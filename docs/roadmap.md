@@ -30,9 +30,10 @@
 
 ### M2 · 后台自动化、真隔离执行与缺页记忆
 M1 已打牢全部核心不变量与预埋字段，M2 补齐真正长期运行的 5 块拼图：
-1. **后台软阈值异步自动 `compact` 与并发调度器**
-   - 前台优先单/多槽推理调度；监测 `projected.tokenEstimate >= softLimitTokens` 自动在后台触发原生 Suffix-Only `compact` 分支，前台继续对话不阻塞，完成后在安全轮次边界原子提交（含 `stale` 裁决与硬阈值同步兜底）。
-   - 可配置自动 `split` 规则触发器（按连续工具轮数、工具输出累计体积、超时宽限窗），保留手动路径作对照。
+1. **后台软阈值异步自动 `compact` 与精简工作收口**（✅ 已完成核心链路）
+   - 监测 `projected.tokenEstimate >= softLimitTokens` 自动在后台派生 Suffix-Only `compact` 分支，前台继续对话零阻塞，完成后在安全轮次边界原子提交（按 `keepRecentTokens` 保住最近几轮原文且不劈开工具组、多 Epoch 增量承接、撞上 `split` / T11 撤权自动判 `stale` 放弃，触达硬阈值同步兜底）。
+   - 后台 `work` 分支正常完工直接以最终回复 + CoW 补丁收口成待审 `Proposal`（零多余 LLM 轮次），`distill` 保留给手动与失败分支抽诊断。
+   - 后续补齐：可配置自动 `split` 规则触发器（按连续工具轮数、工具输出累计体积、超时宽限窗）与多槽并发调度。
 2. **隔离工作区后端（`worktree_copy` 真实生命周期）与可控 `bash`**
    - 为需要运行 `bash` / 测试套件的 `work` 分支自动创建与回收隔离 `git worktree`（或 `cp --reflink=auto` 目录副本），执行结束后自动提取真实 diff 回流为 `Proposal` 补丁项，安全解锁 `exec.bash`。
 3. **崩溃核验与非文件外部副作用协议（`external_effects`）**
