@@ -17,15 +17,16 @@
 
 ## 二、当前还差什么？（M1.5 本地 TUI + M2 核心工程化）
 
-### M1.5 · 本地 Pi 风格 TUI / CLI（✅ 已完成）
-让 Ithaca 从“库 + 单测”变成**每天能直接在终端里用起来、能真切体验到前台永不阻塞与非对称 Join 的个人智能体**（`tsc --noEmit` + **73 / 73** 双运行时全绿）：
+### M1.5 · 本地 Pi 风格 TUI / CLI 与 `~/.ithaca/` 个人配置（✅ 已完成）
+让 Ithaca 从“库 + 单测”变成**每天能直接在终端里用起来、能真切体验到前台永不阻塞与非对称 Join 的个人智能体**（`tsc --noEmit` + **76 / 76** 双运行时全绿）：
+- [x] **全局 `~/.ithaca/` 配置与 `0600` 凭证存储**（[src/config/](../src/config/)）：个人主库 `data/ithaca.sqlite` 跨工作区延续同一 `Identity`、`data/demo.sqlite` 隔离体验、`config.json` 支持 `roleModels` 与自定义/代理 Provider（含本地无 Key Ollama/vLLM）、`auth.json` 实现 `pi-ai` `CredentialStore`、`<workspace>/.ithaca/config.json` 严格限制仅允许安全子集覆盖（阻断 `providers`/`systemPrompt`/`name` 劫持）。
 - [x] **Harness 异步事件总线与后台执行器**（[src/harness/harness.ts](../src/harness/harness.ts)）：支持 `onEvent` 实时事件流、真正的非阻塞后台 `work` 分支异步推进与完成后自动 Suffix-Only `distill`、以及前台忙时发话即时 `split`。
 - [x] **Pi / Claude Code 风格 TUI 与 Plain REPL（基于 `@earendil-works/pi-tui`，[src/cli/](../src/cli/)）**：
   - 顶部极简状态栏（Identity / Surface / Model / Foreground / 后台在途任务数 / 待审提案数）；
   - 干净主线对话流（实时推送后台任务进度与提案就绪提示，重启自动恢复最近主线上下文）；
   - 永不锁死的底部输入框（含 `/` 斜杠命令自动补全与历史）；
-  - 交互式斜杠命令：`/jobs`、`/fork`、`/split`、`/steer`、`/distill`、`/compact`、`/review`（`ProposalReviewOverlay` 键盘逐项勾选结论/卡片/带彩色 diff 预览的补丁，支持 `e` 键将个人偏好背书为 `user_confirmation`）、`/inspect`（透视精确发送给 LLM 的 Prompt 与 Tool List）、`/cards`、`/surface`（现场演示 T10 私聊/群聊隔离）、`/revoke`、`/cancel`、`/model`、`/mode`、`/clear`、`/quit`；
-  - 内置 `--demo` 离线体验模式（零 API Key 走完 §01 全流程）+ 真实多厂商模型接入（经 `@earendil-works/pi-ai` 自动读取 `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` / `GEMINI_API_KEY` 等）。
+  - 交互式斜杠命令：`/jobs`、`/fork`、`/split`、`/steer`、`/distill`、`/compact`、`/review`（`ProposalReviewOverlay` 键盘逐项勾选结论/卡片/带彩色 diff 预览的补丁，支持 `e` 键将个人偏好背书为 `user_confirmation`）、`/inspect`（透视精确发送给 LLM 的 Prompt 与 Tool List）、`/cards`、`/surface`（现场演示 T10 私聊/群聊隔离）、`/revoke`、`/cancel`、`/model`、`/mode`、`/config`、`/auth`、`/clear`、`/quit`；
+  - 内置 `--demo` 离线体验模式（零 API Key 走完 §01 全流程）+ 真实多厂商模型接入（经 `@earendil-works/pi-ai` 自动读取 `~/.ithaca/auth.json`、`~/.ithaca/config.json` 与 `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` / `GEMINI_API_KEY` 等）。
 
 ### M2 · 后台自动化、真隔离执行与缺页记忆
 M1 已打牢全部核心不变量与预埋字段，M2 补齐真正长期运行的 5 块拼图：

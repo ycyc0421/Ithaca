@@ -1,4 +1,7 @@
 import type { SlashCommand } from "@earendil-works/pi-tui";
+import type { FileCredentialStore } from "../config/auth-store.ts";
+import { initConfigFile, type LoadedIthacaConfig } from "../config/config.ts";
+import type { IthacaPaths } from "../config/paths.ts";
 import type { DefaultIthacaHarness } from "../harness/harness.ts";
 import type { JoinSelectionItem, ProposalRecord } from "../contracts/types.ts";
 import { ansi, shortId } from "./theme.ts";
@@ -9,6 +12,9 @@ export interface CliSessionState {
   workspaceRoot: string;
   dbPath: string;
   modeLabel: string;
+  paths?: IthacaPaths;
+  config?: LoadedIthacaConfig;
+  authStore?: FileCredentialStore;
   availableModels?: Array<{ provider: string; modelId: string }>;
 }
 
@@ -38,6 +44,8 @@ export const SLASH_COMMANDS: SlashCommand[] = [
   { name: "cancel", description: "Cancel a background work branch", argumentHint: "<branchId>" },
   { name: "mode", description: "Switch forkMode: model_assisted | harness_driven", argumentHint: "<forkMode>" },
   { name: "model", description: "Show or switch default model (provider/modelId)", argumentHint: "[provider/modelId]" },
+  { name: "config", description: "Show ~/.ithaca paths & active config (or /config init)", argumentHint: "[init]" },
+  { name: "auth", description: "Manage ~/.ithaca/auth.json credentials (0600)", argumentHint: "[set|remove ...]" },
   { name: "clear", description: "Clear screen (persisted SQLite history is untouched)" },
   { name: "quit", description: "Exit Ithaca cleanly" },
 ];
@@ -170,6 +178,7 @@ export async function executeSlashCommand(
         output: [
           ansi.bold(`Identity: ${identity.name} (${shortId(identity.id)})`),
           `  Mode       : ${state.modeLabel}`,
+          ...(state.paths ? [`  Home Dir   : ${state.paths.homeDir}`] : []),
           `  Workspace  : ${state.workspaceRoot}`,
           `  SQLite DB  : ${state.dbPath}`,
           `  Surface    : ${surface.id} (${surface.audienceKind}) · allowed=[${surface.allowedScopes.join(", ")}]`,
@@ -466,6 +475,81 @@ export async function executeSlashCommand(
         defaultModel: { provider, modelId },
       });
       return { output: `${ansi.green("✓ Active model")} -> ${ansi.cyan(`${provider}/${modelId}`)}` };
+    }
+
+    case "config": {
+      const paths = state.paths;
+      if (!paths) {
+        return { output: ansi.gray(`SQLite DB: ${state.dbPath} (no home config attached)`) };
+      }
+      if (rest === "init") {
+        const res = initConfigFile(paths.configPath);
+        return {
+          output: res.created
+            ? `${ansi.green("✓ Created starter config")} at ${res.path}`
+            : ansi.yellow(`Config already exists at ${res.path} (left untouched).`),
+        };
+      }
+      const cfg = state.config;
+      const storedCreds = state.authStore ? await state.authStore.list() : [];
+      const customProviders = cfg ? Object.entries(cfg.providers) : [];
+      const roleModelLines = cfg?.roleModels
+        ? Object.entries(cfg.roleModels).map(([r, m]) => `${r}=${m!.provider}/${m!.modelId}`)
+        : [];
+      return {
+        output: [
+          ansi.bold("Ithaca Configuration (~/.ithaca)"),
+          `  Home Dir       : ${paths.homeDir}`,
+          `  User Config    : ${paths.configPath} ${cfg?.loadedGlobalConfig ? ansi.green("(loaded)") : ansi.gray("(not created; run /config init)")}`,
+          `  Project Config : ${paths.projectConfigPath} ${cfg?.loadedProjectConfig ? ansi.green("(loaded, safe subset)") : ansi.gray("(none)")}`,
+          ...(cfg?.ignoredProjectKeys.length
+            ? [ansi.yellow(`  Ignored Keys   : [${cfg.ignoredProjectKeys.join(", ")}] (blocked from repo-local config)`)]
+            : []),
+          `  Auth Store     : ${paths.authPath} (${storedCreds.length} stored provider(s): ${storedCreds.map((c) => `${c.providerId}:${c.type}`).join(", ") || "none"})`,
+          `  SQLite DB      : ${paths.dbPath}`,
+          `  Blob Store     : ${paths.blobDir}`,
+          `  Fork Mode      : ${identity.config.forkMode} · autoDistill=${cfg?.autoDistillBackground ?? true}`,
+          `  Role Models    : ${roleModelLines.join(", ") || "(defaultModel for all roles)"}`,
+          `  Custom Provs   : ${customProviders.map(([id, p]) => `${id} -> ${p.baseUrl}`).join(", ") || "(built-in only)"}`,
+        ].join("\n"),
+      };
+    }
+
+    case "auth": {
+      if (!state.authStore) {
+        return { output: ansi.yellow("No auth.json store attached in this session.") };
+      }
+      const parts = rest.split(/\s+/).filter(Boolean);
+      const sub = parts[0]?.toLowerCase();
+      if (!sub || sub === "list") {
+        const creds = await state.authStore.list();
+        const lines = [
+          ansi.bold(`Stored Credentials (${state.authStore.filePath}, mode 0600):`),
+          ...(creds.length
+            ? creds.map((c) => `  • ${ansi.cyan(c.providerId)} (${c.type})`)
+            : [ansi.gray("  (none stored; env vars like ANTHROPIC_API_KEY / OPENAI_API_KEY / GEMINI_API_KEY also work)")]),
+          ansi.gray("Usage: /auth set <provider> <apiKey>  |  /auth remove <provider>"),
+        ];
+        return { output: lines.join("\n") };
+      }
+      if (sub === "set") {
+        const providerId = parts[1];
+        const key = parts.slice(2).join(" ").trim();
+        if (!providerId || !key) {
+          return { output: ansi.yellow("Usage: /auth set <provider> <apiKey>") };
+        }
+        await state.authStore.setApiKey(providerId, key);
+        return {
+          output: `${ansi.green("✓ Saved API key")} for ${ansi.cyan(providerId)} in ${state.authStore.filePath} (0600). Restart Ithaca to activate if currently in DEMO mode.`,
+        };
+      }
+      if (sub === "remove" || sub === "delete" || sub === "rm") {
+        const providerId = parts[1];
+        if (!providerId) return { output: ansi.yellow("Usage: /auth remove <provider>") };
+        await state.authStore.delete(providerId);
+        return { output: `${ansi.yellow("✓ Removed stored credential")} for ${ansi.cyan(providerId)}.` };
+      }
+      return { output: ansi.yellow("Usage: /auth [list | set <provider> <apiKey> | remove <provider>]") };
     }
 
     case "clear":

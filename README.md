@@ -23,8 +23,23 @@ Ithaca 是一个不依赖操作系统内核或虚拟机沙箱的早期个人智�
 ```bash
 pnpm install
 pnpm run test        # tsc --noEmit + node --test (Node 24) + bun test (Bun 1.4)
-pnpm run cli:demo    # 离线启动 Pi 风格本地 TUI（零 API Key 走完 §01 全流程）
-pnpm run cli         # 启动本地 TUI（自动识别 ANTHROPIC/OPENAI/GEMINI 等 API Key，无 Key 自动回退 Demo）
+pnpm run cli:demo    # 离线启动 Pi 风格本地 TUI（零 API Key 走完 §01 全流程，使用 ~/.ithaca/data/demo.sqlite）
+pnpm run cli         # 启动本地 TUI（读取 ~/.ithaca/config.json、~/.ithaca/auth.json 与环境变量；无 Key 自动回退 Demo）
+```
+
+### 个人目录布局（`~/.ithaca/`，支持 `ITHACA_HOME` / `--home` 覆盖）
+
+```text
+~/.ithaca/
+├── config.json          # 个人配置（默认模型、roleModels、forkMode、预算、自定义 provider/baseUrl）
+├── auth.json            # 供应商 API Key / OAuth 凭证（原子写入，权限 0600，绝不输出明文）
+└── data/
+    ├── ithaca.sqlite    # 单一长期个人智能体主库（跨工作区延续同一个你）
+    ├── demo.sqlite      # --demo 模式隔离体验库
+    └── blobs/           # >32KB 大输出与补丁内容寻址溢出目录
+
+<workspace>/.ithaca/
+└── config.json          # 可选项目级安全覆盖（仅允许追加 extraDeny / 调低预算 / 切换模型，禁止劫持 provider 与系统提示词）
 ```
 
 ---
@@ -40,13 +55,15 @@ src/
 ├── workspace/       # 每分支 CoW VirtualOverlayFS（读己所写 + 3-way 哈希补丁核验）
 ├── tools/           # 角色裁剪极简工具面（read/write/edit/bash/fork 与内核只读/整理工具）
 ├── model/           # @earendil-works/pi-ai 适配层 + 确定性 ScriptedModelDriver
+├── config/          # ~/.ithaca 配置分层合并、0600 auth.json CredentialStore 与自定义 Provider 注册
 ├── harness/         # 核心编排核（挂起+按需 Split、Trap 门控、异步事件流、distill/compact/join/inspect）
-└── cli/             # 本地 Pi 风格 TUI / CLI（@earendil-works/pi-tui + /review 交互式提案审查）
+└── cli/             # 本地 Pi 风格 TUI / CLI（@earendil-works/pi-tui + /review 交互式提案审查 + /config /auth）
 test/
 ├── schema-smoke.test.ts
 ├── store.test.ts
 ├── policy-projector.test.ts
 ├── workspace-tools-model.test.ts
 ├── acceptance-t01-t14.test.ts   # 设计验收矩阵 T01–T14 + §01 全剧本
+├── config.test.ts               # ~/.ithaca 路径、配置分层安全边界与 auth.json 集成测试
 └── cli.test.ts                  # 本地 TUI / 斜杠命令 / Review Overlay / 独立进程验证
 ```

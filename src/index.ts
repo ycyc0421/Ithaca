@@ -8,3 +8,4 @@ export * from "./workspace/index.ts";
 export * from "./tools/index.ts";
 export * from "./model/index.ts";
 export * from "./harness/index.ts";
+export * from "./config/index.ts";

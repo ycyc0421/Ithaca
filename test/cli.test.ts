@@ -174,20 +174,26 @@ describe("Local CLI / Pi-TUI Engine", () => {
     assert.match(compactRes.output ?? "", /Compacted foreground/);
   });
 
-  it("runs src/cli/main.ts --demo --plain end-to-end as a standalone process", () => {
+  it("runs src/cli/main.ts --demo --plain end-to-end with isolated ITHACA_HOME and /config /auth", () => {
     const dir = mkdtempSync(join(tmpdir(), "ithaca-cli-proc-"));
-    dirs.push(dir);
+    const homeDir = mkdtempSync(join(tmpdir(), "ithaca-cli-home-"));
+    dirs.push(dir, homeDir);
     const out = execFileSync(
       process.execPath,
       [join(process.cwd(), "src/cli/main.ts"), "--demo", "--plain", "--workspace", dir],
       {
-        input: "/status\nIf rollback is free, why fork?\n/inspect\n/quit\n",
+        env: { ...process.env, ITHACA_HOME: homeDir },
+        input: "/status\n/config init\n/config\n/auth set openai sk-demo-123\n/auth\n/auth remove openai\nIf rollback is free, why fork?\n/inspect\n/quit\n",
         encoding: "utf8",
         timeout: 15_000,
       },
     );
     assert.match(out, /Ithaca \(plain mode\)/);
     assert.match(out, /Identity: Ithaca/);
+    assert.match(out, /Created starter config/);
+    assert.match(out, /Saved API key.*openai/);
+    assert.doesNotMatch(out, /sk-demo-123/);
+    assert.match(out, /Removed stored credential.*openai/);
     assert.match(out, /Fork.*still adds three things/i);
     assert.match(out, /Projected LLM Request/);
   });

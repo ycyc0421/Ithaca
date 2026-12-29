@@ -184,8 +184,10 @@ export async function runTuiApp(harness: DefaultIthacaHarness, state: CliSession
   appendNotice(
     [
       `${ansi.bold(ansi.brightCyan("Ithaca"))} ${ansi.gray("· Minimalist Forkable Personal Agent Harness")}`,
-      ansi.gray(`workspace: ${state.workspaceRoot} · db: ${state.dbPath} · ${state.modeLabel}`),
-      ansi.gray("Type a message to chat, or /help for commands (/fork, /split, /review, /inspect, /surface)."),
+      ansi.gray(
+        `${state.paths ? `home: ${state.paths.homeDir} · ` : ""}workspace: ${state.workspaceRoot} · ${state.modeLabel}`,
+      ),
+      ansi.gray("Type a message to chat, or /help for commands (/config, /auth, /fork, /split, /review, /inspect)."),
     ].join("\n"),
   );
   if (recovered.interruptedBranches.length > 0) {
