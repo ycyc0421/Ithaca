@@ -5,12 +5,15 @@ import { join } from "node:path";
 import { afterEach, describe, it } from "node:test";
 import {
   buildConfiguredModels,
+  describeModel,
   ensureIthacaHome,
   FileCredentialStore,
   initConfigFile,
   loadIthacaConfig,
   resolveIthacaPaths,
+  writeGlobalModelChoice,
 } from "../src/config/index.ts";
+import { resolveReasoning } from "../src/model/index.ts";
 
 const tempDirs: string[] = [];
 
@@ -267,5 +270,82 @@ describe("Ithaca ~/.ithaca Configuration & Credential Store", () => {
 
     await store.delete("openai");
     assert.equal(await store.read("openai"), undefined);
+  });
+
+  it("derives exact model thinking levels from config, blocks repo-local reasoningEffort, and updates config.json atomically", () => {
+    const homeDir = makeTempDir("ithaca-think-home-");
+    const ws = makeTempDir("ithaca-think-ws-");
+    const paths = resolveIthacaPaths({ workspaceRoot: ws, homeOverride: homeDir });
+    ensureIthacaHome(paths);
+
+    writeFileSync(
+      paths.configPath,
+      JSON.stringify(
+        {
+          name: "Ithaca",
+          defaultModel: "magpie/chatgpt-api/gpt-6.3-astra",
+          reasoningEffort: "medium",
+          providers: {
+            magpie: {
+              api: "openai-responses",
+              baseUrl: "http://127.0.0.1:3425/v1",
+              allowKeyless: true,
+              models: [
+                { id: "chatgpt-api/gpt-6.3-astra", reasoning: true, thinkingLevels: ["low", "medium", "high", "xhigh"] },
+                { id: "chatgpt-api/gpt-6.2-sol", reasoning: true },
+                { id: "plain-fast", reasoning: false },
+              ],
+            },
+          },
+        },
+        null,
+        2,
+      ) + "\n",
+      "utf8",
+    );
+
+    mkdirSync(join(ws, ".ithaca"), { recursive: true });
+    writeFileSync(paths.projectConfigPath, JSON.stringify({ reasoningEffort: "max" }), "utf8");
+
+    const loaded = loadIthacaConfig({ paths, env: {} });
+    assert.equal(loaded.identityConfigBase.reasoningEffort, "medium");
+    assert.deepEqual(loaded.ignoredProjectKeys, ["reasoningEffort"]);
+
+    const store = new FileCredentialStore(paths.authPath);
+    const models = buildConfiguredModels({ credentials: store, providers: loaded.providers });
+    const astra = models.getModel("magpie", "chatgpt-api/gpt-6.3-astra")!;
+    const sol = models.getModel("magpie", "chatgpt-api/gpt-6.2-sol")!;
+    const plain = models.getModel("magpie", "plain-fast")!;
+
+    assert.deepEqual(describeModel(astra).thinkingLevels, ["low", "medium", "high", "xhigh"]);
+    assert.deepEqual(describeModel(sol).thinkingLevels, ["off", "minimal", "low", "medium", "high"]);
+    assert.equal(describeModel(plain).reasoning, false);
+    assert.deepEqual(describeModel(plain).thinkingLevels, ["off"]);
+
+    assert.equal(resolveReasoning(astra, "xhigh"), "xhigh");
+    assert.equal(resolveReasoning(sol, "xhigh"), "high");
+    assert.equal(resolveReasoning(sol, "off"), undefined);
+    assert.equal(resolveReasoning(plain, "high"), undefined);
+
+    // Atomic update preserves key order and clears reasoningEffort when set to null
+    assert.equal(
+      writeGlobalModelChoice(paths.configPath, {
+        defaultModel: { provider: "magpie", modelId: "chatgpt-api/gpt-6.2-sol" },
+        reasoningEffort: "high",
+      }),
+      true,
+    );
+    const updated = JSON.parse(readFileSync(paths.configPath, "utf8")) as Record<string, unknown>;
+    assert.equal(updated.defaultModel, "magpie/chatgpt-api/gpt-6.2-sol");
+    assert.equal(updated.reasoningEffort, "high");
+    assert.deepEqual(Object.keys(updated), ["name", "defaultModel", "reasoningEffort", "providers"]);
+
+    writeGlobalModelChoice(paths.configPath, {
+      defaultModel: { provider: "magpie", modelId: "plain-fast" },
+      reasoningEffort: null,
+    });
+    const cleared = JSON.parse(readFileSync(paths.configPath, "utf8")) as Record<string, unknown>;
+    assert.equal(cleared.defaultModel, "magpie/plain-fast");
+    assert.equal("reasoningEffort" in cleared, false);
   });
 });

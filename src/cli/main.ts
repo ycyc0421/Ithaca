@@ -20,7 +20,7 @@ import { createProjector } from "../projector/index.ts";
 import { openSqliteStore } from "../store/index.ts";
 import { createToolRegistry } from "../tools/index.ts";
 import type { CliSessionState } from "./commands.ts";
-import { resolveModelSetup } from "./model-setup.ts";
+import { firstModelRef, resolveModelSetup } from "./model-setup.ts";
 import { runPlainRepl, runTuiApp } from "./tui-app.ts";
 
 interface CliFlags {
@@ -260,7 +260,7 @@ async function main(): Promise<void> {
     ...global.identityConfigBase,
     blobDir: paths.blobDir,
     defaultModel: loadedConfig.loadedProjectConfig && !flags.demo && !fallbackRoot
-      ? global.explicitModel ?? availableModels[0] ?? defaultModel : defaultModel,
+      ? global.explicitModel ?? firstModelRef(availableModels) ?? defaultModel : defaultModel,
   };
   paths.workspaceRoot = realpathSync(paths.workspaceRoot);
 

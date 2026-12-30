@@ -2,6 +2,7 @@ import { readdirSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import type { IncomingMessage } from "node:http";
+import { isReasoningEffort } from "../config/index.ts";
 import { IthacaError } from "../contracts/interfaces.ts";
 import type { CheckpointEventPayload, JoinSelectionItem } from "../contracts/types.ts";
 import { directory, type DeskService } from "./desks.ts";
@@ -100,6 +101,19 @@ export async function api(service: DeskService, method: string, path: string, qu
     case "GET /api/bootstrap": return service.bootstrap();
     case "GET /api/desks": return { desks: service.list() };
     case "GET /api/fs/browse": return browse(query.get("path"));
+    case "PATCH /api/model": {
+      const name = (field: string) => {
+        const value = body[field];
+        if (value === undefined) return undefined;
+        if (typeof value !== "string" || !/^[^\s\x00-\x1f\x7f]+$/.test(value)) invalid("Invalid " + field);
+        return value;
+      };
+      const { reasoningEffort } = body;
+      if (reasoningEffort !== undefined && reasoningEffort !== null && !isReasoningEffort(reasoningEffort)) {
+        invalid("Invalid reasoningEffort");
+      }
+      return service.setModel({ provider: name("provider"), modelId: name("modelId"), reasoningEffort });
+    }
     case "POST /api/desks": {
       const { audienceKind, workspaceRoot } = body;
       if (audienceKind !== undefined && audienceKind !== "private" && audienceKind !== "group" &&

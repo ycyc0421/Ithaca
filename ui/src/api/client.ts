@@ -8,6 +8,8 @@ import type {
   InspectResponse,
   JoinSelectionItem,
   MemoryCardRecord,
+  ModelUpdateInput,
+  ModelUpdateResponse,
   ProposalRecord,
   ReceiptRecord,
 } from "./types.ts";
@@ -70,6 +72,10 @@ export class IthacaClient {
 
   bootstrap() {
     return this.request<BootstrapResponse>("GET", "/api/bootstrap");
+  }
+
+  updateModel(input: ModelUpdateInput) {
+    return this.request<ModelUpdateResponse>("PATCH", "/api/model", input);
   }
 
   listDesks() {

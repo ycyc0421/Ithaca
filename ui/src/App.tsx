@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api, ApiError, newId } from "./api/client.ts";
-import type { BootstrapResponse, DeskSummary } from "./api/types.ts";
+import type { BootstrapResponse, DeskSummary, ModelUpdateInput } from "./api/types.ts";
 import { Bookshelf } from "./components/Bookshelf.tsx";
 import { BusyLine, Composer, MarginJobs, type SteerTarget } from "./components/Composer.tsx";
 import { Drawer, type DrawerPage } from "./components/Drawer.tsx";
+import { ModelPicker, type ModelChoiceState } from "./components/ModelPicker.tsx";
 import { Timeline } from "./components/Timeline.tsx";
 import { AudienceRibbon, TitleBar } from "./components/TitleBar.tsx";
 import { useDesk, type DeskSignal } from "./hooks/useDesk.ts";
@@ -15,12 +16,62 @@ import { desktop } from "./platform/desktop.ts";
 
 const WINDOW_ID = newId();
 
+function choiceFrom(b: BootstrapResponse): ModelChoiceState {
+  return {
+    defaultModel: b.identity.defaultModel,
+    reasoningEffort: b.identity.reasoningEffort ?? null,
+    availableModels: b.availableModels ?? [],
+  };
+}
+
+/** The Study's model + thinking depth: optimistic on click, reconciled with the daemon's answer. */
+function useModelChoice(boot: BootstrapResponse | null) {
+  const [choice, setChoice] = useState<ModelChoiceState | null>(null);
+  const latest = useRef(0);
+  const choiceRef = useRef(choice);
+  choiceRef.current = choice;
+  useEffect(() => {
+    if (boot) setChoice(choiceFrom(boot));
+  }, [boot]);
+  // Another window may have switched models; re-read when this one comes back into focus.
+  useEffect(() => {
+    if (!boot) return;
+    const onFocus = () => {
+      const request = latest.current;
+      api.bootstrap().then((b) => request === latest.current && setChoice(choiceFrom(b))).catch(() => undefined);
+    };
+    window.addEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
+  }, [boot]);
+  const update = useCallback(async (input: ModelUpdateInput) => {
+    const request = ++latest.current;
+    const before = choiceRef.current;
+    setChoice((c) => {
+      if (!c) return c;
+      return {
+        ...c,
+        ...(input.provider && input.modelId && { defaultModel: { provider: input.provider, modelId: input.modelId } }),
+        ...(input.reasoningEffort !== undefined && { reasoningEffort: input.reasoningEffort }),
+      };
+    });
+    try {
+      const r = await api.updateModel(input);
+      if (request === latest.current) setChoice({ defaultModel: r.defaultModel, reasoningEffort: r.reasoningEffort, availableModels: r.availableModels });
+    } catch (err) {
+      if (request === latest.current) setChoice(before);
+      throw err;
+    }
+  }, []);
+  return { choice, update };
+}
+
 export function App() {
   const [boot, setBoot] = useState<BootstrapResponse | null>(null);
   const [desks, setDesks] = useState<DeskSummary[]>([]);
   const [deskId, setDeskId] = useState<string | null>(null);
   const [homePath, setHomePath] = useState<string | null>(null);
   const [fatal, setFatal] = useState<ApiError | Error | null>(null);
+  const models = useModelChoice(boot);
 
   useEffect(() => {
     const route = decideRoute(window.location.pathname, window.location.search);
@@ -86,6 +137,8 @@ export function App() {
       onNavigate={navigate}
       onDesksChanged={refreshDesks}
       onDeskCreated={(d) => setDesks((ds) => (ds.some((x) => x.id === d.id) ? ds : [...ds, d]))}
+      modelChoice={models.choice}
+      onModelChange={models.update}
     />
   );
 }
@@ -126,6 +179,8 @@ function DeskView({
   onNavigate,
   onDesksChanged,
   onDeskCreated,
+  modelChoice = null,
+  onModelChange,
 }: {
   deskId: string;
   desks: DeskSummary[];
@@ -133,6 +188,8 @@ function DeskView({
   onNavigate: (id: string) => void;
   onDesksChanged: () => void;
   onDeskCreated: (d: DeskSummary) => void;
+  modelChoice?: ModelChoiceState | null;
+  onModelChange?: (input: ModelUpdateInput) => Promise<void>;
 }) {
   const { theme, cycle } = useTheme();
   const readingMode = useReadingMode(theme);
@@ -302,8 +359,36 @@ function DeskView({
         ? "一张干净的书桌。想到什么就写下来。"
         : "这张桌子前有别人。这里看不到你的私事。";
 
+  // A Desk with no turns yet: the greeting and composer sit together in the upper middle of
+  // the window, like a writing pad placed in front of you. The first turn docks it below.
+  const isEmpty = model.loaded && model.rows.length === 0 && !model.loadError;
+
+  const dockContents = (
+    <>
+      {model.whispers.length > 0 && (
+        <ul className="whispers" aria-live="polite">
+          {model.whispers.map((w) => (
+            <li key={w.id}>{w.text}</li>
+          ))}
+        </ul>
+      )}
+      <MarginJobs jobs={model.activeJobs} onCancel={model.cancelWork} onOpen={() => openDrawer("work")} />
+      <BusyLine busy={model.busy} toolLabel={model.toolLabel} isCompacting={model.isCompacting} />
+      <Composer
+        busy={model.busy}
+        steerTargets={steerTargets}
+        onSend={send}
+        onSteer={model.steer}
+        onAbort={() => void model.abort()}
+        autoFocusKey={deskId}
+        leading={modelChoice && onModelChange ? <ModelPicker choice={modelChoice} onChange={onModelChange} /> : null}
+      />
+      {!model.connected && model.loaded && <p className="offline-note">· 与书房的连线断了，正在重连…</p>}
+    </>
+  );
+
   return (
-    <div className="app" data-audience={audience} data-drawer={drawerOpen ? "open" : "closed"} data-dropping={dropping ? "true" : undefined}>
+    <div className="app" data-audience={audience} data-empty={isEmpty ? "true" : undefined} data-drawer={drawerOpen ? "open" : "closed"} data-dropping={dropping ? "true" : undefined}>
       {(dropping || dropNote) && (
         <div className="drop-cue" role="status" aria-live="polite">
           <span>{dropNote ?? "放下文件夹，摊开一张书桌"}</span>
@@ -326,49 +411,42 @@ function DeskView({
         <AudienceRibbon desk={desk} />
       </div>
 
-      <main className="page">
-        {model.loadError && !model.loaded ? (
-          <div className="timeline is-empty">
-            <p className="empty-hint">
-              {model.loadError instanceof ApiError && model.loadError.status === 404
-                ? "找不到这张书桌。也许它被收起来了——按 ⌘K 打开书架。"
-                : `这一页没能翻开：${model.loadError.message}`}
-            </p>
+      {isEmpty ? (
+        <main className="study-stage is-empty">
+          <div className="stage-inner">
+            {emptyHint && <p className="empty-hint stage-hint">{emptyHint}</p>}
+            {dockContents}
           </div>
-        ) : (
-          <Timeline
-            rows={model.rows}
-            onRetry={(id) => void model.retry(id)}
-            onDiscard={model.discard}
-            onForget={model.forget}
-            onOpenReceipt={() => openDrawer("letters")}
-            emptyHint={emptyHint}
-          />
-        )}
-      </main>
+        </main>
+      ) : (
+        <>
+          <main className="page">
+            {model.loadError && !model.loaded ? (
+              <div className="timeline is-empty">
+                <p className="empty-hint">
+                  {model.loadError instanceof ApiError && model.loadError.status === 404
+                    ? "找不到这张书桌。也许它被收起来了——按 ⌘K 打开书架。"
+                    : `这一页没能翻开：${model.loadError.message}`}
+                </p>
+              </div>
+            ) : (
+              <Timeline
+                rows={model.rows}
+                loaded={model.loaded}
+                onRetry={(id) => void model.retry(id)}
+                onDiscard={model.discard}
+                onForget={model.forget}
+                onOpenReceipt={() => openDrawer("letters")}
+                emptyHint={emptyHint}
+              />
+            )}
+          </main>
 
-      <footer className="dock">
-        <div className="dock-inner">
-          {model.whispers.length > 0 && (
-            <ul className="whispers" aria-live="polite">
-              {model.whispers.map((w) => (
-                <li key={w.id}>{w.text}</li>
-              ))}
-            </ul>
-          )}
-          <MarginJobs jobs={model.activeJobs} onCancel={model.cancelWork} onOpen={() => openDrawer("work")} />
-          <BusyLine busy={model.busy} toolLabel={model.toolLabel} isCompacting={model.isCompacting} />
-          <Composer
-            busy={model.busy}
-            steerTargets={steerTargets}
-            onSend={send}
-            onSteer={model.steer}
-            onAbort={() => void model.abort()}
-            autoFocusKey={deskId}
-          />
-          {!model.connected && model.loaded && <p className="offline-note">· 与书房的连线断了，正在重连…</p>}
-        </div>
-      </footer>
+          <footer className={`dock${model.loaded || model.loadError ? "" : " is-loading"}`}>
+            <div className="dock-inner">{dockContents}</div>
+          </footer>
+        </>
+      )}
 
       <Drawer
         open={drawerOpen}

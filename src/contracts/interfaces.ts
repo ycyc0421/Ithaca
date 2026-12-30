@@ -10,6 +10,8 @@ import type {
   Usage,
 } from "@earendil-works/pi-ai";
 import type {
+  ReasoningEffort,
+  AvailableModelInfo,
   AnchorRecord,
   AnchorRecoverability,
   ArtifactKind,
@@ -682,6 +684,8 @@ export interface ModelCallInput {
   branch: BranchRecord;
   modelRef: ModelRef;
   projected: ProjectedModelRequest;
+  /** Thinking depth requested for this call; the harness fills it from identity config. */
+  reasoningEffort?: ReasoningEffort;
   signal?: AbortSignal;
   onPayload?: (payload: unknown) => void;
   onStreamEvent?: (event: ModelStreamEvent) => void;
@@ -694,6 +698,8 @@ export interface ModelCallResult {
 
 export interface ModelDriver {
   complete(input: ModelCallInput): Promise<ModelCallResult>;
+  /** Optional: describe `ref` (name + config-derived thinking levels), or `null` if it cannot serve it. */
+  describeModel?(ref: ModelRef): AvailableModelInfo | null;
 }
 
 // ============================================================================

@@ -81,12 +81,16 @@ export function httpHandler(service: DeskService, port: number, token: string, d
   const streams = new Set<ServerResponse>();
   let stopping = false;
 
-  function events(res: ServerResponse, deskId: string | null) {
+  function events(req: IncomingMessage, res: ServerResponse, deskId: string | null) {
     if (!deskId) throw new IthacaError("INVALID_REQUEST", "Missing deskId");
     const surface = service.surface(deskId);
+    // Token deltas are tiny frames: never let Nagle or a proxy coalesce them into bursts.
+    req.socket.setNoDelay(true);
     res.writeHead(200, {
       "Content-Type": "text/event-stream; charset=utf-8", "Cache-Control": "no-cache", Connection: "keep-alive",
+      "X-Accel-Buffering": "no",
     });
+    res.flushHeaders?.();
     res.write(": keepalive\n\n");
     streams.add(res);
     const heartbeat = setInterval(() => {
@@ -168,7 +172,7 @@ export function httpHandler(service: DeskService, port: number, token: string, d
       return json(res, 200, authenticated ? { ok: true, pid: process.pid, identityId: service.identityId } : { ok: true });
     }
     if (!authenticated) throw new IthacaError("UNAUTHORIZED", "Authentication required");
-    if (method === "GET" && path === "/api/events") return events(res, query.get("deskId"));
+    if (method === "GET" && path === "/api/events") return events(req, res, query.get("deskId"));
     const body = method === "GET" ? {} : await readBody(req);
     if (stopping) return res.end();
     const result = await api(service, method, path, query, body);

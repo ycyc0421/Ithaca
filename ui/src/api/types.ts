@@ -176,11 +176,34 @@ export interface ModelRef {
   modelId: string;
 }
 
+/** A thinking depth as named by pi-ai. The UI never invents these: it renders a model's own list. */
+export type ReasoningEffort = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+
+/** A switchable model with its config-derived capability (pi-ai `getSupportedThinkingLevels`). */
+export interface AvailableModelInfo extends ModelRef {
+  name?: string;
+  reasoning: boolean;
+  thinkingLevels: ReasoningEffort[];
+}
+
+export interface ModelUpdateInput {
+  provider?: string;
+  modelId?: string;
+  reasoningEffort?: ReasoningEffort | null;
+}
+
+export interface ModelUpdateResponse {
+  defaultModel: ModelRef;
+  reasoningEffort: ReasoningEffort | null;
+  availableModels: AvailableModelInfo[];
+}
+
 export interface BootstrapResponse {
   identity: {
     id: string;
     name: string;
     defaultModel: ModelRef;
+    reasoningEffort?: ReasoningEffort | null;
     forkMode: string;
     proposalJoinMode: string;
     policyVersion: number;
@@ -188,7 +211,7 @@ export interface BootstrapResponse {
   };
   desks: DeskSummary[];
   defaultDeskId: string;
-  availableModels: ModelRef[];
+  availableModels: AvailableModelInfo[];
 }
 
 export interface CreateDeskInput {
