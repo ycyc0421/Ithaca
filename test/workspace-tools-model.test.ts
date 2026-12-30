@@ -545,6 +545,60 @@ describe("model drivers", () => {
     assert.equal(driver.capturedCalls.length, 3);
   });
 
+  it("retries a dropped reply and resets partial deltas before streaming the replacement", async () => {
+    const models = createModels();
+    const faux = fauxProvider();
+    models.setProvider(faux.provider);
+    faux.setResponses([
+      assistantText("partial", { stopReason: "error", errorMessage: "the reply ended before it was complete" }),
+      assistantText("complete"),
+    ]);
+    let visible = "";
+    const result = await new PiAiModelDriver(models).complete({
+      ...modelInput(),
+      onStreamEvent(event) {
+        if (event.type === "reset") visible = "";
+        if (event.type === "text_delta") visible += event.delta;
+      },
+    });
+    assert.equal(result.message.stopReason, "stop");
+    assert.equal(visible, "complete");
+    assert.equal(faux.state.callCount, 2);
+  });
+
+  it("stops on permanent errors or cancellation, including cancellation during backoff", async () => {
+    const models = createModels();
+    const faux = fauxProvider();
+    models.setProvider(faux.provider);
+    const driver = new PiAiModelDriver(models);
+    faux.setResponses([
+      assistantText("", { stopReason: "error", errorMessage: "Invalid prompt: usage policy, network" }),
+      assistantText("", { stopReason: "aborted", errorMessage: "server_error" }),
+      assistantText("", { stopReason: "error", errorMessage: "429 Too Many Requests" }),
+    ]);
+    assert.equal((await driver.complete(modelInput())).message.stopReason, "error");
+    assert.equal(faux.state.callCount, 1);
+    assert.equal((await driver.complete(modelInput())).message.stopReason, "aborted");
+    const controller = new AbortController();
+    await assert.rejects(driver.complete({
+      ...modelInput(), signal: controller.signal,
+      onStreamEvent(event) { if (event.type === "reset") controller.abort(); },
+    }), { name: "AbortError" });
+    assert.equal(faux.state.callCount, 3);
+  });
+
+  it("bounds retries for thrown transport errors and preserves the last exception", async () => {
+    const models = createModels();
+    models.setProvider(fauxProvider().provider);
+    let attempts = 0;
+    models.streamSimple = () => {
+      attempts++;
+      throw new Error("ECONNRESET " + attempts);
+    };
+    await assert.rejects(new PiAiModelDriver(models).complete(modelInput()), /ECONNRESET 3/);
+    assert.equal(attempts, 3);
+  });
+
   it("dispatches through pi-ai offline, forwarding payload capture, tool choice and cancellation", async () => {
     const models = createModels();
     const driver = new PiAiModelDriver(models);
@@ -560,9 +614,13 @@ describe("model drivers", () => {
       if (ev.type === "text_delta") streamedDeltas.push(ev.delta);
     };
     input.signal = new AbortController().signal;
+    input.sessionId = "branch-1";
+    input.disableContinuation = true;
     faux.setResponses([async (context, options, _, model) => {
       assert.ok(options?.signal);
       assert.equal(options.toolChoice, "none");
+      assert.equal(options.sessionId, "branch-1");
+      assert.equal(options.disableContinuation, true);
       assert.equal(context.messages.at(-1)?.role, "user");
       await options.onPayload?.(payload, model);
       return assistantText("offline streaming works");

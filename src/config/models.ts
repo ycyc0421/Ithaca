@@ -76,7 +76,7 @@ function toModel(
     baseUrl,
     reasoning,
     ...(reasoning ? { thinkingLevelMap: { xhigh: "xhigh", max: "max" } } : {}),
-    input: ["text"],
+    input: obj.input ?? ["text", "image"],
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
     contextWindow: obj.contextWindow ?? (reasoning ? 272_000 : 128_000),
     maxTokens: obj.maxTokens ?? (reasoning ? 32_768 : 16_384),

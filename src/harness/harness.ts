@@ -9,8 +9,9 @@ import {
   verifyAutoFactClaim,
   type RecallView,
 } from "../policy/index.ts";
+import { discoverSkills } from "./skills.ts";
 import { matchesAudience } from "../policy/audience.ts";
-import type { AssistantMessage, JsonObject, ToolCall } from "@earendil-works/pi-ai";
+import type { AssistantMessage, ImageContent, JsonObject, ToolCall } from "@earendil-works/pi-ai";
 import { newId, sha256Hex } from "../contracts/ids.ts";
 import type { ProposalJoinMode, WorkWorkspaceMode } from "../config/config.ts";
 import { allowsPath } from "../policy/capabilities.ts";
@@ -80,7 +81,7 @@ export type HarnessEvent =
   | { type: "tool_completed"; branchId: string; toolName: string; invocationId: string; isError: boolean; artifactRefs: string[] }
   | { type: "branch_forked"; branchId: string; parentBranchId: string | null; role: BranchRole; goal: string | null }
   | { type: "foreground_split"; surfaceId: string; workerBranchId: string; newForegroundBranchId: string }
-  | { type: "assistant_stream"; branchId: string; kind: "text_delta" | "thinking_delta" | "toolcall_start"; delta?: string; toolName?: string; isForeground: boolean }
+  | { type: "assistant_stream"; branchId: string; kind: "reset" | "text_delta" | "thinking_delta" | "toolcall_start"; delta?: string; toolName?: string; isForeground: boolean }
   | { type: "assistant_message"; branchId: string; eventId: string; text: string; isForeground: boolean }
   | { type: "model_usage"; branchId: string; role: BranchRole; prefixDigest: string; inputTokens: number; outputTokens: number; reasoningTokens?: number; cacheReadTokens: number; cacheWriteTokens: number; costUsd?: number }
   | { type: "turn_interrupted"; branchId: string; reason: string }
@@ -111,6 +112,7 @@ export interface HarnessHooks {
 export interface HarnessOptions {
   identityId: string;
   workspaceRoot: string;
+  homeDir?: string;
   store: IthacaStore;
   policy: PolicyEngine;
   projector: Projector;
@@ -237,6 +239,7 @@ export class DefaultIthacaHarness implements IthacaHarness {
 
   private readonly identityId: string;
   private readonly workspaceRoot: string;
+  private readonly homeDir?: string;
   private readonly tools: ToolRegistry;
   private readonly model: ModelDriver;
   private readonly hooks: HarnessHooks;
@@ -262,6 +265,7 @@ export class DefaultIthacaHarness implements IthacaHarness {
   constructor(options: HarnessOptions) {
     this.identityId = options.identityId;
     this.workspaceRoot = options.workspaceRoot;
+    this.homeDir = options.homeDir ?? process.env.ITHACA_HOME;
     this.store = options.store;
     this.policy = options.policy;
     this.projector = options.projector;
@@ -1134,15 +1138,29 @@ export class DefaultIthacaHarness implements IthacaHarness {
     return true;
   }
 
+  private skillsFor({ branch, identity, surface }: Pick<BranchProjectionInput, "branch" | "identity" | "surface">) {
+    const root = branch.workspaceMode === "worktree_copy" ? branch.workspaceRef : this.workspaceRoot;
+    if (!root) return;
+    const home = surface.audienceKind === "private" ? this.homeDir : null;
+    return discoverSkills(root, home, identity.systemPrompt, path => (
+      this.policy.authorizeToolCall({ branch, identity, surface, toolName: "read", arguments: { path } }).kind === "allow"
+    ));
+  }
+
+  private projectionInput(branch: BranchRecord, suffixInstruction?: BranchProjectionInput["suffixInstruction"]) {
+    const modelTools = this.effectiveToolsForBranch(branch);
+    const input = this.store.getBranchProjectionInput(branch.id, { modelTools, suffixInstruction });
+    input.workspaceKey = resolve(this.workspaceRoot);
+    if (modelTools.some(tool => tool.name === "read")) {
+      const listing = this.skillsFor(input)?.listing;
+      if (listing) input.identity = { ...input.identity, systemPrompt: input.identity.systemPrompt + listing };
+    }
+    return input;
+  }
+
   project(branchId: string, suffixInstruction?: { kind: "compact" | "distill"; instruction: string }): ProjectedModelRequest {
     const branch = this.requireBranch(branchId);
-    const modelTools = this.effectiveToolsForBranch(branch);
-    const input = this.store.getBranchProjectionInput(branchId, {
-      modelTools,
-      suffixInstruction,
-    });
-    input.workspaceKey = resolve(this.workspaceRoot);
-    return this.projector.projectTurn(input);
+    return this.projector.projectTurn(this.projectionInput(branch, suffixInstruction));
   }
 
   /**
@@ -1229,10 +1247,10 @@ export class DefaultIthacaHarness implements IthacaHarness {
    * After lifetime totals fill the store's counter, track outstanding estimates
    * locally and still settle actual usage through the store for telemetry.
    */
-  private reserveModelBudget(branch: BranchRecord, estimate: number): number {
+  private reserveModelBudget(branch: BranchRecord, estimate: number, housekeeping: boolean): number {
     if (!Number.isSafeInteger(estimate)) throw new BudgetExceededError("Invalid model token estimate");
     if (this.identityId !== "id_self") {
-      this.store.reserveBudget(branch.id, estimate);
+      this.store.reserveBudget(branch.id, estimate, housekeeping);
       return estimate;
     }
 
@@ -1242,7 +1260,7 @@ export class DefaultIthacaHarness implements IthacaHarness {
     const expired = (limit: BudgetLimits) => limit.deadlineAt != null && limit.deadlineAt <= now;
     if (expired(identity.budgetLimit) || expired(limits)) throw new BudgetExceededError("Identity deadline exceeded");
     const lifetimeTokens = identity.budgetUsed.inputTokens + identity.budgetUsed.outputTokens;
-    let lifetimeExceeded = identity.budgetUsed.turns >= identity.budgetLimit.maxTurns ||
+    let lifetimeExceeded = (!housekeeping && identity.budgetUsed.turns >= identity.budgetLimit.maxTurns) ||
       lifetimeTokens + identity.budgetReservedTokens + estimate > identity.budgetLimit.maxTokens;
     for (let row: BranchRecord | null = branch; row; row = row.parentBranchId ? this.requireBranch(row.parentBranchId) : null) {
       const { budgetUsed: used, budgetLimit: limit } = row;
@@ -1251,18 +1269,18 @@ export class DefaultIthacaHarness implements IthacaHarness {
       const tokens = used.inputTokens + used.outputTokens - (start?.inputTokens ?? 0) - (start?.outputTokens ?? 0);
       const reserved = row.budgetReservedTokens + (this.localReservations.get(row.id) ?? 0);
       if (
-        turns >= Math.min(limit.maxTurns, limits.maxTurns) ||
+        (!housekeeping && turns >= Math.min(limit.maxTurns, limits.maxTurns)) ||
         tokens + reserved + estimate > Math.min(limit.maxTokens, limits.maxTokens) ||
         expired(limit)
       ) {
         throw new BudgetExceededError(`Budget exceeded for ${row.id}`);
       }
-      if (used.turns >= limit.maxTurns || used.inputTokens + used.outputTokens + reserved + estimate > limit.maxTokens) {
+      if ((!housekeeping && used.turns >= limit.maxTurns) || used.inputTokens + used.outputTokens + reserved + estimate > limit.maxTokens) {
         lifetimeExceeded = true;
       }
     }
     if (!lifetimeExceeded) {
-      this.store.reserveBudget(branch.id, estimate);
+      this.store.reserveBudget(branch.id, estimate, housekeeping);
       return estimate;
     }
     this.adjustLocalReservations(branch, estimate);
@@ -1281,7 +1299,8 @@ export class DefaultIthacaHarness implements IthacaHarness {
     const { branch, projected, signal } = input;
     signal?.throwIfAborted();
     const estimate = Math.max(64, projected.tokenEstimate);
-    const reserved = this.reserveModelBudget(branch, estimate);
+    const housekeeping = role === "compact" || role === "distill";
+    const reserved = this.reserveModelBudget(branch, estimate, housekeeping);
     let message: AssistantMessage | undefined;
     try {
       // Last synchronous checks after budget reservation, including suffix calls
@@ -1303,7 +1322,14 @@ export class DefaultIthacaHarness implements IthacaHarness {
       const added = cards.flatMap(card => card?.secrecy ?? []).filter(scope => !branch.taint.includes(scope));
       if (added.length) input.branch = this.store.updateBranchTaint(branch.id, added);
       const reasoningEffort = input.reasoningEffort ?? this.requireIdentity().config.reasoningEffort;
-      message = (await this.model.complete(reasoningEffort ? { ...input, reasoningEffort } : input)).message;
+      // The first child turn shares the anchor prefix. Suffix calls must leave continuation state intact.
+      const sessionId = !housekeeping && branch.parentBranchId && branch.budgetUsed.turns === 0
+        ? branch.parentBranchId : branch.id;
+      message = (await this.model.complete({
+        ...input, sessionId,
+        ...(housekeeping ? { disableContinuation: true } : {}),
+        ...(reasoningEffort ? { reasoningEffort } : {}),
+      })).message;
     } finally {
       if (!reserved) this.adjustLocalReservations(branch, -estimate);
       const reasoningTokens = (message?.usage as { reasoning?: number } | undefined)?.reasoning ?? 0;
@@ -1319,7 +1345,7 @@ export class DefaultIthacaHarness implements IthacaHarness {
         });
         throw new BudgetExceededError("Invalid model usage");
       }
-      this.store.settleBudget(branch.id, reserved, { ...usage, turns: message ? 1 : 0 });
+      this.store.settleBudget(branch.id, reserved, { ...usage, turns: message && !housekeeping ? 1 : 0 });
       if (message) {
         this.emit({
           type: "model_usage", branchId: branch.id, role, prefixDigest: projected.prefixDigest,
@@ -1440,9 +1466,8 @@ export class DefaultIthacaHarness implements IthacaHarness {
               type: "assistant_stream",
               branchId,
               kind: streamEv.type,
-              ...(streamEv.type === "toolcall_start"
-                ? { toolName: streamEv.name }
-                : { delta: streamEv.delta }),
+              ...(streamEv.type === "toolcall_start" ? { toolName: streamEv.name } : {}),
+              ...("delta" in streamEv ? { delta: streamEv.delta } : {}),
               isForeground: this.store.getSurface(branch.surfaceId)?.foregroundBranchId === branchId,
             });
           },
@@ -1660,6 +1685,7 @@ export class DefaultIthacaHarness implements IthacaHarness {
     const def = this.tools.getDefinition(inv.toolName);
 
     let resultText = "";
+    let images: ImageContent[] = [];
     let isError = false;
     let artifactRefs: string[] = [];
 
@@ -1668,7 +1694,11 @@ export class DefaultIthacaHarness implements IthacaHarness {
       isError = true;
     } else {
       const branchRoot = resolve(this.workspaceRootFor(branch));
-      const { effectiveArgs, externalAbsolutePath } = normalizeFileToolArgs(inv.toolName, inv.arguments, branchRoot);
+      const normalized = normalizeFileToolArgs(inv.toolName, inv.arguments, branchRoot);
+      const { externalAbsolutePath } = normalized;
+      const skill = inv.toolName === "read" && externalAbsolutePath
+        ? this.skillsFor({ branch, identity, surface })?.external.get(externalAbsolutePath) : undefined;
+      const effectiveArgs = skill ? { ...inv.arguments, path: skill.path } : normalized.effectiveArgs;
       const policyDecision = this.policy.authorizeToolCall({
         branch,
         identity,
@@ -1698,6 +1728,7 @@ export class DefaultIthacaHarness implements IthacaHarness {
           surface,
           identity: this.requireIdentity(),
           workspace,
+          skillContent: skill?.content,
           store: this.store,
           signal,
           onForkRequest: async ({ goal, scopePaths, mode }) => {
@@ -1757,6 +1788,9 @@ export class DefaultIthacaHarness implements IthacaHarness {
         const execResult = await def.execute(effectiveArgs, ctx);
         signal.throwIfAborted();
         resultText = execResult.text;
+        if (execResult.images?.length && (this.model.supportsImages?.(this.resolveModelRef(branch.role)) ?? true)) {
+          images = execResult.images;
+        }
         isError = execResult.isError;
         artifactRefs = execResult.artifactRefs ?? [];
         if (execResult.updatedOverlay) {
@@ -1791,7 +1825,7 @@ export class DefaultIthacaHarness implements IthacaHarness {
         role: "toolResult",
         toolCallId: inv.toolCallId,
         toolName: inv.toolName,
-        content: [{ type: "text", text: resultText }],
+        content: [{ type: "text", text: resultText }, ...images],
         isError,
         timestamp: Date.now(),
       },
@@ -1946,9 +1980,7 @@ export class DefaultIthacaHarness implements IthacaHarness {
     branch: BranchRecord,
     opts: { keepRecentEvents?: number; coveredThroughEventId?: string; major?: boolean; background?: boolean } = {},
   ): CompactionPlan | null {
-    const modelTools = this.effectiveToolsForBranch(branch);
-    const snapshot = this.store.getBranchProjectionInput(branch.id, { modelTools });
-    snapshot.workspaceKey = resolve(this.workspaceRoot);
+    const snapshot = this.projectionInput(branch);
     const { identity, activeCheckpoint, ancestryEvents: ancestry, toolInvocationsByAssistantEvent } = snapshot;
     const inputHeadEventId = snapshot.branch.headEventId;
     if (!inputHeadEventId) return null;

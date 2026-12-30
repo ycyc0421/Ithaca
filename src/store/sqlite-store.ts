@@ -2027,10 +2027,10 @@ export class SqliteIthacaStore implements IthacaStore {
     });
   }
 
-  reserveBudget(branchId: string, estimatedTokens: number) {
+  reserveBudget(branchId: string, estimatedTokens: number, housekeeping = false) {
     this.withImmediateTx(() => {
       this.validateUsage(estimatedTokens);
-      this.adjustBudget(this.require("branches", branchId), estimatedTokens);
+      this.adjustBudget(this.require("branches", branchId), estimatedTokens, undefined, housekeeping);
     });
   }
 
@@ -2048,7 +2048,7 @@ export class SqliteIthacaStore implements IthacaStore {
     if (!Number.isSafeInteger(amount) || amount < 0) throw new BudgetExceededError("Invalid budget amount");
   }
 
-  private adjustBudget(branch: BranchRecord, delta: number, actual?: BudgetUsage) {
+  private adjustBudget(branch: BranchRecord, delta: number, actual?: BudgetUsage, housekeeping = false) {
     const chain: (BranchRecord | IdentityRecord)[] = [branch];
     let parentId = branch.parentBranchId;
     while (parentId) {
@@ -2063,7 +2063,7 @@ export class SqliteIthacaStore implements IthacaStore {
       if (
         !actual &&
         (used.inputTokens + used.outputTokens + reserved + delta > limit.maxTokens ||
-          used.turns >= limit.maxTurns ||
+          (!housekeeping && used.turns >= limit.maxTurns) ||
           (limit.deadlineAt != null && limit.deadlineAt <= now))
       ) {
         throw new BudgetExceededError(`Budget exceeded for ${row.id}`);

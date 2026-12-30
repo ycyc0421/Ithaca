@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { uuidv7 } from "@earendil-works/pi-ai";
-import type { Context, Message } from "@earendil-works/pi-ai";
+import { estimateTextAndImageContentTokens } from "@earendil-works/pi-ai/utils/estimate";
+import type { Context, ImageContent, Message } from "@earendil-works/pi-ai";
 
 export type IdPrefix =
   | "id"
@@ -61,7 +62,7 @@ export function estimateTokens(text: string): number {
   return Math.ceil(units / 12);
 }
 
-function wireMessage(message: Message) {
+function wireMessage(message: Message, images: ImageContent[]) {
   if (message.role === "assistant") {
     const content = message.content.map(block =>
       block.type === "thinking" ? { type: block.type, thinking: block.thinking } : block);
@@ -69,7 +70,12 @@ function wireMessage(message: Message) {
   }
   if (message.role === "toolResult") {
     const { role, toolCallId, toolName, content, isError } = message;
-    return { role, toolCallId, toolName, content, isError };
+    const blocks = content.map(block => {
+      if (block.type !== "image") return block;
+      images.push(block);
+      return { type: block.type, mimeType: block.mimeType };
+    });
+    return { role, toolCallId, toolName, content: blocks, isError };
   }
   const { timestamp, ...wire } = message;
   return wire;
@@ -77,8 +83,9 @@ function wireMessage(message: Message) {
 
 /** Estimate billed content without altering replay messages or filtering tool arguments. */
 export function estimateWireTokens(input: Context | Message): number {
+  const images: ImageContent[] = [];
   const wire = "messages" in input
-    ? { ...input, messages: input.messages.map(wireMessage) }
-    : wireMessage(input);
-  return estimateTokens(canonicalJson(wire));
+    ? { ...input, messages: input.messages.map(message => wireMessage(message, images)) }
+    : wireMessage(input, images);
+  return estimateTokens(canonicalJson(wire)) + estimateTextAndImageContentTokens(images);
 }

@@ -255,6 +255,9 @@ describe("Ithaca M1 Full Acceptance Matrix (T01–T14 + §01 Walkthrough)", () =
     assert.notEqual(foregroundRes.branchId, mainBranch.id);
 
     const b2Call = model.capturedCalls.find((c) => c.branch.id === foregroundRes.branchId)!;
+    // A split foreground has its own lifetime and no budget parent.
+    assert.equal(b2Call.branch.parentBranchId, null);
+    assert.equal(b2Call.sessionId, foregroundRes.branchId);
     const b2Json = JSON.stringify(b2Call.projected.context.messages);
     assert.doesNotMatch(b2Json, /call_A|call_B|synthetic/);
     assert.match(b2Json, /talk about rollback right now/);

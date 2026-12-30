@@ -2,6 +2,7 @@ import type {
   Api,
   AssistantMessage,
   Context,
+  ImageContent,
   JsonObject,
   Model,
   Tool,
@@ -435,7 +436,7 @@ export interface IthacaStore {
   markCardStatus(cardId: string, status: MemoryCardRecord["status"]): MemoryCardRecord;
 
   // Hierarchical Shared Budget (Walks branch -> ancestors -> identity)
-  reserveBudget(branchId: string, estimatedTokens: number): void;
+  reserveBudget(branchId: string, estimatedTokens: number, housekeeping?: boolean): void;
   settleBudget(branchId: string, reservedTokens: number, actual: {
     inputTokens: number;
     outputTokens: number;
@@ -590,10 +591,18 @@ export interface WorkspaceGrepResult {
   filesSearched: number;
 }
 
+export interface WorkspaceImage {
+  relativePath: string;
+  mimeType: "image/png" | "image/jpeg" | "image/webp" | "image/gif";
+  base64Data: string;
+  byteLength: number;
+}
+
 export interface WorkspaceView {
   readonly mode: WorkspaceMode;
   readonly rootDir: string;
-  readFile(relativePath: string): WorkspaceReadResult;
+  readFile(relativePath: string, filterPath?: (path: string) => boolean): WorkspaceReadResult;
+  readImageFile?(relativePath: string, filterPath?: (path: string) => boolean): WorkspaceImage | null;
   listDir(relativePath?: string, opts?: {
     limit?: number;
     showHidden?: boolean;
@@ -632,6 +641,7 @@ export interface ToolRuntimeContext {
   surface: SurfaceRecord;
   identity: IdentityRecord;
   workspace: WorkspaceView;
+  skillContent?: string;
   store: Pick<
     IthacaStore,
     "createArtifact" | "getArtifact" | "readArtifactContent" | "getMemoryCard" | "listMemoryCards" | "getAncestry"
@@ -651,6 +661,7 @@ export interface ToolRuntimeContext {
 }
 
 export interface ToolExecutionResult {
+  images?: ImageContent[];
   text: string;
   isError: boolean;
   artifactRefs?: string[];
@@ -675,11 +686,14 @@ export interface ToolRegistry {
 }
 
 export type ModelStreamEvent =
+  | { type: "reset" }
   | { type: "text_delta"; delta: string }
   | { type: "thinking_delta"; delta: string }
   | { type: "toolcall_start"; name?: string };
 
 export interface ModelCallInput {
+  sessionId?: string;
+  disableContinuation?: boolean;
   branch: BranchRecord;
   modelRef: ModelRef;
   projected: ProjectedModelRequest;
@@ -695,6 +709,7 @@ export interface ModelCallResult {
 }
 
 export interface ModelDriver {
+  supportsImages?(modelRef: ModelRef): boolean;
   complete(input: ModelCallInput): Promise<ModelCallResult>;
 }
 

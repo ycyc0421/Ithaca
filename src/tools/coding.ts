@@ -51,7 +51,22 @@ const read = defineTool<{ path: string; offset?: number; limit?: number }>({
   name: "read", description: "Read file lines.",
   parameters: parameters({ path: nonempty, ...lines }, ["path"]),
 }, true, ({ path, offset, limit }, ctx) => {
-  const { content } = ctx.workspace.readFile(path);
+  const filterPath = buildReadPathFilter(ctx);
+  if (ctx.skillContent !== undefined) {
+    if (!filterPath(path)) throw new Error(`Read denied: ${path}`);
+    return output(ctx, sliceLines(ctx.skillContent, offset, limit), false, path);
+  }
+  const image = ctx.workspace.readImageFile?.(path, filterPath);
+  if (image) {
+    const { relativePath, mimeType, base64Data, byteLength } = image;
+    return {
+      text: `Read image ${relativePath} (${mimeType}, ${byteLength} bytes).`,
+      images: [{ type: "image", data: base64Data, mimeType }],
+      isError: false,
+      updatedOverlay: ctx.workspace.getOverlay(),
+    };
+  }
+  const { content } = ctx.workspace.readFile(path, filterPath);
   return {
     ...output(ctx, sliceLines(content, offset, limit), false, path),
     updatedOverlay: ctx.workspace.getOverlay(),

@@ -112,6 +112,8 @@ test("single task preserves multiline input, waits for its fork, and writes usag
   assert.equal(child.status, 0, child.stderr);
   const report = JSON.parse(readFileSync(result, "utf8"));
   assert.equal(report.ok, true);
+  assert.match(report.finalReply, /^Started background work/);
+  assert.ok(child.stdout.includes(report.finalReply));
   assert.equal(report.workWorkspaceMode, "worktree_copy");
   assert.equal(report.activity.splits, 0);
   assert.equal(report.activity.forks, 1);
@@ -246,6 +248,7 @@ test("review regressions: chmod +x respects 0600->0700 privacy, binary overlay n
   assert.equal(exitCode, 1);
   const errReport = JSON.parse(readFileSync(errOut, "utf8"));
   assert.equal(errReport.ok, false);
+  assert.equal(errReport.finalReply, "Started worker");
   assert.equal(errReport.activity.branchErrors.length, 1);
   assert.ok(typeof errReport.error === "string" && errReport.error.length > 0);
 });

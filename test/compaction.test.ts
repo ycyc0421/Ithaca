@@ -56,6 +56,8 @@ function makeEvent(id: string, kind: EventRecord["kind"], text: string, tokenEst
 }
 
 function makeFixture(opts?: {
+  identityId?: string;
+  maxTurns?: number;
   softLimitTokens?: number;
   keepRecentTokens?: number;
   hardReserveTokens?: number;
@@ -83,7 +85,7 @@ function makeFixture(opts?: {
   ];
 
   const { identity, privateSurface, mainBranch } = store.bootstrapIdentity({
-    id: "id_compact",
+    id: opts?.identityId ?? "id_compact",
     name: "Ithaca",
     systemPrompt: "Minimal personal assistant.",
     config: {
@@ -104,7 +106,7 @@ function makeFixture(opts?: {
       durability: "normal",
     },
     defaultCapabilities,
-    budgetLimit: { maxTokens: 200_000, maxTurns: 100, maxDepth: 3 },
+    budgetLimit: { maxTokens: 200_000, maxTurns: opts?.maxTurns ?? 100, maxDepth: 3 },
     workspaceRoot: dir,
   });
 
@@ -587,4 +589,53 @@ describe("Background Async Compaction & Streamlined Work Finalization", () => {
       ["conclusion", "patch"],
     );
   });
+});
+
+for (const identityId of ["id_self", "id_compact"]) {
+  it("isolates fork sessions and charges suffix calls only for tokens on " + identityId, async () => {
+    const { harness, model, store, mainBranch, privateSurface } = makeFixture({
+      identityId, maxTurns: 4, autoCompactBackground: false,
+    });
+    const events: HarnessEvent[] = [];
+    harness.onEvent(event => events.push(event));
+    const compact = assistantText(JSON.stringify({ summary: "Saved turn", activeConstraints: [], openQuestions: [] }));
+    const distill = assistantText(JSON.stringify({ conclusion: "Done", evidence: [], proposedCards: [] }));
+    for (const message of [compact, distill]) {
+      Object.assign(message.usage, { input: 23, output: 7, cacheRead: 5, cacheWrite: 2 });
+    }
+    model.enqueue(assistantText("first"), assistantText("second"),
+      assistantToolCalls([{ name: "ls", arguments: {} }]), assistantText("worker"), compact, distill);
+    for (const text of ["one", "two"]) await harness.submitUserMessage({ surfaceId: privateSurface.id, text });
+    const worker = harness.fork(harness.anchor(mainBranch.id).id, { goal: "Explore", budgetLimit: { maxTurns: 2 } });
+    await harness.runBranch(worker.id);
+    const before = store.getIdentity(identityId)!.budgetUsed;
+    assert.equal(before.turns, 4);
+    await harness.compact(mainBranch.id, { keepRecentEvents: 2 });
+    await harness.distill(worker.id);
+
+    assert.deepEqual(model.capturedCalls.map(call => call.sessionId),
+      [mainBranch.id, mainBranch.id, mainBranch.id, worker.id, mainBranch.id, worker.id]);
+    assert.deepEqual(model.capturedCalls.map(call => !!call.disableContinuation), [false, false, false, false, true, true]);
+    assert.deepEqual(store.getIdentity(identityId)!.budgetUsed, {
+      inputTokens: before.inputTokens + 46, outputTokens: before.outputTokens + 14,
+      cacheReadTokens: before.cacheReadTokens + 10, cacheWriteTokens: before.cacheWriteTokens + 4, turns: 4,
+    });
+    assert.equal(store.getBranch(worker.id)!.budgetUsed.turns, 2);
+    assert.equal(store.getBranch(mainBranch.id)!.budgetUsed.turns, 4);
+    const usage = events.filter(event => event.type === "model_usage");
+    assert.deepEqual(usage.slice(-2).map(event => [event.role, event.inputTokens]), [["compact", 23], ["distill", 23]]);
+    assert.throws(() => store.reserveBudget(worker.id, 1), /Budget exceeded/);
+  });
+}
+
+it("enforces token and deadline limits on suffix calls before dispatch", async () => {
+  const { harness, model, mainBranch, privateSurface } = makeFixture();
+  model.enqueue(assistantText("ready"));
+  await harness.submitUserMessage({ surfaceId: privateSurface.id, text: "hello" });
+  const anchor = harness.anchor(mainBranch.id);
+  for (const budgetLimit of [{ maxTokens: 1 }, { deadlineAt: Date.now() - 1 }]) {
+    const child = harness.fork(anchor.id, { goal: "limited", budgetLimit });
+    await assert.rejects(harness.distill(child.id), /Budget exceeded/);
+  }
+  assert.equal(model.capturedCalls.length, 1);
 });

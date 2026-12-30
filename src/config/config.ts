@@ -24,6 +24,7 @@ export type CustomProviderApi =
   | "google-generative-ai";
 
 export interface CustomModelEntry {
+  input?: Array<"text" | "image">;
   id: string;
   name?: string;
   reasoning?: boolean;
@@ -380,8 +381,14 @@ function validateUserConfig(raw: Record<string, unknown>, filePath: string): Ith
           if (item && typeof item === "object" && !Array.isArray(item)) {
             const m = item as Record<string, unknown>;
             if (typeof m.id === "string" && m.id.trim()) {
+              const input = m.input;
+              if (input !== undefined && (!Array.isArray(input) || !input.length ||
+                  !input.every(value => value === "text" || value === "image"))) {
+                throw new Error(`Provider "${providerId}.models[${idx}].input" in ${filePath} must list text or image.`);
+              }
               return {
                 id: m.id.trim(),
+                ...(input ? { input } : {}),
                 ...(typeof m.name === "string" ? { name: m.name } : {}),
                 ...(typeof m.reasoning === "boolean" ? { reasoning: m.reasoning } : {}),
                 ...(typeof m.contextWindow === "number" ? { contextWindow: m.contextWindow } : {}),

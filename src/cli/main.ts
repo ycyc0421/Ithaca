@@ -226,7 +226,7 @@ async function runTask(
     forks: 0, splits: 0, compactions: 0, proposalsCreated: 0, receiptsApplied: 0, openProposals: 0,
     branchErrors: [] as { branchId: string; message: string }[],
   };
-  let answer = "";
+  let answer: string | undefined;
   const receipts: string[] = [];
   const unsubscribe = harness.onEvent(event => {
     switch (event.type) {
@@ -281,7 +281,7 @@ async function runTask(
   for (const failure of activity.branchErrors) console.error(failure.branchId, failure.message);
   if (resultPath) {
     const result = {
-      ok, error: effectiveError, model: model.provider + "/" + model.modelId, workspaceRoot: state.workspaceRoot,
+      ok, error: effectiveError, finalReply: answer ?? null, model: model.provider + "/" + model.modelId, workspaceRoot: state.workspaceRoot,
       workWorkspaceMode: harness.workWorkspaceMode, foregroundWriteMode: state.config.foregroundWriteMode,
       proposalJoinMode: harness.getProposalJoinMode(), durationMs: Date.now() - started, usage, activity, calls,
     };
@@ -395,6 +395,7 @@ async function main(): Promise<void> {
   const harness = createHarness({
     identityId: identity.id,
     workspaceRoot: paths.workspaceRoot,
+    homeDir: paths.homeDir,
     store,
     policy,
     projector,
