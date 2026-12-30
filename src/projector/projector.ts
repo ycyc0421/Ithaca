@@ -75,8 +75,13 @@ function memoryIndex(cards: MemoryCardRecord[], budget: number, limit = Infinity
 function renderEvent(event: EventRecord, eligibleIds: Set<string>): UserMessage {
   const { kind, payload, createdAt } = event;
   switch (kind) {
-    case "user":
-      return user((payload as UserEventPayload).text, createdAt);
+    case "user": {
+      const { text, channel } = payload as UserEventPayload;
+      const framing = channel === "task"
+        ? "[Unattended run: no one will reply to questions or caveats; your first reply without a tool call ends the run.]\n\n"
+        : "";
+      return user(framing + text, createdAt);
+    }
     case "carry": {
       const { originalBranchId, originalGoal, text } = payload as CarryEventPayload;
       const goal = originalGoal ? ` (${originalGoal})` : "";
@@ -89,9 +94,9 @@ function renderEvent(event: EventRecord, eligibleIds: Set<string>): UserMessage 
       context.injectedCardIds = context.injectedCardIds.filter(id => eligibleIds.has(id));
       context.injectedCardSnippets = context.injectedCardSnippets.filter(card => eligibleIds.has(card.cardId));
       const directive = workMode === "direct"
-        ? "Direct work branch. Changes apply in place. Report changes and verification."
+        ? "Direct work branch. Changes apply in place. No one answers questions here; a reply without a tool call ends this branch and returns your report. Report changes and verification."
         : workMode === "isolated"
-          ? "Isolated work branch. Stage changes for review and report results."
+          ? "Isolated work branch. Changes stage for join or review. No one answers questions here; a reply without a tool call ends this branch and returns your report. Report results and verification."
           : "";
       return user([directive, dataBlock("fork_context", context)].filter(Boolean).join("\n"), createdAt);
     }
@@ -411,7 +416,7 @@ export class DefaultProjector implements Projector {
     const { context } = parent;
     return {
       ...parent,
-      toolChoice: suffixInstruction?.kind === "distill" && input.providerCapabilities?.supportsToolChoiceNoneInSuffix !== false
+      toolChoice: suffixInstruction && input.providerCapabilities?.supportsToolChoiceNoneInSuffix !== false
         ? "none" : undefined,
       suffixOnly: !!suffixInstruction,
       tokenEstimate: estimateWireTokens(context),

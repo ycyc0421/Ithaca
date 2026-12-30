@@ -2,7 +2,7 @@
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import type { ModelDriver } from "../contracts/interfaces.ts";
+import { BudgetExceededError, type ModelDriver } from "../contracts/interfaces.ts";
 import type { ForkMode, IdentityConfig, ModelRef } from "../contracts/types.ts";
 import {
   buildConfiguredModels,
@@ -277,11 +277,13 @@ async function runTask(
   });
   let error: string | undefined;
   let completed = false;
+  let budgetExceeded = false;
   try {
     harness.recover();
-    const turn = await harness.submitUserMessage({ surfaceId: state.activeSurfaceId, text });
+    const turn = await harness.submitUserMessage({ surfaceId: state.activeSurfaceId, text, channel: "task" });
     completed = turn.assistantEvent !== null;
   } catch (cause) {
+    budgetExceeded = cause instanceof BudgetExceededError;
     error = cause instanceof Error ? cause.message : String(cause);
   } finally {
     await harness.waitForBackgroundWork();
@@ -305,13 +307,15 @@ async function runTask(
   usage.totalInputTokens = usage.inputUncachedTokens + usage.cacheReadTokens + usage.cacheWriteTokens;
   const firstBranchError = activity.branchErrors[0];
   const effectiveError = error ?? (firstBranchError ? `${firstBranchError.branchId}: ${firstBranchError.message}` : undefined);
-  const ok = effectiveError === undefined && (completed || activity.receiptsApplied > 0);
+  const ok = effectiveError === undefined && completed;
+  const terminalReason = ok ? "completed" : budgetExceeded ? "budget_exceeded"
+    : !effectiveError && activity.interruptions > 0 ? "interrupted" : "error";
   if (answer) console.log(answer);
   for (const receipt of receipts) console.log(receipt);
   for (const failure of activity.branchErrors) console.error(failure.branchId, failure.message);
   if (resultPath) {
     const result = {
-      ok, error: effectiveError, finalReply: answer ?? null, model: model.provider + "/" + model.modelId, workspaceRoot: state.workspaceRoot,
+      ok, terminalReason, error: effectiveError, finalReply: answer ?? null, model: model.provider + "/" + model.modelId, workspaceRoot: state.workspaceRoot,
       workWorkspaceMode: harness.workWorkspaceMode, foregroundWriteMode: state.config.foregroundWriteMode,
       proposalJoinMode: harness.getProposalJoinMode(), durationMs: Date.now() - started, usage, activity, calls, toolTrace, forkTrace,
     };
@@ -414,14 +418,15 @@ async function main(): Promise<void> {
     identity = store.updateIdentityConfig(identity.id, {
       ...identity.config,
       ...fullIdentityConfig,
-    }, effectiveCapabilities, loadedConfig.systemPrompt);
+    }, effectiveCapabilities, loadedConfig.systemPrompt, loadedConfig.budgetLimit, foregroundDirect ? "direct" : "virtual_overlay");
     const surfaces = store.listSurfaces(identity.id);
     activeSurfaceId = surfaces.find((s) => s.audienceKind === "private")?.id ?? surfaces[0]?.id ?? "private";
   }
 
   const policy = createPolicyEngine();
   const projector = createProjector(policy);
-  const tools = createToolRegistry({ foregroundWriteMode: loadedConfig.foregroundWriteMode });
+  const workWorkspaceMode = (flags.demo || fallbackRoot) && !flags.workMode ? "virtual_overlay" : loadedConfig.workWorkspaceMode;
+  const tools = createToolRegistry({ foregroundWriteMode: loadedConfig.foregroundWriteMode, workWorkspaceMode });
   const harness = createHarness({
     identityId: identity.id,
     workspaceRoot: paths.workspaceRoot,
@@ -432,11 +437,12 @@ async function main(): Promise<void> {
     tools,
     model: driver,
     runBudgetLimit: loadedConfig.budgetLimit,
-    workWorkspaceMode: (flags.demo || fallbackRoot) && !flags.workMode ? "virtual_overlay" : loadedConfig.workWorkspaceMode,
+    workWorkspaceMode,
     proposalJoinMode: (flags.demo || fallbackRoot) && !flags.joinMode ? "review" : loadedConfig.proposalJoinMode,
     autoProposeBackground: true,
     autoDistillBackground: loadedConfig.autoDistillBackground,
     autoCompactBackground: loadedConfig.autoCompactBackground,
+    autoCompactOnIdle: task === undefined,
   });
 
   const state = {

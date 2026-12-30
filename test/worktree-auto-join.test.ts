@@ -52,7 +52,10 @@ function fixture(options: {
   const policy = createPolicyEngine();
   const makeHarness = (db = store, workspaceRoot = root) => createHarness({
     identityId, workspaceRoot, store: db, model, policy, projector: createProjector(policy),
-    tools: createToolRegistry({ foregroundWriteMode: options.foreground ?? "fork_only" }),
+    tools: createToolRegistry({
+      foregroundWriteMode: options.foreground ?? "fork_only",
+      workWorkspaceMode: options.workMode ?? config.workWorkspaceMode,
+    }),
     workWorkspaceMode: options.workMode ?? config.workWorkspaceMode, proposalJoinMode: config.proposalJoinMode, autoProposeBackground: true,
   });
   const harness = makeHarness();
@@ -668,7 +671,7 @@ for (const workMode of ["virtual_overlay", "worktree_copy"] as const) {
     const { root, main, harness, store, model } = fixture({ workMode, foreground: "auto_fold" });
     write(root, "target", "original");
     const request = "Turn 2\ncheck this exact request — 原文";
-    const report = "verification ".repeat(500) + "\nreport end";
+    const report = "verification ".repeat(1500) + "\nreport end";
     model.enqueueForRole("main", assistantText("First reply"),
       assistantToolCalls([{ name: "read", arguments: { path: "target" } }]),
       assistantToolCalls([
@@ -784,6 +787,7 @@ test("direct auto_fold forks serialize with byte-identical tools and sticky fore
   assert.equal(workers.length, 3);
   assert.equal(workers[0]!.branch.depth, 1);
   const prefix = parent!.projected.context;
+  assert.match(prefix.tools!.find(tool => tool.name === "fork")!.description, /edits this workspace in place/);
   assert.deepEqual(prefix.tools?.map(tool => tool.name), ["read", "write", "edit", "bash", "fork"]);
   for (const worker of workers) {
     assert.equal(worker.projected.context.systemPrompt, prefix.systemPrompt);
@@ -882,4 +886,41 @@ test("a concurrent background fork uses its own session after the first matching
   assert.equal(first!.disableContinuation, true);
   assert.equal(second!.sessionId, first!.branch.id);
   assert.equal(second!.disableContinuation, false);
+});
+
+test("unrestricted direct file tools handle external text and images while enforcing protected paths", async () => {
+  const { harness, model, root, main, store, identityId } = fixture({ workMode: "direct", foreground: "auto_fold" });
+  const base = dirname(root);
+  const file = join(base, "results/out.csv");
+  const png = join(base, "input.png");
+  const bytes = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, 1, 2, 3]);
+  writeFileSync(png, bytes);
+  const denied = [".env", ".env.local", "auth.json", ".private/data", ".ithaca/file", ".git/config"];
+  for (const name of denied) write(base, name, "protected");
+  symlinkSync(join(base, ".env"), join(base, "alias"));
+  const blocked = [...denied, "alias"].map(name => join(base, name));
+  model.enqueue(assistantToolCalls([
+    { name: "write", arguments: { path: file, content: "before" } },
+    { name: "edit", arguments: { path: file, oldText: "before", newText: "after" } },
+    { name: "read", arguments: { path: file } },
+    { name: "read", arguments: { path: png } },
+    ...blocked.flatMap(path => [
+      { name: "read", arguments: { path } },
+      { name: "write", arguments: { path, content: "discard" } },
+      { name: "edit", arguments: { path, oldText: "protected", newText: "discard" } },
+    ]),
+  ]), assistantText("done"));
+  await harness.submitUserMessage({ surfaceId: main.surfaceId, text: "process files" });
+  const results = model.capturedCalls[1]!.projected.context.messages.filter(m => m.role === "toolResult");
+  assert.equal(results.length, 4 + blocked.length * 3);
+  assert.equal(readFileSync(file, "utf8"), "after");
+  assert.deepEqual(results[2]!.content, [{ type: "text", text: "after" }]);
+  assert.deepEqual(results[3]!.content.at(-1), { type: "image", mimeType: "image/png", data: bytes.toString("base64") });
+  assert.ok(results.slice(4).every(m => m.isError));
+  for (const path of blocked) assert.equal(readFileSync(path, "utf8"), "protected");
+  store.revokeScopes(identityId, ["path:unrelated"]);
+  model.enqueue(assistantToolCalls([{ name: "read", arguments: { path: file } }]), assistantText("done"));
+  await harness.submitUserMessage({ surfaceId: main.surfaceId, text: "read again" });
+  const last = model.capturedCalls.at(-1)!.projected.context.messages.at(-1);
+  assert.ok(last?.role === "toolResult" && last.isError);
 });

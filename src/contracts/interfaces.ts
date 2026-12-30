@@ -224,6 +224,7 @@ export interface SplitForegroundInput {
   expectedHeadVersion?: number;
   keepEventIds: string[];
   newUserMessage?: {
+    channel?: "interactive" | "task";
     workspaceKey?: string;
     text: string;
     actorId?: string;
@@ -329,7 +330,8 @@ export interface IthacaStore {
     mainBranch: BranchRecord;
   };
   getIdentity(identityId: string): IdentityRecord | null;
-  updateIdentityConfig(identityId: string, config: IdentityConfig, capabilities?: Capability[], systemPrompt?: string): IdentityRecord;
+  updateIdentityConfig(identityId: string, config: IdentityConfig, capabilities?: Capability[], systemPrompt?: string,
+    budgetLimit?: BudgetLimits, mainWorkspaceMode?: WorkspaceMode): IdentityRecord;
   revokeScopes(
     identityId: string,
     scopes: ScopeTag[],
@@ -410,7 +412,7 @@ export interface IthacaStore {
     kinds?: InboxDeliveryKind[],
   ): { deliveredItems: InboxItemRecord[]; events: EventRecord[] };
 
-  // Artifacts (Inline <=32KB / Disk Blob >32KB)
+  // Artifacts (inline up to the configured byte limit, otherwise a disk blob)
   createArtifact(input: CreateArtifactInput): ArtifactRecord;
   getArtifact(artifactId: string): ArtifactRecord | null;
   readArtifactBytes(artifactId: string): Buffer | null;
@@ -715,6 +717,7 @@ export interface ModelCallResult {
 }
 
 export interface ModelDriver {
+  getContextWindow?(modelRef: ModelRef): number | undefined;
   supportsImages?(modelRef: ModelRef): boolean;
   complete(input: ModelCallInput): Promise<ModelCallResult>;
 }
@@ -730,17 +733,20 @@ export interface InspectResult {
   reason?: string;
 }
 
+export interface SubmitUserMessageInput {
+  surfaceId: string;
+  text: string;
+  channel?: "interactive" | "task";
+  actorId?: string;
+  idempotencyKey?: string;
+}
+
 export interface IthacaHarness {
   readonly store: IthacaStore;
   readonly policy: PolicyEngine;
   readonly projector: Projector;
 
-  submitUserMessage(input: {
-    surfaceId: string;
-    text: string;
-    actorId?: string;
-    idempotencyKey?: string;
-  }): Promise<{
+  submitUserMessage(input: SubmitUserMessageInput): Promise<{
     branchId: string;
     didSplit: boolean;
     workerBranchId?: string;

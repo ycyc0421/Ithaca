@@ -80,6 +80,66 @@ function setup(opts: { limits?: Partial<BudgetLimits>; hooks?: HarnessHooks; ide
 }
 
 describe("Model completion and lifecycle", () => {
+  it("continues truncated output, preserves the raw task, and stops after three continuations", async () => {
+    const { harness, model, history, events, branchId, checkIdle, send } = setup();
+    const before = harness.project(branchId);
+    const partial = assistantText("unfinished", { stopReason: "length" });
+    model.enqueue(partial, assistantText("done"));
+    const text = "  solve this\nexactly  ";
+    await harness.submitUserMessage({ surfaceId: "private", text, channel: "task" });
+    assert.deepEqual(history().map(event => event.kind), ["user", "assistant", "status", "assistant"]);
+    const user = history()[0]!.payload;
+    assert.ok("text" in user && user.text === text);
+    const [first, second] = model.capturedCalls;
+    assert.equal(first!.projected.prefixDigest, before.prefixDigest);
+    assert.equal(first!.projected.context.systemPrompt, before.context.systemPrompt);
+    assert.equal(first!.projected.context.messages[0]!.content,
+      "[Unattended run: no one will reply to questions or caveats; your first reply without a tool call ends the run.]\n\n" + text);
+    assert.match(JSON.stringify(second!.projected.context.messages.at(-1)), /Continue from where you stopped/);
+    assert.deepEqual(events.filter(e => e.type === "model_usage").map(e => e.stopReason), ["length", "stop"]);
+    model.enqueue(partial, partial, partial, partial);
+    await assert.rejects(send("again"), /Model output repeatedly truncated at maxTokens limit/);
+    assert.equal(model.capturedCalls.length, 6);
+    checkIdle();
+  });
+
+  it("warns once near the turn limit and fails when the last round only produced tools", async () => {
+    const { model, send, checkIdle, history, branchId } = setup({ limits: { maxTurns: 10 } });
+    for (let i = 0; i < 10; i++) model.enqueue(assistantToolCalls([{ name: "ls", arguments: {} }]));
+    await assert.rejects(send("loop"), (error: unknown) =>
+      error instanceof BudgetExceededError && error.message === `Turn limit (10) exceeded for ${branchId}`);
+    const warnings = history().filter(e => e.kind === "status");
+    assert.equal(warnings.length, 1);
+    assert.match(JSON.stringify(warnings[0]!.payload), /3 turns remaining/);
+    checkIdle();
+  });
+
+  it("rejects manual compaction before model dispatch while a turn owns the branch", async () => {
+    const { model, harness, send, branchId } = setup();
+    const gate = Promise.withResolvers<void>();
+    model.enqueue(assistantText("seed"), async () => {
+      await gate.promise;
+      return assistantText("done");
+    });
+    await send("seed");
+    const busy = send("busy");
+    await assert.rejects(harness.compact(branchId), /busy branch/);
+    assert.equal(model.capturedCalls.length, 2);
+    gate.resolve();
+    await busy;
+  });
+
+  it("reserves the increment after measuring a cached prefix", async () => {
+    const { model, send, checkIdle } = setup({ limits: { maxTokens: 3000 } });
+    const cached = assistantToolCalls([{ name: "ls", arguments: {} }]);
+    cached.usage.input = 1600;
+    cached.usage.cacheRead = 2000;
+    model.enqueue(cached, assistantText("done"));
+    assert.ok((await send("data ".repeat(900))).assistantEvent);
+    assert.ok(model.capturedCalls[1]!.projected.tokenEstimate > 1400);
+    checkIdle();
+  });
+
   it("rejects provider errors and drops returned aborts, even with partial text", async () => {
     const { model, send, checkIdle, events, history } = setup();
     model.enqueue(
@@ -229,6 +289,12 @@ describe("Concurrent input and persistent identity", () => {
     await worker;
     const deltas = events.filter((e) => e.type === "assistant_stream" && e.branchId === branchId);
     assert.deepEqual(deltas.map((e) => e.type === "assistant_stream" && e.isForeground), [true, true, false]);
+    assert.deepEqual(store.listProposals("id_self", { branchId }), []);
+    assert.equal(store.listMemoryCards("id_self").some(card => card.title.startsWith("Accepted work")), false);
+    store.drainInboxAtBoundary(branchId);
+    assert.match(JSON.stringify(harness.project(branchId).context.messages), /No one answers.*background_split/);
+    // Explicitly packaging the report still keeps the full artifact available.
+    harness.finalizeWorkProposal(branchId);
     const proposals = store.listProposals("id_self", { branchId });
     assert.equal(proposals.length, 1);
     const proposal = proposals[0]!;
@@ -247,6 +313,7 @@ describe("Concurrent input and persistent identity", () => {
     });
     const note = store.getEvent(receipt.appliedEventId!)!.payload as ReceiptNotePayload;
     assert.equal(note.acceptedSummary, item.summary);
+    assert.equal(store.listMemoryCards("id_self").some(card => card.title.startsWith("Accepted work")), false);
   });
 
   it("uses the current cwd for main tools, child work and patch adoption", async () => {

@@ -61,9 +61,9 @@ afterEach(() => {
   for (const dir of directories.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
-test("identity refresh migrates both former defaults and respects configured and stored custom prompts", () => {
+test("identity refresh migrates former defaults and respects configured and stored custom prompts", () => {
   const store = open();
-  assert.equal(LEGACY_DEFAULT_SYSTEM_PROMPTS.length, 2);
+  assert.equal(LEGACY_DEFAULT_SYSTEM_PROMPTS.length, 3);
   for (const stored of [...LEGACY_DEFAULT_SYSTEM_PROMPTS, "custom"]) {
     const { identity } = store.bootstrapIdentity({ ...bootstrap, systemPrompt: stored });
     store.updateIdentityConfig(identity.id, identity.config, identity.defaultCapabilities, "override");

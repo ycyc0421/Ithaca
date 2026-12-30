@@ -253,6 +253,7 @@ export type EventKind =
   | "fork_context";
 
 export interface UserEventPayload {
+  channel?: "interactive" | "task";
   quoted?: boolean;
   isSynthetic?: boolean;
   workspaceKey?: string;
@@ -332,12 +333,12 @@ export interface RevocationPayload {
   reason?: string;
 }
 
-export interface StatusEventPayload {
+export type StatusEventPayload = { status: string; detail: string } | {
   branchId: string;
   goal: string | null;
   status: string;
   note: string;
-}
+};
 
 export interface ForkContextPayload {
   recentUntrustedTokens?: string[];

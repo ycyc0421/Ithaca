@@ -188,14 +188,19 @@ describe("Ithaca ~/.ithaca Configuration & Credential Store", () => {
     const defaults = load();
     assert.equal(defaults.foregroundWriteMode, "fork_only");
     assert.ok(defaults.defaultCapabilities.some(cap => cap.kind === "fs.write"));
-    assert.equal(defaults.identityConfigBase.compaction.keepRecentTokens, 3_000);
+    assert.deepEqual(defaults.identityConfigBase.compaction, {
+      softLimitTokens: 112_000, keepRecentTokens: 24_000, hardReserveTokens: 48_000,
+    });
+    assert.equal(defaults.identityConfigBase.inlineReadMaxBytes, 40_960);
+    assert.equal(defaults.identityConfigBase.artifactInlineMaxBytes, 65_536);
+    assert.deepEqual(defaults.budgetLimit, { maxTokens: 4_000_000, maxTurns: 300, maxDepth: 3 });
 
     mkdirSync(join(workspaceRoot, ".ithaca"));
     writeFileSync(paths.projectConfigPath, JSON.stringify({ foregroundWriteMode: "auto_fold" }));
     assert.equal(load().foregroundWriteMode, "fork_only");
     assert.deepEqual(load().ignoredProjectKeys, ["foregroundWriteMode"]);
     initConfigFile(paths.configPath);
-    assert.equal(load().identityConfigBase.compaction.keepRecentTokens, 3_000);
+    assert.equal(load().identityConfigBase.compaction.keepRecentTokens, 24_000);
     assert.equal(load().foregroundWriteMode, "fork_only");
     assert.deepEqual(load().ignoredProjectKeys, ["foregroundWriteMode"]);
 

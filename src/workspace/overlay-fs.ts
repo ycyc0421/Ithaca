@@ -18,6 +18,8 @@ import type {
 export interface WorkspaceOptions {
   mode: WorkspaceMode;
   rootDir: string;
+  /** One authorized direct-mode file, never a root for traversal or patch application. */
+  externalFile?: string;
   overlay?: WorkspaceOverlayMap;
   artifactStore?: Pick<IthacaStore, "createArtifact" | "readArtifactContent"> & Partial<Pick<IthacaStore, "readArtifactBytes">>;
   identityId?: string;
@@ -204,6 +206,13 @@ export class VirtualOverlayWorkspace implements WorkspaceView {
   private resolvePath(input: string, allowLinks = true) {
     const deny = () => new PolicyDeniedError(`Unsafe workspace path: ${input}`);
     if (realpathSync(this.rootDir) !== this.rootDir) throw deny();
+    if (allowLinks && this.mode === "direct" && input === this.options.externalFile && isAbsolute(input)) {
+      const path = resolve(input);
+      for (let current = path; current !== dirname(current); current = dirname(current)) {
+        if (lstatSync(current, { throwIfNoEntry: false })?.isSymbolicLink()) throw deny();
+      }
+      return { path, rel: path };
+    }
     const withinRoot = (path: string) => {
       const rel = relative(this.rootDir, path);
       if (!rel || isAbsolute(rel) || rel === ".." || rel.startsWith(".." + sep)) throw deny();
@@ -229,6 +238,7 @@ export class VirtualOverlayWorkspace implements WorkspaceView {
 
   private writeTarget(input: string, allowLinks: boolean) {
     const target = this.resolvePath(input, allowLinks);
+    if (isAbsolute(target.rel)) return target;
     if (!allowsPath(toPosix(target.rel), ["."], WORKSPACE_WRITE_DENY) ||
         !allowsPath(toPosix(relative(this.rootDir, resolve(this.rootDir, input))), ["."], WORKSPACE_WRITE_DENY)) {
       throw new PolicyDeniedError(`Protected workspace path: ${input}`);
@@ -682,7 +692,8 @@ export class VirtualOverlayWorkspace implements WorkspaceView {
 
   private readTarget(relativePath: string, filterPath?: (path: string) => boolean) {
     const { path, rel } = this.resolvePath(relativePath);
-    if (filterPath && (!filterPath(relativePath) || !filterPath(toPosix(rel)))) {
+    const readable = isAbsolute(rel) ? filterPath?.(rel.slice(1)) : filterPath?.(relativePath) && filterPath(toPosix(rel));
+    if (filterPath && !readable) {
       throw new PolicyDeniedError(`Read denied: ${relativePath}`);
     }
     const entry = this.mode === "virtual_overlay" ? this.overlay[rel] : undefined;

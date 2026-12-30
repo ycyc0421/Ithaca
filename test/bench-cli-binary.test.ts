@@ -52,6 +52,10 @@ function fixture(workWorkspaceMode: "worktree_copy" | "direct") {
     const worker = store.listBranches(identity.id, { role: "work" })[0]!;
     assert.equal(worker.workspaceMode, workWorkspaceMode);
     const proposal = store.listProposals(identity.id, { branchId: worker.id })[0]!;
+    if (workWorkspaceMode === "direct") {
+      assert.equal(proposal, undefined);
+      return [];
+    }
     assert.equal(proposal.status, "resolved");
     return proposal.items.flatMap(item => item.patchDraft ? [item.patchDraft] : []);
   }
@@ -91,7 +95,7 @@ test("auto_clean merges binary creates, edits, deletes and executable changes", 
   assert.equal(statSync(join(root, "disable")).mode & 0o111, 0);
 });
 
-test("direct fork tools write through and auto-join only the conclusion", async () => {
+test("direct fork tools write through and return the conclusion once", async () => {
   const { run, model, root } = fixture("direct");
   model.enqueueForRole("work",
     assistantToolCalls([{ name: "write", arguments: { path: "out", content: "before" } }]),
@@ -112,6 +116,8 @@ test("single task preserves multiline input, waits for its fork, and writes usag
   assert.equal(child.status, 0, child.stderr);
   const report = JSON.parse(readFileSync(result, "utf8"));
   assert.equal(report.ok, true);
+  assert.equal(report.terminalReason, "completed");
+  assert.equal(report.calls[0].stopReason, "toolUse");
   assert.match(report.finalReply, /^Started background work/);
   assert.ok(child.stdout.includes(report.finalReply));
   assert.equal(report.workWorkspaceMode, "worktree_copy");
@@ -138,6 +144,32 @@ test("single task preserves multiline input, waits for its fork, and writes usag
   const main = db.listBranches("id_self", { role: "main" })[0]!;
   const users = db.getAncestry(main.headEventId!).filter(event => event.kind === "user");
   assert.deepEqual(users.map(event => "text" in event.payload && event.payload.text), [prompt]);
+});
+
+test("headless completion skips idle compaction and reports turn exhaustion on restart", () => {
+  const { cli, base, paths } = sandbox();
+  const result = join(base, "report.json");
+  const compaction = { softLimitTokens: 200, keepRecentTokens: 1, hardReserveTokens: 5000 };
+  writeFileSync(paths.configPath, JSON.stringify({ compaction, autoCompactBackground: true }));
+  const done = cli("--demo", "--task", "Hello", "--result-json", result);
+  assert.equal(done.status, 0, done.stderr);
+  const first = JSON.parse(readFileSync(result, "utf8"));
+  assert.equal(first.activity.compactions, 0);
+  assert.equal(first.usage.modelCalls, 1);
+  writeFileSync(paths.configPath, JSON.stringify({ budgetLimit: { maxTurns: 1 } }));
+  const failed = cli("--demo", "--task", "bench queue", "--foreground-write", "auto_fold",
+    "--work-mode", "direct", "--result-json", result);
+  assert.equal(failed.status, 1, failed.stderr);
+  const last = JSON.parse(readFileSync(result, "utf8"));
+  assert.equal(last.ok, false);
+  assert.equal(last.terminalReason, "budget_exceeded");
+  assert.match(last.error, /Turn limit \(1\) exceeded/);
+  const db = openSqliteStore(join(paths.dataDir, "demo.sqlite"));
+  cleanups.push(() => db.close());
+  const main = db.listBranches("id_self", { role: "main" })[0]!;
+  assert.equal(main.workspaceMode, "direct");
+  assert.equal(main.budgetLimit.maxTurns, 1);
+  assert.equal(db.getIdentity("id_self")!.budgetLimit.maxTurns, 1);
 });
 
 test("headless runs require credentials or explicit --demo", () => {
@@ -258,6 +290,7 @@ test("review regressions: chmod +x respects 0600->0700 privacy, binary overlay n
   assert.equal(exitCode, 1);
   const errReport = JSON.parse(readFileSync(errOut, "utf8"));
   assert.equal(errReport.ok, false);
+  assert.equal(errReport.terminalReason, "error");
   assert.equal(errReport.finalReply, "Started worker");
   assert.equal(errReport.activity.branchErrors.length, 1);
   assert.ok(typeof errReport.error === "string" && errReport.error.length > 0);
@@ -353,7 +386,7 @@ test("hotfix: reasoningEffort wire forwarding, absolute scopePaths normalization
   let sawForkToolResult = "";
   let workStep = 0;
   const scripted = new ScriptedModelDriver((input) => {
-    assert.equal(input.reasoningEffort, "high");
+    assert.equal(input.reasoningEffort, input.projected.suffixOnly ? "low" : "high");
     if (input.projected.suffixOnly) {
       return assistantText(JSON.stringify({
         summary: "Compacted long work branch context.",

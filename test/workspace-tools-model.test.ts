@@ -275,15 +275,15 @@ describe("role-scoped tools", () => {
 
   it("describes fork according to the available tools and exposes only goal, scope and scheduling", () => {
     const tool = registry.getDefinition("fork")!.tool;
-    const delegation = "Delegate file edits, builds, or multi-step shell work to an isolated work branch and return its report.";
-    const isolation = "Delegate a self-contained sub-task to a separate branch only when isolating heavy trial-and-error output from your current context. Handle normal implementation, debugging, and verification directly without forking.";
+    const delegation = /^Delegate file edits, builds, or shell work/;
+    const isolation = /^Run a self-contained sub-task.*Handle normal work directly/;
     for (const foregroundWriteMode of ["fork_only", "auto_fold"] as const) {
       const tools = createToolRegistry({ foregroundWriteMode });
       for (const role of ["main", "work"] as const) {
         const projected = tools.getToolsForBranch({
           role, capabilities, forkMode: "model_assisted", depth: role === "main" ? 0 : 1,
         }).find(item => item.name === "fork")!;
-        assert.equal(projected.description, role === "main" && foregroundWriteMode === "fork_only" ? delegation : isolation);
+        assert.match(projected.description, role === "main" && foregroundWriteMode === "fork_only" ? delegation : isolation);
       }
     }
     const { properties: props } = tool.parameters as { properties: Record<string, { description: string }> };
@@ -302,6 +302,10 @@ describe("role-scoped tools", () => {
     assert.deepEqual(names("main", [{ kind: "branch.fork", allowedRoles: ["work"], maxDepth: 0 }], "model_assisted"), []);
     assert.deepEqual(names("work"), ["read", "ls", "find", "grep", "write", "edit", "fork"]);
     assert.deepEqual(names("work", [{ kind: "exec.bash", network: false }]), ["bash"]);
+    for (const restriction of [{ allow: ["echo"] }, { deny: ["rm"] }]) {
+      const restricted = names("work", [...capabilities, { kind: "exec.bash", network: true, ...restriction }]);
+      assert.deepEqual(restricted.slice(0, 4), ["read", "ls", "find", "grep"]);
+    }
     assert.deepEqual(names("distill"), ["emit_digest", "inspect_artifact"]);
     assert.deepEqual(names("compact"), ["emit_compact"]);
     assert.deepEqual(names("recall"), ["search_history", "read_card", "inspect_artifact"]);
@@ -447,11 +451,30 @@ describe("role-scoped tools", () => {
     const read = registry.getDefinition("read")!;
     const first = await read.execute({ path: "artifact:ar_example", offset: 2 }, ctx);
     assert.ok(first.text.startsWith("茶".repeat(10) + "\n"));
-    assert.match(first.text, /offset: 2, limit: 200, byteOffset: 30/);
+    assert.match(first.text, /offset: 2, limit: 400, byteOffset: 30/);
     assert.deepEqual(first.artifactRefs, ["ar_example"]);
     const rest = await read.execute({ path: "ar_example", offset: 2, byteOffset: 30 }, ctx);
     assert.equal(rest.text, "茶".repeat(5) + "\nlast");
     assert.deepEqual(rest.taintAdded, ["private"]);
+  });
+
+  it("returns promptly and leaves background jobs alive with redirected or inherited pipes", async () => {
+    const ctx = runtime("direct");
+    ctx.branch.capabilities = ctx.identity.defaultCapabilities = [...capabilities, { kind: "exec.bash", network: true }];
+    const bash = registry.getDefinition("bash")!;
+    for (const command of ["nohup sleep 30 >/dev/null 2>&1 </dev/null &", "sleep 30 &"]) {
+      const start = performance.now();
+      const result = await bash.execute({ command: command + " echo $!", timeoutMs: 2000 }, ctx);
+      const pid = Number.parseInt(result.text, 10);
+      assert.ok(pid > 1);
+      try {
+        assert.ok(performance.now() - start < 1000, result.text);
+        assert.equal(result.isError, false);
+        assert.ok(process.kill(pid, 0));
+      } finally {
+        try { process.kill(pid, "SIGKILL"); } catch { /* already exited */ }
+      }
+    }
   });
 
   it("drains output beyond the shell capture limit and lets the process finish", async () => {
@@ -600,7 +623,7 @@ describe("model drivers", () => {
       assistantText("complete"),
     ]);
     let visible = "";
-    const result = await new PiAiModelDriver(models).complete({
+    const result = await new PiAiModelDriver(models, undefined, [0, 0]).complete({
       ...modelInput(),
       onStreamEvent(event) {
         if (event.type === "reset") visible = "";
@@ -633,6 +656,18 @@ describe("model drivers", () => {
     assert.equal(faux.state.callCount, 3);
   });
 
+  it("leaves overflow errors to the harness even when transport errors are present", async () => {
+    const models = createModels();
+    models.setProvider(fauxProvider().provider);
+    let attempts = 0;
+    models.streamSimple = () => {
+      attempts++;
+      throw Object.assign(new Error("network: context_length_exceeded"), { status: 503 });
+    };
+    await assert.rejects(new PiAiModelDriver(models, undefined, [0]).complete(modelInput()), /context_length_exceeded/);
+    assert.equal(attempts, 1);
+  });
+
   it("bounds retries for thrown transport errors and preserves the last exception", async () => {
     const models = createModels();
     models.setProvider(fauxProvider().provider);
@@ -641,8 +676,8 @@ describe("model drivers", () => {
       attempts++;
       throw new Error("ECONNRESET " + attempts);
     };
-    await assert.rejects(new PiAiModelDriver(models).complete(modelInput()), /ECONNRESET 3/);
-    assert.equal(attempts, 3);
+    await assert.rejects(new PiAiModelDriver(models, undefined, [0, 0, 0, 0, 0]).complete(modelInput()), /ECONNRESET 6/);
+    assert.equal(attempts, 6);
   });
 
   it("dispatches through pi-ai offline, forwarding payload capture, tool choice and cancellation", async () => {

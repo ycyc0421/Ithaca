@@ -3,10 +3,21 @@ import type { Api, Model, Models } from "@earendil-works/pi-ai";
 import type { ModelCallInput, ModelCallResult, ModelDriver } from "../contracts/interfaces.ts";
 import type { ModelRef, ReasoningEffort } from "../contracts/types.ts";
 
-const retryDelays = [500, 1500];
+const retryDelays = [1_000, 3_000, 7_000, 15_000, 25_000];
+
+export function isContextOverflow(error: unknown): boolean {
+  const detail = error && typeof error === "object" ? error : undefined;
+  if (detail && "status" in detail && Number(detail.status) === 413) return true;
+  const message = detail && "message" in detail ? detail.message : error;
+  const code = detail && "code" in detail ? detail.code : "";
+  return /context_length_exceeded|maximum context length|prompt is too long|too many tokens|request entity too large|\b413\b/i
+    .test(`${code} ${message}`);
+}
+
 const transientStatus = new Set([408, 429, 500, 502, 503, 504, 529]);
 
 function isTransient(error: unknown): boolean {
+  if (isContextOverflow(error)) return false;
   const detail = error && typeof error === "object" ? error : undefined;
   if (detail && "name" in detail && detail.name === "AbortError") return false;
   const message = String(detail && "message" in detail ? detail.message : error);
@@ -24,9 +35,16 @@ export class PiAiModelDriver implements ModelDriver {
   private readonly models: Models;
   private readonly defaultReasoningEffort?: ReasoningEffort;
 
-  constructor(models: Models, defaultReasoningEffort?: ReasoningEffort) {
+  private readonly delays?: readonly number[];
+
+  constructor(models: Models, defaultReasoningEffort?: ReasoningEffort, delays?: readonly number[]) {
+    this.delays = delays;
     this.models = models;
     this.defaultReasoningEffort = defaultReasoningEffort;
+  }
+
+  getContextWindow({ provider, modelId }: ModelRef) {
+    return this.models.getModel(provider, modelId)?.contextWindow;
   }
 
   supportsImages({ provider, modelId }: ModelRef): boolean {
@@ -40,7 +58,7 @@ export class PiAiModelDriver implements ModelDriver {
 
     for (let attempt = 0; ; attempt++) {
       input.signal?.throwIfAborted();
-      const wait = retryDelays[attempt];
+      const wait = (this.delays ?? retryDelays)[attempt];
       try {
         const result = await this.streamOnce(model, input);
         if (result.message.stopReason !== "error" || input.signal?.aborted ||
@@ -49,7 +67,8 @@ export class PiAiModelDriver implements ModelDriver {
         if (input.signal?.aborted || wait === undefined || !isTransient(error)) throw error;
       }
       input.onStreamEvent?.({ type: "reset" });
-      await delay(wait, undefined, { signal: input.signal });
+      const jittered = this.delays ? wait : Math.round(wait * (0.8 + Math.random() * 0.4));
+      await delay(jittered, undefined, { signal: input.signal });
     }
   }
 

@@ -38,6 +38,7 @@ import type {
   BranchProjectionInput,
   BranchRecord,
   BranchRunStatus,
+  BudgetLimits,
   BudgetUsage,
   Capability,
   CarryEventPayload,
@@ -59,6 +60,7 @@ import type {
   ScopeTag,
   SurfaceRecord,
   ToolInvocationRecord,
+  WorkspaceMode,
   WorkspaceOverlayMap,
   WorktreeManifest,
 } from "../contracts/types.ts";
@@ -202,6 +204,7 @@ function eventText(payload: EventPayload): string {
       .join("\n");
     return text || JSON.stringify(payload.message.content);
   }
+  if ("detail" in payload) return payload.detail;
   if ("note" in payload) return payload.note;
   if ("summary" in payload) return payload.summary;
   if ("goal" in payload) return payload.goal;
@@ -396,7 +399,10 @@ export class SqliteIthacaStore implements IthacaStore {
     });
   }
 
-  updateIdentityConfig(id: string, config: IdentityConfig, capabilities?: Capability[], systemPrompt?: string) {
+  updateIdentityConfig(
+    id: string, config: IdentityConfig, capabilities?: Capability[], systemPrompt?: string,
+    budgetLimit?: BudgetLimits, mainWorkspaceMode?: WorkspaceMode,
+  ) {
     return this.withImmediateTx(() => {
       this.run(
         "UPDATE identities SET config_json = ?, updated_at = ? WHERE id = ?",
@@ -409,13 +415,16 @@ export class SqliteIthacaStore implements IthacaStore {
         this.run(`UPDATE identities SET system_prompt = ? WHERE id = ? AND system_prompt IN (${placeholders})`,
           DEFAULT_SYSTEM_PROMPT, id, ...LEGACY_DEFAULT_SYSTEM_PROMPTS);
       }
-      if (capabilities) {
-        const json = JSON.stringify(capabilities);
-        this.run("UPDATE identities SET default_capabilities_json = ? WHERE id = ?", json, id);
-        this.run(`UPDATE branches SET capabilities_json = ?, updated_at = ?
+      if (capabilities || budgetLimit || mainWorkspaceMode) {
+        const caps = capabilities ? JSON.stringify(capabilities) : null;
+        const budget = budgetLimit ? JSON.stringify(budgetLimit) : null;
+        this.run(`UPDATE identities SET default_capabilities_json = COALESCE(?, default_capabilities_json),
+          budget_limit_json = COALESCE(?, budget_limit_json) WHERE id = ?`, caps, budget, id);
+        this.run(`UPDATE branches SET capabilities_json = COALESCE(?, capabilities_json),
+          budget_limit_json = COALESCE(?, budget_limit_json), workspace_mode = COALESCE(?, workspace_mode), updated_at = ?
           WHERE identity_id = ? AND role = 'main' AND id IN (
             SELECT foreground_branch_id FROM surfaces WHERE identity_id = ? AND audience_kind = 'private'
-          ) AND capabilities_json <> ?`, json, Date.now(), id, id, json);
+          )`, caps, budget, mainWorkspaceMode ?? null, Date.now(), id, id);
       }
       return this.require("identities", id);
     });
@@ -1202,11 +1211,11 @@ export class SqliteIthacaStore implements IthacaStore {
       }
       let newUserEvent: EventRecord | null = null;
       if (input.newUserMessage) {
-        const { text, actorId, idempotencyKey, workspaceKey } = input.newUserMessage;
+        const { text, channel, actorId, idempotencyKey, workspaceKey } = input.newUserMessage;
         newUserEvent = this.append({
           ...target,
           kind: "user",
-          payload: { text, actorId, workspaceKey },
+          payload: { text, channel, actorId, workspaceKey },
           idempotencyKey,
           secrecy: allowedScopes,
           evidenceKind: "user_statement",
@@ -1444,7 +1453,9 @@ export class SqliteIthacaStore implements IthacaStore {
         ...target,
         kind: "status",
         evidenceKind: "execution_receipt",
-        payload: {
+        payload: typeof payload.detail === "string" ? {
+          status: String(payload.status ?? "fault_result"), detail: payload.detail,
+        } : {
           branchId: branch.id,
           goal: branch.goal,
           status: String(payload.status ?? "fault_result"),
@@ -1485,7 +1496,7 @@ export class SqliteIthacaStore implements IthacaStore {
       const byteLength = Buffer.byteLength(content);
       const sha256 = sha256Hex(content);
       let blobPath: string | null = null;
-      if (typeof content !== "string" || content.includes("\0") || byteLength > (config.artifactInlineMaxBytes ?? 32768)) {
+      if (typeof content !== "string" || content.includes("\0") || byteLength > (config.artifactInlineMaxBytes ?? 65_536)) {
         const dir = resolve(this.blobDir ?? config.blobDir);
         mkdirSync(dir, { recursive: true });
         blobPath = join(dir, `${sha256}.blob`);
@@ -1849,8 +1860,7 @@ export class SqliteIthacaStore implements IthacaStore {
     // This also runs on recovery, in the same transaction as the receipt.
     const workspaceKey = intent.targetWorkspaceRoot;
     const source = this.branchFor(identityId, proposal.branchId);
-    if (source.role === "work" && workspaceKey &&
-        (summaries.length || appliedPatchPaths.length)) {
+    if (source.role === "work" && workspaceKey && appliedPatchPaths.length > 0) {
       const body = [...summaries, ...appliedPatchPaths].join(" · ").replace(/\s+/g, " ").trim();
       if (body && !forbiddenMemoryDomain(body) && !/用户偏好|user prefers|user preference/i.test(body)) {
         this.upsertFact({

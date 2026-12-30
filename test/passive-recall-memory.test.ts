@@ -578,9 +578,9 @@ test("pi-ai Anthropic compact preserves the last foreground wire prefix in all e
     });
     const response = await stream.result();
     assert.ok(body, response.errorMessage);
-    const { messages, ...settings } = body;
+    const { messages, tool_choice, ...settings } = body;
     assert.ok(settings.tools?.length);
-    assert.equal(settings.tool_choice, undefined);
+    assert.deepEqual(tool_choice, request.suffixOnly ? { type: "none" } : undefined);
     // The SDK moves the cache breakpoint to the new last user message.
     // Compare every role and content block independently of that marker.
     const blocks = messages.flatMap(({ role, content }) => {
@@ -681,8 +681,8 @@ test("second connection revoking a card or policy after projection prevents disp
   }
 });
 
-test("work receives live facts after anchoring, no static snippets, accepted receipts stay scoped", async () => {
-  const { harness, branch, send, append, view, store, identityId, root } = setup();
+test("work receives live facts after anchoring, no static snippets, conclusion-only receipts create no facts", async () => {
+  const { harness, branch, send, append, view, store, identityId } = setup();
   await send("Start");
   const anchor = harness.anchor(branch.id);
   function remember(quote: string) {
@@ -711,10 +711,7 @@ test("work receives live facts after anchoring, no static snippets, accepted rec
   const { receipt } = harness.join(request);
   harness.join(request);
   const receipts = store.listMemoryCards(identityId).filter(card => card.originReceiptId === receipt.id);
-  assert.equal(receipts.length, 1);
-  assert.equal(receipts[0]?.workspaceKey, root);
-  assert.equal(receipts[0]?.evidenceKind, "execution_receipt");
-  assert.equal(receipts[0]?.memoryTier, "auto_fact");
+  assert.deepEqual(receipts, []);
 });
 
 test("sliced handoffs scan only related authorized uncompacted owner constraints within 120 tokens", () => {

@@ -94,7 +94,7 @@ test("surgical folds retain T17 dissent, T18 hypothetical and an entire parallel
   const before = project().context.messages;
   const checkpoint = await compact([fold(2, 2, "Fixed </context_fold> & tested"), fold(4, 4)]);
   assert.deepEqual(model.capturedCalls.at(-1)!.projected.context.messages.slice(0, -1), before);
-  assert.deepEqual(suffix().match(/\[T\d+\]/g), ["[T1]", "[T2]", "[T3]", "[T4]", "[T5]"]);
+  assert.deepEqual(suffix().match(/^\[T\d+\]/gm), ["[T1]", "[T2]", "[T3]", "[T4]", "[T5]"]);
   assert.match(suffix(), /\[T3\] user \d+ tokens "Inspect both files/);
   assert.deepEqual(payload(checkpoint).view?.folds[0], {
     fromEventId: noise.user.id, toEventId: noise.answer.id, summary: "Fixed </context_fold> & tested",
@@ -120,7 +120,7 @@ test("20 minor epochs append only delta IDs and preserve every earlier message b
     assert.equal(data.view?.baseCheckpointEventId, previous);
     assert.equal(data.view?.folds.length, 1);
     assert.equal(data.derivedFromEventIds.length, 4);
-    assert.deepEqual(suffix().match(/\[T\d+\]/g), ["[T1]", "[T2]"]);
+    assert.deepEqual(suffix().match(/^\[T\d+\]/gm), ["[T1]", "[T2]"]);
     const messages = project().context.messages;
     assert.equal(JSON.stringify(messages.slice(0, frozen.length)), JSON.stringify(frozen));
     assert.equal(messages.length, epoch * 3);
@@ -155,7 +155,7 @@ test("an inaccessible parallel result excludes the whole tool group from the com
 test("passive recall stays on the latest live user and preserves the frozen keep and compact prefix", async () => {
   const { append, compact, project, store, identity, surfaceId, model } = setup();
   append("Run regression tests");
-  await compact([]);
+  await compact();
   const frozen = project().context.messages;
   const card = store.upsertAutoFactCard({
     identityId: identity.id, canonicalKey: "regression", audienceId: surfaceId, scope: "project",
@@ -183,7 +183,7 @@ test("soft-limit hysteresis waits for delta growth, refolds a >40% frozen view a
   limits(small.tokenEstimate);
   assert.equal(harness.maybeScheduleBackgroundCompaction(branchId), null);
   append("more detail ".repeat(120));
-  model.enqueue(response([]));
+  model.enqueue(response([fold(2, 2, "Saved details ".repeat(90))]));
   await harness.maybeScheduleBackgroundCompaction(branchId);
   const active = () => store.getEvent(store.getBranch(branchId)!.activeCheckpointEventId!)!;
   assert.equal(payload(active()).view?.baseCheckpointEventId, first.id);
@@ -194,7 +194,7 @@ test("soft-limit hysteresis waits for delta growth, refolds a >40% frozen view a
   assert.equal(payload(active()).view?.baseCheckpointEventId, null);
   assert.match(suffix(), /\[T1\].*initial[\s\S]*\[T4\].*another small turn/);
   assert.equal(project().context.messages.length, 1);
-  append("small again");
+  append("small again ".repeat(30));
   limits(small.tokenEstimate - 20, 1);
   model.enqueue(response([fold(1, 1)]));
   await harness.maybeScheduleBackgroundCompaction(branchId);
@@ -261,20 +261,28 @@ test("card eligibility is rechecked on each author, including an unavailable min
   assert.equal(project().checkpointBypassedForTaint, false);
 });
 
+test("oversized projections reject folds that grow the context", async () => {
+  const { append, compact, project, limits, branchId, store } = setup();
+  append("one tiny request");
+  limits(project().tokenEstimate);
+  await assert.rejects(compact([fold(1, 1, "long summary ".repeat(100))]), /did not reduce context/);
+  assert.equal(store.getBranch(branchId)!.activeCheckpointEventId, null);
+});
+
 test("numeric folds reject invalid ranges and hidden IDs atomically, including mixed tool responses", async () => {
   const { append, compact, project, branchId, harness, model, suffix, store } = setup();
   append("visible");
   const hidden = append("HIDDEN", ["other"]);
   append("visible again");
   for (const folds of [
-    null, {}, [null], [fold(0, 1)], [fold(2, 1)], [fold(1, 1.5)], [fold(1, 3)], [fold(1, 2), fold(2, 2)],
+    null, {}, [], [null], [fold(0, 1)], [fold(2, 1)], [fold(1, 1.5)], [fold(1, 3)], [fold(1, 2), fold(2, 2)],
     [fold(2, 2), fold(1, 1)], [fold(1, 1, " ")], [fold(1, 1, "placeholder")],
     [{ ...fold(1, 1), fromEventId: hidden.user.id }], [{ ...fold(1, 1), fromTurn: "1" }],
   ]) {
     await assert.rejects(compact(folds), /Invalid compaction checkpoint/);
     assert.doesNotMatch(JSON.stringify(model.capturedCalls.at(-1)!.projected.context), /HIDDEN/);
     assert.ok(!suffix().includes(hidden.user.id));
-    assert.deepEqual(suffix().match(/\[T\d+\]/g), ["[T1]", "[T2]"]);
+    assert.deepEqual(suffix().match(/^\[T\d+\]/gm), ["[T1]", "[T2]"]);
   }
   const mixed = assistantToolCalls([{ name: "read", arguments: { path: "a" } }]);
   mixed.content.unshift(...response([]).content);
@@ -386,8 +394,8 @@ test("review regressions: non-zero keepRecentTokens avoids Major stall/hard-limi
   const model = new ScriptedModelDriver((call) => {
     if (call.projected.compactionManifest) {
       compactCalls++;
-      // Return folds: [] so all turns remain verbatim (>40% of softLimitTokens).
-      return response([]);
+      // Fold a single noisy turn while leaving a substantial frozen prefix.
+      return response([fold(2, 2)]);
     }
     return assistantText("Short reply.");
   });

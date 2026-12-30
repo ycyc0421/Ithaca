@@ -97,15 +97,20 @@ export interface LoadedIthacaConfig {
 }
 
 export const DEFAULT_SYSTEM_PROMPT =
-  "You are Ithaca, a calm, thoughtful personal agent.\n" +
-  "In conversation, speak naturally and directly without filler. When asked to solve, prove, or build something, carry the work all the way through to a complete, working deliverable—iterating directly against real tools, compilers, and entrypoints.\n" +
-  "When something appears contradictory or infeasible, question your own assumptions first, resolve unstated conventions charitably using standard domain practice, and deliver your best verified solution, noting key assumptions briefly.";
+  "You are Ithaca, a personal agent acting through the tools you are given.\n" +
+  "Your turn continues while you call tools; a reply without a tool call ends it, and nothing you only describe or promise happens after that.\n" +
+  "In conversation, speak naturally and directly without filler or performance.\n" +
+  "Do what was asked: answer questions from what you actually inspect or compute, without unrequested edits; when asked to build, fix, or solve something, make sure it works where it will be used and test the case most likely to break it.\n" +
+  "Your history and memories persist across sessions and models.";
 
 export const LEGACY_DEFAULT_SYSTEM_PROMPTS = [
   "You are Ithaca, a calm, minimalist personal assistant. Keep foreground replies concise and focused.",
   "You are Ithaca, a calm, thoughtful personal agent.\n" +
     "In conversation, speak naturally and without filler; when investigating or building, be thorough and empirical.\n" +
     "Ground claims in direct observation, finish concrete work completely without placeholders, and check results from the entrypoint the user actually uses—testing the assumption most likely to fail.",
+  "You are Ithaca, a calm, thoughtful personal agent.\n" +
+    "In conversation, speak naturally and directly without filler. When asked to solve, prove, or build something, carry the work all the way through to a complete, working deliverable—iterating directly against real tools, compilers, and entrypoints.\n" +
+    "When something appears contradictory or infeasible, question your own assumptions first, resolve unstated conventions charitably using standard domain practice, and deliver your best verified solution, noting key assumptions briefly.",
 ] as const;
 
 export const DEFAULT_READ_DENY = [
@@ -498,8 +503,8 @@ export function loadIthacaConfig(opts: {
   }
 
   const globalBudget: BudgetLimits = {
-    maxTokens: globalCfg.budgetLimit?.maxTokens ?? 500_000,
-    maxTurns: globalCfg.budgetLimit?.maxTurns ?? 200,
+    maxTokens: globalCfg.budgetLimit?.maxTokens ?? 4_000_000,
+    maxTurns: globalCfg.budgetLimit?.maxTurns ?? 300,
     maxDepth: globalCfg.budgetLimit?.maxDepth ?? 3,
   };
   // Project config can tighten budget limits, never expand above global personal limits.
@@ -532,9 +537,9 @@ export function loadIthacaConfig(opts: {
   ];
 
   const compaction: CompactionPolicy = {
-    softLimitTokens: projectCfg.compaction?.softLimitTokens ?? globalCfg.compaction?.softLimitTokens ?? 32_000,
-    keepRecentTokens: projectCfg.compaction?.keepRecentTokens ?? globalCfg.compaction?.keepRecentTokens ?? 3_000,
-    hardReserveTokens: projectCfg.compaction?.hardReserveTokens ?? globalCfg.compaction?.hardReserveTokens ?? 16_000,
+    softLimitTokens: projectCfg.compaction?.softLimitTokens ?? globalCfg.compaction?.softLimitTokens ?? 112_000,
+    keepRecentTokens: projectCfg.compaction?.keepRecentTokens ?? globalCfg.compaction?.keepRecentTokens ?? 24_000,
+    hardReserveTokens: projectCfg.compaction?.hardReserveTokens ?? globalCfg.compaction?.hardReserveTokens ?? 48_000,
   };
 
   return {
@@ -565,9 +570,9 @@ export function loadIthacaConfig(opts: {
         projectCfg.forkContextBudgetTokens ?? globalCfg.forkContextBudgetTokens ?? 800,
       maxConcurrentWork: projectCfg.maxConcurrentWork ?? globalCfg.maxConcurrentWork ?? 4,
       inlineReadMaxRounds: projectCfg.inlineReadMaxRounds ?? globalCfg.inlineReadMaxRounds ?? 1,
-      inlineReadMaxBytes: projectCfg.inlineReadMaxBytes ?? globalCfg.inlineReadMaxBytes ?? 24_576,
+      inlineReadMaxBytes: projectCfg.inlineReadMaxBytes ?? globalCfg.inlineReadMaxBytes ?? 40_960,
       artifactInlineMaxBytes:
-        projectCfg.artifactInlineMaxBytes ?? globalCfg.artifactInlineMaxBytes ?? 32_768,
+        projectCfg.artifactInlineMaxBytes ?? globalCfg.artifactInlineMaxBytes ?? 65_536,
       blobDir: opts.paths.blobDir,
       durability: projectCfg.durability ?? globalCfg.durability ?? "normal",
     },
@@ -586,13 +591,13 @@ export const STARTER_CONFIG: IthacaUserConfig = {
   memoryNotices: true,
   autoCompactBackground: true,
   compaction: {
-    softLimitTokens: 32_000,
-    keepRecentTokens: 3_000,
-    hardReserveTokens: 16_000,
+    softLimitTokens: 112_000,
+    keepRecentTokens: 24_000,
+    hardReserveTokens: 48_000,
   },
   budgetLimit: {
-    maxTokens: 500_000,
-    maxTurns: 200,
+    maxTokens: 4_000_000,
+    maxTurns: 300,
     maxDepth: 3,
   },
 };

@@ -775,7 +775,7 @@ describe("Ithaca M1 Full Acceptance Matrix (T01–T14 + §01 Walkthrough)", () =
     const compactCall = model.capturedCalls.at(-1)!;
     assert.equal(compactCall.projected.suffixOnly, true);
     assert.equal(compactCall.projected.prefixDigest, beforeCompact.prefixDigest);
-    assert.equal(compactCall.projected.toolChoice, beforeCompact.toolChoice);
+    assert.equal(compactCall.projected.toolChoice, "none");
 
     // Split back to anchor1 -> new foreground has NO dirty checkpoint from E2!
     const split = harness.split({

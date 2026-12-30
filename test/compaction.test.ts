@@ -62,6 +62,7 @@ function makeFixture(opts?: {
   keepRecentTokens?: number;
   hardReserveTokens?: number;
   autoCompactBackground?: boolean;
+  autoCompactOnIdle?: boolean;
   autoProposeBackground?: boolean;
   autoDistillBackground?: boolean;
   handler?: (input: ModelCallInput) => AssistantMessage | Promise<AssistantMessage>;
@@ -119,6 +120,7 @@ function makeFixture(opts?: {
     tools,
     model,
     autoCompactBackground: opts?.autoCompactBackground ?? true,
+    autoCompactOnIdle: opts?.autoCompactOnIdle,
     autoProposeBackground: opts?.autoProposeBackground ?? true,
     autoDistillBackground: opts?.autoDistillBackground ?? false,
   });
@@ -339,7 +341,10 @@ describe("Background Async Compaction & Streamlined Work Finalization", () => {
       handler: async (input) => {
         if (input.projected.suffixOnly) {
           compactCalls.push(input);
-          if (compactCalls.length === 1) return compactGate1.promise;
+          if (compactCalls.length === 1) {
+            return new Promise<never>((_, reject) => input.signal!.addEventListener("abort", () => reject(input.signal!.reason)));
+          }
+          if (compactCalls.length === 2) return compactGate1.promise;
           return compactGate2.promise;
         }
         turnNum++;
@@ -350,8 +355,8 @@ describe("Background Async Compaction & Streamlined Work Finalization", () => {
     const events: HarnessEvent[] = [];
     harness.onEvent((ev) => events.push(ev));
 
-    // Send 3 substantial turns to push foreground past softLimitTokens (900).
-    for (let i = 1; i <= 3; i++) {
+    // Stop on the first idle compaction regardless of schema size.
+    for (let i = 1; i <= 4 && !harness.isCompacting(mainBranch.id); i++) {
       await harness.submitUserMessage({
         surfaceId: privateSurface.id,
         text: `Topic ${i}: ${"discussion ".repeat(35)}`,
@@ -364,12 +369,15 @@ describe("Background Async Compaction & Streamlined Work Finalization", () => {
     assert.equal(store.getBranch(mainBranch.id)!.runStatus, "idle");
     assert.ok(events.some((e) => e.type === "compaction_started" && e.mode === "async"));
 
-    // User keeps chatting WHILE background compaction is still running -> zero blocking!
-    await harness.submitUserMessage({
+    // Sending input cancels the old idle compaction before dispatching another model call.
+    const before = turnNum;
+    const turn = await harness.submitUserMessage({
       surfaceId: privateSurface.id,
       text: "Concurrent message sent while compacting!",
     });
-    assert.equal(turnNum, 4);
+    assert.equal(turn.didSplit, false);
+    assert.equal(compactCalls[0]!.signal!.aborted, true);
+    assert.equal(turnNum, before + 1);
 
     // Release Epoch 1 compaction -> commits cleanly and preserves both recent tail AND concurrent turn!
     compactGate1.resolve(
@@ -401,14 +409,14 @@ describe("Background Async Compaction & Streamlined Work Finalization", () => {
     assert.match(serialized1, /Concurrent message sent while compacting!/);
 
     // Push past softLimitTokens again to trigger Epoch 2 incremental merge!
-    for (let i = 5; i <= 7; i++) {
+    for (let i = 5; i <= 10 && !harness.isCompacting(mainBranch.id); i++) {
       await harness.submitUserMessage({
         surfaceId: privateSurface.id,
         text: `Topic ${i}: ${"more discussion ".repeat(35)}`,
       });
     }
-    assert.equal(compactCalls.length, 2);
-    const epoch2Suffix = JSON.stringify(compactCalls[1]!.projected.context.messages.at(-1));
+    assert.equal(compactCalls.length, 3);
+    const epoch2Suffix = JSON.stringify(compactCalls[2]!.projected.context.messages.at(-1));
     assert.match(epoch2Suffix, /earlier <compaction_checkpoint> is already present/);
 
     compactGate2.resolve(
@@ -446,7 +454,7 @@ describe("Background Async Compaction & Streamlined Work Finalization", () => {
     const evs1: HarnessEvent[] = [];
     fx1.harness.onEvent((e) => evs1.push(e));
 
-    for (let i = 0; i < 3; i++) {
+    for (let i = 0; i < 4 && !fx1.harness.isCompacting(fx1.mainBranch.id); i++) {
       await fx1.harness.submitUserMessage({
         surfaceId: fx1.privateSurface.id,
         text: `Msg ${i}: ${"context ".repeat(40)}`,
@@ -484,7 +492,7 @@ describe("Background Async Compaction & Streamlined Work Finalization", () => {
     const evs2: HarnessEvent[] = [];
     fx2.harness.onEvent((e) => evs2.push(e));
 
-    for (let i = 0; i < 3; i++) {
+    for (let i = 0; i < 4 && !fx2.harness.isCompacting(fx2.mainBranch.id); i++) {
       await fx2.harness.submitUserMessage({
         surfaceId: fx2.privateSurface.id,
         text: `Msg ${i}: ${"context ".repeat(40)}`,
@@ -665,7 +673,7 @@ it("commits soft compaction between closed worker rounds and schedules none afte
   await harness.waitForBackgroundWork();
   const started = events.filter(e => e.type === "compaction_started");
   assert.ok(started.length > 0);
-  assert.ok(started.every(e => e.mode === "async" && e.branchId === worker.id));
+  assert.ok(started.every(e => e.mode === "sync_soft_limit" && e.branchId === worker.id));
   assert.ok(store.getBranch(worker.id)!.activeCheckpointEventId);
   assert.ok(model.capturedCalls.some(call => call.branch.id === worker.id &&
     !call.projected.suffixOnly && call.branch.activeCheckpointEventId));
@@ -674,4 +682,59 @@ it("commits soft compaction between closed worker rounds and schedules none afte
   await harness.waitForBackgroundWork();
   assert.ok(harness.project(single.id).tokenEstimate >= 1_000);
   assert.equal(model.capturedCalls.filter(call => call.branch.id === single.id).length, 1);
+});
+
+it("calibrates against cached provider usage and resets the measurement after a checkpoint", async () => {
+  const { harness, model, mainBranch, privateSurface } = makeFixture({
+    softLimitTokens: 112_000, hardReserveTokens: 48_000, autoCompactOnIdle: false,
+  });
+  Object.assign(model, { getContextWindow: () => 128_000 });
+  const large = assistantToolCalls([{ name: "ls", arguments: {} }]);
+  Object.assign(large.usage, { input: 500, cacheRead: 60_000, cacheWrite: 9_800, output: 200 });
+  const events: HarnessEvent[] = [];
+  harness.onEvent(e => events.push(e));
+  model.enqueue(assistantText("first"), large,
+    assistantText(JSON.stringify({ summary: "Saved earlier details", activeConstraints: [], openQuestions: [] })),
+    assistantText("done"), assistantText("next"));
+  for (const text of ["first", "inspect", "again"]) {
+    await harness.submitUserMessage({ surfaceId: privateSurface.id, text });
+  }
+  const started = events.filter(e => e.type === "compaction_started");
+  assert.deepEqual(started.map(e => [e.mode, e.softLimitTokens]), [["sync_soft_limit", 70_400]]);
+  assert.deepEqual(model.capturedCalls.map(c => c.role), ["main", "main", "compact", "main", "main"]);
+  assert.equal(model.capturedCalls[2]!.projected.toolChoice, "none");
+  assert.ok(model.capturedCalls[3]!.branch.activeCheckpointEventId);
+  assert.equal(harness.maybeScheduleBackgroundCompaction(mainBranch.id), null);
+});
+
+for (const reason of ["413 Request Entity Too Large", "context_length_exceeded"]) {
+  it(`reprojects after a single emergency major compaction for ${reason}`, async () => {
+    const { harness, model, privateSurface } = makeFixture({ autoCompactBackground: false });
+    const overflow = () => {
+      if (reason.startsWith("413")) throw new Error(reason);
+      return assistantText("", { stopReason: "error", errorMessage: reason });
+    };
+    model.enqueue(assistantText("first"), assistantText("second"), overflow,
+      assistantText(JSON.stringify({ summary: "Recovered history", activeConstraints: [], openQuestions: [] })),
+      assistantText("done"));
+    for (const text of ["first", "second", "current"]) {
+      await harness.submitUserMessage({ surfaceId: privateSurface.id, text });
+    }
+    assert.deepEqual(model.capturedCalls.map(c => c.role), ["main", "main", "main", "compact", "main"]);
+    assert.match(JSON.stringify(model.capturedCalls[3]!.projected.context.messages.at(-1)), /Re-fold the full manifest/);
+    assert.match(JSON.stringify(model.capturedCalls[4]!.projected.context.messages), /Recovered history.*current/);
+  });
+}
+
+it("treats idle compaction errors as discarded housekeeping", async () => {
+  const { harness, model, privateSurface } = makeFixture({
+    softLimitTokens: 200, keepRecentTokens: 0, hardReserveTokens: 10_000,
+  });
+  const events: HarnessEvent[] = [];
+  harness.onEvent(e => events.push(e));
+  model.enqueue(assistantText("complete"), () => { throw new Error("compactor unavailable"); });
+  await harness.submitUserMessage({ surfaceId: privateSurface.id, text: "question" });
+  await harness.waitForBackgroundWork();
+  assert.ok(events.some(e => e.type === "compaction_discarded" && e.reason === "compactor unavailable"));
+  assert.ok(!events.some(e => e.type === "branch_error"));
 });

@@ -27,11 +27,11 @@ function buildReadPathFilter(ctx: ToolRuntimeContext): (relativePath: string) =>
 
 function continuation(id: string, line: number, byteOffset = 0): string {
   const extra = byteOffset ? `, byteOffset: ${byteOffset}` : "";
-  return `read({ path: ${JSON.stringify("artifact:" + id)}, offset: ${line}, limit: 200${extra} })`;
+  return `read({ path: ${JSON.stringify("artifact:" + id)}, offset: ${line}, limit: 400${extra} })`;
 }
 
 function output(ctx: ToolRuntimeContext, text: string, isError: boolean, path?: string): ToolExecutionResult {
-  const max = ctx.identity.config.inlineReadMaxBytes ?? 24_576;
+  const max = ctx.identity.config.inlineReadMaxBytes ?? 40_960;
   const bytes = Buffer.from(text);
   if (bytes.length <= max) return { text, isError };
 
@@ -61,7 +61,7 @@ function output(ctx: ToolRuntimeContext, text: string, isError: boolean, path?: 
 }
 
 // Keep continuation offsets relative to the original artifact, even for a single very long line.
-function artifactPage(ctx: ToolRuntimeContext, id: string, offset = 1, limit = 200, byteOffset = 0): ToolExecutionResult {
+function artifactPage(ctx: ToolRuntimeContext, id: string, offset = 1, limit = 400, byteOffset = 0): ToolExecutionResult {
   if (!ctx.readArtifact) throw new Error("Artifact unavailable");
   const { content, secrecy } = ctx.readArtifact(id);
   const bytes = Buffer.from(content);
@@ -74,7 +74,7 @@ function artifactPage(ctx: ToolRuntimeContext, id: string, offset = 1, limit = 2
   const lineStart = start;
   start += byteOffset;
   if (start > bytes.length || (bytes[start]! & 0xc0) === 0x80) throw new Error("Invalid artifact byte offset");
-  const max = Math.max(4, ctx.identity.config.inlineReadMaxBytes ?? 24_576);
+  const max = Math.max(4, ctx.identity.config.inlineReadMaxBytes ?? 40_960);
   let end = Math.min(start + max, bytes.length);
   while (end > start && (bytes[end]! & 0xc0) === 0x80) end--;
   let next = lineStart;
@@ -224,8 +224,8 @@ const edit = defineTool<{ path: string; oldText: string; newText: string }>({
 }, false, ({ path, oldText, newText }, ctx) => writeStatus(ctx.workspace.editFile(path, oldText, newText)));
 
 const bash = defineTool<{ command: string; timeoutMs?: number }>({
-  name: "bash", description: "Run a shell command in the workspace.",
-  parameters: parameters({ command: nonempty, timeoutMs: { ...positive, maximum: 600_000 } }, ["command"]),
+  name: "bash", description: "Run a command with bash -c in the workspace root (fresh shell per call; cd and exports do not persist). Returns stdout, then stderr, plus exit status on failure or empty output; long output is middle-truncated with a read(artifact:<id>) continuation. Timeout kills the process group. Start background servers or jobs detached with stdio redirected (nohup CMD >/tmp/job.log 2>&1 </dev/null &) and inspect the log separately.",
+  parameters: parameters({ command: nonempty, timeoutMs: { ...positive, maximum: 600_000, description: "Timeout in milliseconds (default 120000, maximum 600000)." } }, ["command"]),
 }, false, ({ command, timeoutMs }, ctx) => {
   if (ctx.workspace.mode === "virtual_overlay") {
     return { text: "Shell execution is disabled in virtual_overlay mode.", isError: true };
@@ -250,6 +250,7 @@ const bash = defineTool<{ command: string; timeoutMs?: number }>({
   const boundedTimeout = Math.min(timeoutMs ?? 120_000, 600_000);
   ctx.signal?.throwIfAborted();
   return new Promise<ToolExecutionResult>((resolve, reject) => {
+    const started = performance.now();
     const child = spawn(existsSync("/bin/bash") ? "/bin/bash" : "/bin/sh", ["-c", command], {
       cwd: ctx.workspace.rootDir, detached: true, stdio: ["ignore", "pipe", "pipe"],
     });
@@ -266,32 +267,65 @@ const bash = defineTool<{ command: string; timeoutMs?: number }>({
     };
     child.stdout.on("data", collect(stdout));
     child.stderr.on("data", collect(stderr));
+    let stopping = false;
     const stop = () => {
-      if (!child.pid) return;
-      // Descendants may still own the output pipes after the shell exits.
-      try { process.kill(-child.pid, "SIGKILL"); } catch { child.kill("SIGKILL"); }
+      const pid = child.pid;
+      if (!pid || stopping) return;
+      stopping = true;
+      try { process.kill(-pid, "SIGTERM"); } catch { child.kill("SIGTERM"); }
+      // The shell may exit before a descendant that ignores SIGTERM.
+      setTimeout(() => {
+        try { process.kill(-pid, "SIGKILL"); } catch { child.kill("SIGKILL"); }
+      }, 2_000).unref();
     };
     const timer = setTimeout(() => {
       timedOut = true;
       stop();
     }, boundedTimeout);
     ctx.signal?.addEventListener("abort", stop, { once: true });
-    child.once("error", reject);
-    child.once("close", (code, signal) => {
+    let drainTimer: ReturnType<typeof setTimeout> | undefined;
+    let settled = false;
+    const cleanup = () => {
       clearTimeout(timer);
+      clearTimeout(drainTimer);
       ctx.signal?.removeEventListener("abort", stop);
+    };
+    child.once("error", error => {
+      settled = true;
+      cleanup();
+      reject(error);
+    });
+    const finish = (code: number | null, signal: NodeJS.Signals | null) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
       try {
         ctx.signal?.throwIfAborted();
         const parts = [Buffer.concat(stdout).toString("utf8"), Buffer.concat(stderr).toString("utf8")];
         if (dropped) parts.push(`[${dropped} bytes discarded at capture limit]`);
+        const durationMs = performance.now() - started;
+        const elapsed = durationMs >= 5_000 && !timedOut ? `${Math.round(durationMs / 1000)}s` : "";
+        const suffix = elapsed ? ` (${elapsed})` : "";
         if (timedOut) parts.push(`[timed out after ${boundedTimeout / 1000}s]`);
-        else if (signal) parts.push(`[signal: ${signal}]`);
-        else if (code !== 0) parts.push(`[exit code: ${code}]`);
-        const text = parts.filter(Boolean).join("\n") || "(exit 0, no output)";
+        else if (signal) parts.push(`[signal: ${signal}]${suffix}`);
+        else if (code !== 0) parts.push(`[exit code: ${code}]${suffix}`);
+        else if (elapsed && parts.some(Boolean)) parts.push(`[completed in ${elapsed}]`);
+        const text = parts.filter(Boolean).join("\n") || `(exit 0, no output${elapsed ? ", " + elapsed : ""})`;
         resolve(output(ctx, text, timedOut || code !== 0 || !!signal));
       } catch (cause) {
         reject(cause);
       }
+    };
+    child.once("close", finish);
+    child.once("exit", (code, signal) => {
+      if (settled) return;
+      cleanup();
+      // An otherwise finished shell can leave its pipes open in a background job.
+      drainTimer = setTimeout(() => {
+        child.stdout.destroy();
+        child.stderr.destroy();
+        finish(code, signal);
+      }, 250);
     });
   });
 });

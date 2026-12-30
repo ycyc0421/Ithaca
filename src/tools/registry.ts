@@ -1,8 +1,8 @@
 import type { Tool } from "@earendil-works/pi-ai";
-import type { ForegroundWriteMode } from "../config/config.ts";
+import type { ForegroundWriteMode, WorkWorkspaceMode } from "../config/config.ts";
 import type { ToolDefinition, ToolRegistry } from "../contracts/interfaces.ts";
 import { codingTools } from "./coding.ts";
-import { forkTool } from "./fork.ts";
+import { forkDescription, forkTool } from "./fork.ts";
 import { kernelTools } from "./kernel.ts";
 
 const kernelRoles = {
@@ -12,16 +12,18 @@ const kernelRoles = {
   audit: ["inspect_artifact", "read_card"],
 };
 
-type RegistryOptions = { foregroundWriteMode?: ForegroundWriteMode };
+type RegistryOptions = { foregroundWriteMode?: ForegroundWriteMode; workWorkspaceMode?: WorkWorkspaceMode };
 
 export class DefaultToolRegistry implements ToolRegistry {
   private readonly foregroundWriteMode: ForegroundWriteMode;
+  private readonly workWorkspaceMode?: WorkWorkspaceMode;
   private readonly definitions = new Map(
     [...codingTools, forkTool, ...kernelTools].map(definition => [definition.tool.name, definition]),
   );
 
   constructor(options: RegistryOptions = {}) {
     // Preserve capability-based projection for callers without a loaded config.
+    this.workWorkspaceMode = options.workWorkspaceMode;
     this.foregroundWriteMode = options.foregroundWriteMode ?? "auto_fold";
   }
 
@@ -38,7 +40,7 @@ export class DefaultToolRegistry implements ToolRegistry {
       const exposeMutationAndExec = role === "work" || this.foregroundWriteMode === "auto_fold";
       const exposeBash = exposeMutationAndExec && input.workspaceMode !== "virtual_overlay" && kinds.has("exec.bash");
       const shellAvailable = exposeBash && capabilities.some(cap =>
-        cap.kind === "exec.bash" && cap.network && cap.allow?.length !== 0);
+        cap.kind === "exec.bash" && cap.network && !cap.allow && !cap.deny?.length);
       if (kinds.has("fs.read")) {
         names.push("read");
         if (!shellAvailable) names.push("ls", "find", "grep");
@@ -53,8 +55,9 @@ export class DefaultToolRegistry implements ToolRegistry {
     }
     return names.map(name => {
       const tool = this.definitions.get(name)!.tool;
-      if (name === "fork" && !names.includes("write") && !names.includes("bash")) {
-        return { ...tool, description: "Delegate file edits, builds, or multi-step shell work to an isolated work branch and return its report." };
+      if (name === "fork") {
+        const canActDirectly = names.includes("write") || names.includes("bash");
+        return { ...tool, description: forkDescription(canActDirectly, this.workWorkspaceMode) };
       }
       return tool;
     });

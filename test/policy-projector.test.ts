@@ -603,7 +603,7 @@ test("compact and distill append only one instruction and preserve the exact par
     input.suffixInstruction = { kind, instruction: "Return structured " + kind };
     const suffix = projector.projectTurn(input);
     assert.equal(suffix.suffixOnly, true);
-    assert.equal(suffix.toolChoice, kind === "distill" ? "none" : parent.toolChoice);
+    assert.equal(suffix.toolChoice, "none");
     assert.equal(parent.prefixDigest, suffix.prefixDigest);
     assert.equal(JSON.stringify({ ...suffix.context, messages: suffix.context.messages.slice(0, -1) }),
       JSON.stringify(parent.context));
