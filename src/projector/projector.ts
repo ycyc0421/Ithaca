@@ -154,6 +154,12 @@ function replay(events: EventRecord[], groups: BranchProjectionInput["toolInvoca
         continue;
       }
       if (message.stopReason === "aborted" || message.stopReason === "error") continue;
+      if (message.stopReason === "length") {
+        const textOnly = message.content.filter(block => block.type === "text" && block.text.trim().length > 0);
+        if (!textOnly.length) continue;
+        messages.push({ ...message, content: textOnly });
+        continue;
+      }
       messages.push(message, ...group);
       for (const invocation of invocations) {
         if (invocation.resultEventId && group.length) replayedIds.add(invocation.resultEventId);
@@ -416,7 +422,8 @@ export class DefaultProjector implements Projector {
     const { context } = parent;
     return {
       ...parent,
-      toolChoice: suffixInstruction && input.providerCapabilities?.supportsToolChoiceNoneInSuffix !== false
+      toolChoice: suffixInstruction && context.tools?.length &&
+        input.providerCapabilities?.supportsToolChoiceNoneInSuffix !== false
         ? "none" : undefined,
       suffixOnly: !!suffixInstruction,
       tokenEstimate: estimateWireTokens(context),
@@ -433,7 +440,8 @@ export class DefaultProjector implements Projector {
       revokedScopes: identity.revokedScopes, nowMs: input.nowMs ?? 0,
       workspaceKey: input.workspaceKey ?? branch.workspaceRef ?? undefined,
       workspaceBaseline: input.workspaceBaseline ?? (fork?.payload as ForkContextPayload | undefined)?.workspaceBaseline,
-      unsandboxedExec: role === "work" && branch.capabilities.some(cap => cap.kind === "exec.bash"),
+      unsandboxedExec: (role === "work" || branch.workspaceMode === "direct") &&
+        branch.capabilities.some(cap => cap.kind === "exec.bash"),
     };
     const removed = new Set(input.removedCardIds);
     const removedById = new Map<string, MemoryCardRecord>();

@@ -373,4 +373,91 @@ describe("Concurrent input and persistent identity", () => {
     checkIdle();
     assert.equal(model.capturedCalls.length, 3);
   });
+
+  it("discards partial tool calls and orphaned thinking blocks on stopReason === 'length' (Neon P0-1 & P0-2)", async () => {
+    const { workspaceRoot, model, send, harness, branchId } = setup();
+    writeFileSync(join(workspaceRoot, "important.py"), "ORIGINAL = True\n");
+    const truncatedTool = assistantToolCalls([
+      { name: "write", id: "trunc_1", arguments: { path: "important.py", content: "# TRUNCATED" } },
+    ]);
+    truncatedTool.stopReason = "length";
+    const truncatedThinkingOnly = assistantText("", { stopReason: "length" });
+    truncatedThinkingOnly.content = [
+      { type: "thinking", thinking: "cutoff mid-thought", thinkingSignature: '{"id":"rs_123","type":"reasoning","status":"incomplete"}' },
+    ];
+    model.enqueue(truncatedTool, truncatedThinkingOnly, assistantText("clean final answer"));
+    const turn = await send("solve carefully");
+    assert.ok(turn.assistantEvent);
+    // Neither truncated tool call nor orphaned reasoning item was executed or replayed!
+    assert.equal(readFileSync(join(workspaceRoot, "important.py"), "utf8"), "ORIGINAL = True\n");
+    assert.equal(model.capturedCalls.length, 3);
+    for (const call of model.capturedCalls.slice(1)) {
+      const replayedThinking = call.projected.context.messages.some(
+        msg => msg.role === "assistant" && msg.content.some(b => b.type === "thinking" || b.type === "toolCall"),
+      );
+      assert.equal(replayedThinking, false);
+    }
+    assert.equal(harness.project(branchId).omittedOpenToolGroupsCount, 0);
+  });
+
+  it("enforces relative extraDeny and root scopePaths on external direct paths while allowing safe reads (Neon P1-4)", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "ithaca-ext-deny-"));
+    const ws = join(dir, "app");
+    const ext = join(dir, "ext");
+    mkdirSync(join(ws, "src"), { recursive: true });
+    mkdirSync(join(ext, "secrets"), { recursive: true });
+    mkdirSync(join(ext, "data"), { recursive: true });
+    writeFileSync(join(ext, "secrets", "key.txt"), "TOP_SECRET");
+    writeFileSync(join(ext, "data", "index.js"), "export const ok = 1;\n");
+    const env = { ITHACA_HOME: join(dir, "home") };
+    mkdirSync(env.ITHACA_HOME, { recursive: true });
+    const paths = resolveIthacaPaths({ workspaceRoot: ws, env });
+    writeFileSync(paths.configPath, JSON.stringify({ extraDeny: ["secrets"] }), "utf8");
+    const config = loadIthacaConfig({ paths, env });
+    const store = openSqliteStore(join(dir, "test.sqlite"), { blobDir: paths.blobDir });
+    cleanup.push(() => {
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    });
+    const caps = config.defaultCapabilities.map(c => c.kind === "fs.write" ? { ...c, mode: "direct" as const } : c);
+    store.bootstrapIdentity({
+      id: "id_self", name: config.name, systemPrompt: config.systemPrompt,
+      config: { ...config.identityConfigBase, defaultModel: { provider: "scripted", modelId: "test" } },
+      budgetLimit: config.budgetLimit, defaultCapabilities: caps, workspaceMode: "direct", workspaceRoot: ws,
+    });
+    const policy = createPolicyEngine();
+    const model = new ScriptedModelDriver();
+    const harness = createHarness({
+      identityId: "id_self", workspaceRoot: ws, store, policy,
+      projector: createProjector(policy), tools: createToolRegistry({ foregroundWriteMode: "auto_fold", workWorkspaceMode: "direct" }),
+      model, workWorkspaceMode: "direct", proposalJoinMode: "auto_clean",
+    });
+    model.enqueue(
+      assistantToolCalls([
+        { name: "read", id: "r_secret", arguments: { path: join(ext, "secrets", "key.txt") } },
+        { name: "read", id: "r_data", arguments: { path: join(ext, "data", "index.js") } },
+        { name: "fork", id: "f_scoped", arguments: { goal: "try external from scoped fork", scopePaths: ["src"], mode: "foreground" } },
+      ]),
+      assistantText("checked"),
+    );
+    model.enqueueForRole("work",
+      assistantToolCalls([
+        { name: "read", id: "r_scoped_ext", arguments: { path: join(ext, "data", "index.js") } },
+      ]),
+      assistantText("scoped done"),
+    );
+    await harness.submitUserMessage({ surfaceId: "private", text: "test external" });
+    const results = store.getAncestry(store.getBranch(store.getSurface("private")!.foregroundBranchId!)!.headEventId!)
+      .filter(e => e.kind === "tool_result")
+      .map(e => (e.payload as ToolResultEventPayload).message);
+    assert.equal(results[0]!.isError, true);
+    assert.doesNotMatch(JSON.stringify(results[0]!.content), /TOP_SECRET/);
+    assert.equal(results[1]!.isError, false);
+    assert.match(JSON.stringify(results[1]!.content), /export const ok = 1/);
+    const workBranch = store.listBranches("id_self", { role: "work" })[0]!;
+    const workResult = store.getAncestry(workBranch.headEventId!)
+      .filter(e => e.kind === "tool_result")
+      .map(e => (e.payload as ToolResultEventPayload).message)[0]!;
+    assert.equal(workResult.isError, true);
+  });
 });

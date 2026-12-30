@@ -692,7 +692,9 @@ export class VirtualOverlayWorkspace implements WorkspaceView {
 
   private readTarget(relativePath: string, filterPath?: (path: string) => boolean) {
     const { path, rel } = this.resolvePath(relativePath);
-    const readable = isAbsolute(rel) ? filterPath?.(rel.slice(1)) : filterPath?.(relativePath) && filterPath(toPosix(rel));
+    const readable = isAbsolute(rel)
+      ? rel === this.options.externalFile && (!filterPath || filterPath("."))
+      : filterPath?.(relativePath) && filterPath(toPosix(rel));
     if (filterPath && !readable) {
       throw new PolicyDeniedError(`Read denied: ${relativePath}`);
     }

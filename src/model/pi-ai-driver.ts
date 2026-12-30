@@ -10,7 +10,7 @@ export function isContextOverflow(error: unknown): boolean {
   if (detail && "status" in detail && Number(detail.status) === 413) return true;
   const message = detail && "message" in detail ? detail.message : error;
   const code = detail && "code" in detail ? detail.code : "";
-  return /context_length_exceeded|maximum context length|prompt is too long|too many tokens|request entity too large|\b413\b/i
+  return /context_length_exceeded|maximum context length|exceeds the context window|exceeds the maximum number of tokens|token count exceeds|prompt is too long|too many tokens|request entity too large|\b413\b/i
     .test(`${code} ${message}`);
 }
 

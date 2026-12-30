@@ -171,6 +171,7 @@ function turnPreview({ payload }: EventRecord) {
   else if ("acceptedSummary" in payload) text = payload.acceptedSummary ?? `receipt ${payload.receiptId}`;
   else if ("revokedScopes" in payload) text = `revoked ${payload.revokedScopes.join(",")}`;
   else if ("note" in payload && typeof payload.note === "string") text = payload.note;
+  else if ("detail" in payload && typeof payload.detail === "string") text = payload.detail;
   else if ("message" in payload) text = payload.message.content.find(block => block.type === "text")?.text ?? "";
   return JSON.stringify(text.slice(0, 64).toWellFormed()).replaceAll("<", "\\u003c");
 }
@@ -194,9 +195,12 @@ export function buildTurnManifest(events: EventRecord[], groups: Record<string, 
   const trailingToolResults =
     anchorIdx >= 0 ? events.slice(anchorIdx + 1).filter(event => event.kind === "tool_result").length : 0;
   const splitAutonomousToolRounds =
-    anchorIdx >= 0 &&
-    (events[anchorIdx]!.kind === "fork_context" || trailingToolResults >= 2) &&
-    !events.slice(anchorIdx + 1).some(event => event.kind === "user");
+    anchorIdx < 0
+      ? events.some(event => event.kind === "tool_result")
+      : (events[anchorIdx]!.kind === "fork_context" ||
+          trailingToolResults >= 2 ||
+          (trailingToolResults >= 1 && events.at(-1)?.kind === "tool_result")) &&
+        !events.slice(anchorIdx + 1).some(event => event.kind === "user");
   for (const [index, event] of events.entries()) {
     tokens += eventTokenCost(event);
     if (event.kind === "assistant") {
@@ -208,7 +212,7 @@ export function buildTurnManifest(events: EventRecord[], groups: Record<string, 
     const next = events[index + 1];
     const workRoundBoundary =
       splitAutonomousToolRounds &&
-      index >= anchorIdx &&
+      index >= Math.max(0, anchorIdx) &&
       (event.kind === "fork_context" || event.kind === "user" || event.kind === "tool_result") &&
       next?.kind === "assistant";
     if (pending.size || (next && !isStandaloneBoundaryKind(next.kind) && !workRoundBoundary)) continue;

@@ -738,3 +738,84 @@ it("treats idle compaction errors as discarded housekeeping", async () => {
   assert.ok(events.some(e => e.type === "compaction_discarded" && e.reason === "compactor unavailable"));
   assert.ok(!events.some(e => e.type === "branch_error"));
 });
+
+it("avoids every-turn Major thrashing under sync_soft_limit, omits toolChoice on 0-tool branches, and trims emergency 413 compaction prompts (Neon P0-3, P1-1, P1-2, P1-3)", async () => {
+  const { dir, harness, store, identity, mainBranch, model, privateSurface } = makeFixture({
+    softLimitTokens: 900, keepRecentTokens: 150, hardReserveTokens: 5_000, autoCompactOnIdle: false,
+  });
+  writeFileSync(join(dir, "big.txt"), "Verbose log line ".repeat(60));
+  // P1-3: 0-tool projection must omit toolChoice: "none" so Anthropic/OpenAI Completions never 400.
+  const noToolsProjected = harness.projector.projectTurn({
+    identity: store.getIdentity(identity.id)!,
+    surface: privateSurface,
+    branch: { ...mainBranch, capabilities: [] },
+    ancestryEvents: [],
+    activeCheckpoint: null,
+    cards: [],
+    removedCardIds: [],
+    activeBackgroundBranches: [],
+    toolInvocationsByAssistantEvent: {},
+    modelTools: [],
+    suffixInstruction: { kind: "compact", instruction: "summarize" },
+  });
+  assert.equal(noToolsProjected.toolChoice, undefined);
+
+  // P0-3: sync_soft_limit respects hysteresis and does NOT run Major on every subsequent round.
+  const compactModes: Array<{ epoch: number; base: string | null | undefined }> = [];
+  harness.onEvent(e => {
+    if (e.type === "checkpoint_committed") {
+      const ck = store.getEvent(e.eventId)!;
+      const view = (ck.payload as { view?: { baseCheckpointEventId: string | null } }).view;
+      compactModes.push({ epoch: e.epochNo, base: view?.baseCheckpointEventId });
+    }
+  });
+  const bigTask = "Spec details ".repeat(110);
+  const bigRead = (n: number) => {
+    const call = assistantToolCalls([{ name: "read", id: `r_${n}`, arguments: { path: "big.txt" } }]);
+    Object.assign(call.usage, { input: 300, cacheRead: 950, cacheWrite: 0, output: 80 });
+    return call;
+  };
+  const tinyStep = (n: number) => {
+    const call = assistantToolCalls([{ name: "ls", id: `ls_${n}`, arguments: {} }]);
+    Object.assign(call.usage, { input: 50, cacheRead: 950, cacheWrite: 0, output: 20 });
+    return call;
+  };
+  model.enqueue(
+    bigRead(1),
+    tinyStep(2),
+    // Epoch 1 compact runs once [T2] exists (leaving [T1] bigTask verbatim -> frozenTokens > 0.4 * softLimit)
+    assistantText(JSON.stringify({
+      summary: "Folded step 1", activeConstraints: [], openQuestions: [],
+      folds: [{ fromTurn: 2, toTurn: 2, summary: "read big.txt" }],
+    })),
+    tinyStep(3),
+    tinyStep(4),
+    assistantText("finished cleanly"),
+  );
+  await harness.submitUserMessage({ surfaceId: privateSurface.id, text: bigTask });
+  assert.equal(compactModes.length, 1);
+  assert.equal(compactModes[0]!.base, null);
+
+  // P1-1: Emergency 413 recovery shrinks the compaction request below the overflowing prompt size
+  // and falls back deterministically even if the compactor itself rejects with 413!
+  const { harness: h2, model: m2, privateSurface: s2 } = makeFixture({ autoCompactBackground: false });
+  let failedBytes = 0;
+  let compactBytes = 0;
+  m2.enqueue(
+    assistantText("A".repeat(4_000)),
+    assistantText("B".repeat(4_000)),
+    (input) => {
+      failedBytes = JSON.stringify(input.projected.context.messages).length;
+      throw new Error("413 Request Entity Too Large");
+    },
+    (input) => {
+      compactBytes = JSON.stringify(input.projected.context.messages).length;
+      return assistantText(JSON.stringify({ summary: "Shrunk emergency checkpoint", activeConstraints: [], openQuestions: [] }));
+    },
+    assistantText("recovered answer"),
+  );
+  await h2.submitUserMessage({ surfaceId: s2.id, text: "first huge turn " + "X".repeat(2_000) });
+  await h2.submitUserMessage({ surfaceId: s2.id, text: "second huge turn " + "Y".repeat(2_000) });
+  await h2.submitUserMessage({ surfaceId: s2.id, text: "trigger overflow" });
+  assert.ok(compactBytes > 0 && compactBytes < failedBytes, `expected ${compactBytes} < ${failedBytes}`);
+});
