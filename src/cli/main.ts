@@ -344,6 +344,7 @@ async function main(): Promise<void> {
     return;
   }
 
+  const cliDeadlineAt = flags.deadlineMs !== undefined ? Date.now() + flags.deadlineMs : undefined;
   const loadedConfig = loadIthacaConfig({
     paths,
     cliModel: flags.model,
@@ -356,11 +357,11 @@ async function main(): Promise<void> {
     cliEnableScratch: flags.enableScratch ? true : undefined,
     cliBwrapMode: flags.bwrapMode,
     cliUnattendedExitPolicy: flags.unattendedExitPolicy,
+    cliDeadlineAt,
     cliForkPromptVariant: flags.forkPromptVariant,
     cliForkPromptLocation: flags.forkPromptLocation,
     cliDisableOptionalFork: flags.disableOptionalFork ? true : undefined,
   });
-  if (flags.deadlineMs !== undefined) loadedConfig.budgetLimit.deadlineAt = Date.now() + flags.deadlineMs;
   const task = flags.taskFile ? readFileSync(flags.taskFile, "utf8") : flags.task;
   if (task !== undefined && !task.trim()) throw new Error("Task cannot be empty");
   if (flags.foregroundWrite) loadedConfig.foregroundWriteMode = flags.foregroundWrite;
@@ -389,7 +390,7 @@ async function main(): Promise<void> {
 
   const global = loadIthacaConfig({
     paths, globalOnly: true, cliModel: flags.model, cliForkMode: flags.forkMode,
-    cliReasoningEffort: flags.reasoningEffort,
+    cliReasoningEffort: flags.reasoningEffort, cliDeadlineAt,
   });
   const fullIdentityConfig: IdentityConfig = {
     ...global.identityConfigBase,

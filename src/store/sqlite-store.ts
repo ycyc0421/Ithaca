@@ -7,6 +7,7 @@ import { forbiddenMemoryDomain, sharesAutoFactTopic } from "../policy/auto-memor
 import {
   branchSecrecy, canonicalAudienceId, eventForSurface, isPrivateAudience, revocationForSurface,
 } from "../policy/audience.ts";
+import { isIsolatedWorktree } from "../policy/capabilities.ts";
 import { createWorkspaceView, removeResolvedPatches } from "../workspace/index.ts";
 import { canonicalJson, estimateTokens, newId, requestFingerprint, sha256Hex } from "../contracts/ids.ts";
 import {
@@ -636,7 +637,7 @@ export class SqliteIthacaStore implements IthacaStore {
         Date.now(),
         branchId,
       );
-      if (current.workspaceMode === "worktree_copy") {
+      if (isIsolatedWorktree(current.workspaceMode)) {
         this.run("UPDATE branches SET worktree_owner = ? WHERE id = ? AND worktree_owner IS NOT NULL", this.owner, branchId);
       }
       const branch = this.require("branches", branchId);
@@ -660,15 +661,16 @@ export class SqliteIthacaStore implements IthacaStore {
   }
 
   saveWorktreeManifest(branchId: string, manifest: WorktreeManifest) {
-    const result = this.db.prepare(`UPDATE branches SET worktree_manifest_json = ?, overlay_json = '{}'
-      WHERE id = ? AND worktree_owner = ? AND lifecycle_status = 'active'`)
-      .run(JSON.stringify(manifest), branchId, this.owner);
+    const result = this.db.prepare(`UPDATE branches SET worktree_manifest_json = ?, overlay_json = '{}', worktree_owner = ?
+      WHERE id = ? AND (worktree_owner IS NULL OR worktree_owner = ?) AND lifecycle_status = 'active'`)
+      .run(JSON.stringify(manifest), this.owner, branchId, this.owner);
     if (!result.changes) throw new RequestConflictError("Worktree is no longer active");
   }
 
   setBranchWorkspaceRef(branchId: string, workspaceRef: string) {
-    const result = this.db.prepare("UPDATE branches SET workspace_ref = ?, updated_at = ? WHERE id = ? AND worktree_owner = ? AND lifecycle_status = 'active'")
-      .run(workspaceRef, Date.now(), branchId, this.owner);
+    const result = this.db.prepare(`UPDATE branches SET workspace_ref = ?, worktree_owner = ?, updated_at = ?
+      WHERE id = ? AND (worktree_owner IS NULL OR worktree_owner = ?) AND lifecycle_status = 'active'`)
+      .run(workspaceRef, this.owner, Date.now(), branchId, this.owner);
     if (!result.changes) throw new RequestConflictError("Branch workspace is no longer active");
     return this.require("branches", branchId);
   }
@@ -1165,7 +1167,7 @@ export class SqliteIthacaStore implements IthacaStore {
         headEventId: input.declassifiedStart || input.contextMode === "fresh" ? null : anchor.eventId,
         activeCheckpointEventId: input.declassifiedStart || input.contextMode === "fresh" ? null : anchor.checkpointEventId,
       });
-      if ((input.workspaceMode === "worktree_copy" || input.workspaceMode === "git_worktree") && input.workspaceRef) {
+      if (isIsolatedWorktree(input.workspaceMode) && input.workspaceRef) {
         this.run("UPDATE branches SET worktree_owner = ? WHERE id = ?", this.owner, child.id);
       }
       if (input.forkContext) {

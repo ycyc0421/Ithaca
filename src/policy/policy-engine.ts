@@ -148,9 +148,12 @@ export class DefaultPolicyEngine implements PolicyEngine {
         if (hasCommand === hasSession || branch.workspaceMode === "virtual_overlay" ||
             hasStaleShellAccess(branch, identity.revokedScopes)) break;
         if (!hasSession) {
+          const sendsStdin = args.stdin !== undefined && args.stdin !== "";
+          const stdinOpen = args.stdinMode === "pipe" || args.stdinMode === "tty";
+          if (sendsStdin && !stdinOpen) break;
           if (toolName === "bash" && typeof args.command === "string" &&
-              (args.stdin === undefined || args.stdin === "") &&
-              capabilities.some(cap => cap.kind === "exec.bash" && allowsCommand(args.command, cap))) {
+              capabilities.some(cap => cap.kind === "exec.bash" && allowsCommand(args.command, cap) &&
+                (!sendsStdin || (!cap.allow && (!cap.deny?.length || allowsCommand(String(args.stdin), cap)))))) {
             return allowed;
           }
           break;

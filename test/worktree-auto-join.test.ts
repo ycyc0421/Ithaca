@@ -693,7 +693,12 @@ for (const workMode of ["virtual_overlay", "worktree_copy"] as const) {
     assert.ok(messages.some(m => m.role === "user" && m.content === request));
     assert.match(JSON.stringify(messages), /First reply.*original/);
     assert.doesNotMatch(JSON.stringify(messages), /live staged version/);
-    assert.match(String(messages.at(-1)!.content), /^Isolated work branch.*\n<fork_context>/);
+    assert.match(
+      String(messages.at(-1)!.content),
+      workMode === "worktree_copy"
+        ? /^Isolated work branch.*\nUse relative paths in your isolated working directory\..*\n<fork_context>/
+        : /^Isolated work branch.*\n<fork_context>/,
+    );
     const results = workers[1]!.projected.context.messages.filter(m => m.role === "toolResult");
     assert.match(JSON.stringify(results.at(-2)), /live staged version/);
     assert.equal(results.at(-1)!.isError, false);

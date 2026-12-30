@@ -15,7 +15,7 @@ function workspaceDisclosure(mode?: WorkWorkspaceMode): string {
     return "This branch runs synchronously and shares your live workspace. It edits this workspace in place. Changes are applied in place and are not automatically rolled back.";
   }
   if (mode === "git_worktree" || mode === "worktree_copy") {
-    return "This branch runs in an isolated workspace copy. deliverPaths: [] is report-only scratch, a non-empty list selects files for delivery, and omission allows staged changes to be joined. The branch uses its own inference and tool calls. Only its report and selected changes return to your context.";
+    return "This branch runs in an isolated workspace copy. deliverPaths: [] is report-only scratch, a non-empty list selects files for delivery, and omission allows staged changes to be joined. Only its report and selected changes return to your context.";
   }
   if (mode === "virtual_overlay") {
     return "This branch uses an isolated file overlay without shell execution. Its staged changes can be joined, and only its report and selected changes return to your context.";
@@ -52,7 +52,9 @@ export function forkDescription(options: {
   const common = "Run a sub-task on a separate branch starting from a copy of your current context; only its final report returns, keeping its tool calls and output out of your context.";
   const baseline = options.variant === "a_baseline"
     ? common.replace("Run a sub-task", "Run a self-contained sub-task") +
-      " Handle normal work directly; fork only to isolate heavy exploration or independent sub-tasks."
+      (options.canActDirectly !== false
+        ? " Handle normal work directly; fork only to isolate heavy exploration or independent sub-tasks."
+        : " Fork only to isolate heavy exploration or independent sub-tasks.")
     : common;
   const variantText = options.location === "tool" ? variantGuidance(options.variant, options.mode).join(" ") : "";
   return [baseline, variantText, workspaceDisclosure(options.mode)].filter(Boolean).join(" ");

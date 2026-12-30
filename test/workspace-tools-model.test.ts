@@ -277,13 +277,19 @@ describe("role-scoped tools", () => {
   it("describes fork according to the available tools and exposes only goal, scope and scheduling", () => {
     const tool = registry.getDefinition("fork")!.tool;
     const isolation = /^Run a self-contained sub-task.*Handle normal work directly/;
+    const delegation = /^Run a self-contained sub-task.*Fork only to isolate heavy exploration/;
     for (const foregroundWriteMode of ["fork_only", "auto_fold"] as const) {
       const tools = createToolRegistry({ foregroundWriteMode });
       for (const role of ["main", "work"] as const) {
         const projected = tools.getToolsForBranch({
           role, capabilities, forkMode: "model_assisted", depth: role === "main" ? 0 : 1,
         }).find(item => item.name === "fork")!;
-        assert.match(projected.description, isolation);
+        if (role === "main" && foregroundWriteMode === "fork_only") {
+          assert.match(projected.description, delegation);
+          assert.doesNotMatch(projected.description, /Handle normal work directly/);
+        } else {
+          assert.match(projected.description, isolation);
+        }
       }
     }
     const { properties: props } = tool.parameters as { properties: Record<string, { description: string }> };

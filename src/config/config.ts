@@ -554,6 +554,7 @@ export function loadIthacaConfig(opts: {
   cliEnableScratch?: boolean;
   cliBwrapMode?: BwrapMode;
   cliUnattendedExitPolicy?: UnattendedExitPolicy;
+  cliDeadlineAt?: number;
   cliForkPromptVariant?: ForkPromptVariant;
   cliForkPromptLocation?: ForkPromptLocation;
   cliDisableOptionalFork?: boolean;
@@ -655,11 +656,13 @@ export function loadIthacaConfig(opts: {
     ignoredProjectKeys.push("budgetLimit.deadlineAt");
   }
   // Project config can tighten budget limits, never expand above global personal limits.
+  const configuredDeadline = projectDeadline !== undefined || globalBudget.deadlineAt !== undefined
+    ? (projectDeadline == null ? personalDeadline
+        : personalDeadline === null ? projectDeadline : Math.min(personalDeadline, projectDeadline))
+    : undefined;
+  const effectiveDeadline = opts.cliDeadlineAt !== undefined ? opts.cliDeadlineAt : configuredDeadline;
   const budgetLimit: BudgetLimits = {
-    ...(projectDeadline !== undefined || globalBudget.deadlineAt !== undefined ? {
-      deadlineAt: projectDeadline == null ? personalDeadline
-        : personalDeadline === null ? projectDeadline : Math.min(personalDeadline, projectDeadline),
-    } : {}),
+    ...(effectiveDeadline !== undefined ? { deadlineAt: effectiveDeadline } : {}),
     maxTokens:
       projectCfg.budgetLimit?.maxTokens !== undefined
         ? Math.min(globalBudget.maxTokens, projectCfg.budgetLimit.maxTokens)

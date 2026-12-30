@@ -303,6 +303,7 @@ export class DeskService {
     const { surface } = this.store.createSurface({
       id, title: input.title, workspaceRoot, audienceKind, identityId: this.identityId,
       allowedScopes: ["public", canonicalAudienceId({ id, audienceKind })], capabilities: config.defaultCapabilities,
+      ...(workspaceRoot ? { workspaceMode: config.foregroundWorkspaceMode } : {}),
     });
     this.publish(surface, { type: "desk_updated" });
     return this.summary(surface);
@@ -443,11 +444,34 @@ export class DeskService {
     return { cancelled: true, statusNote: reason };
   }
 
+  revokeScopes(scopes: string[], reason = "Revoked by user") {
+    const result = this.store.revokeScopes(this.identityId, scopes, reason);
+    const revokedSessionIds: string[] = [];
+    for (const harness of this.harnesses.values()) {
+      revokedSessionIds.push(...harness.enforceRevokedScopes(result.identity));
+    }
+    for (const [listener, target] of this.listeners) {
+      if (this.canFlow(target, target.allowedScopes)) {
+        listener({ type: "desk_updated", surfaceId: target.id });
+      }
+    }
+    return {
+      identity: result.identity,
+      policyVersion: result.identity.policyVersion,
+      revokedCardIds: result.revokedCardIds,
+      revokedSessionIds,
+    };
+  }
+
   async stop() {
     this.listeners.clear();
     for (const harness of this.harnesses.values()) harness.abortAllTurns("Daemon shutting down");
     await Promise.allSettled(this.pending);
     await Promise.allSettled(Array.from(this.harnesses.values(), harness => harness.waitForBackgroundWork()));
     await Promise.allSettled(Array.from(this.harnesses.values(), harness => harness.reapAllShellSessions()));
+  }
+
+  async close() {
+    await this.stop();
   }
 }

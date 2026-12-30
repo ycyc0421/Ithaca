@@ -379,10 +379,11 @@ function shellText(result: {
 }
 
 function shellSchema(surface: "s1" | "s2" | "s3", enableScratch: boolean) {
+  const yieldMs = { type: "integer", minimum: 0, maximum: 86_400_000 };
   if (surface === "s3") {
     const properties: Record<string, object> = {
       command: nonempty,
-      yieldMs: { ...positive, maximum: 86_400_000 },
+      yieldMs,
       stdinMode: { type: "string", enum: ["closed", "pipe", "tty"] },
       timeoutMs: { ...positive, maximum: 600_000, description: "Optional hard-kill timer." },
     };
@@ -392,7 +393,7 @@ function shellSchema(surface: "s1" | "s2" | "s3", enableScratch: boolean) {
   const properties: Record<string, object> = {
     command: nonempty,
     sessionId: nonempty,
-    yieldMs: { ...positive, maximum: 86_400_000 },
+    yieldMs,
     stdin: { type: "string" },
     closeStdin: { type: "boolean" },
     stdinMode: { type: "string", enum: ["closed", "pipe", "tty"] },
@@ -419,11 +420,7 @@ function createShellTools(options: CodingToolOptions = {}) {
   const surface = options.shellSurface ?? "s1";
   const defaultYieldMs = options.defaultYieldMs ?? 120_000;
   const enableScratch = options.enableScratch ?? false;
-  const bash = defineTool<ShellArgs>({
-    name: "bash",
-    description: shellDescription(surface, defaultYieldMs),
-    parameters: shellSchema(surface, enableScratch),
-  }, false, async (args, ctx) => {
+  async function executeShell(args: ShellArgs, ctx: ToolRuntimeContext): Promise<ToolExecutionResult> {
     if (!ctx.processManager) {
       if (!args.command) return { text: "A command is required.", isError: true };
       return legacyBash.execute({ command: args.command, ...(args.timeoutMs !== undefined ? { timeoutMs: args.timeoutMs } : {}) }, ctx);
@@ -455,41 +452,54 @@ function createShellTools(options: CodingToolOptions = {}) {
       });
       return shellText(result, ctx);
     }
+    const sendsInitialStdin = args.stdin !== undefined && args.stdin !== "";
+    if (sendsInitialStdin && args.stdinMode !== "pipe" && args.stdinMode !== "tty") {
+      return { text: "Sending stdin requires stdinMode 'pipe' or 'tty'.", isError: true };
+    }
+    const hasInitialStdin = sendsInitialStdin ||
+      (args.closeStdin === true && (args.stdinMode === "pipe" || args.stdinMode === "tty"));
     const completesByDefault = surface === "s2" && args.background !== true && args.yieldMs === undefined;
     const yieldMs = args.yieldMs ?? (surface === "s2" && args.background ? 2_000 : defaultYieldMs);
+    const cwd = ctx.shellWorkspaceRoot?.(ctx.branch, args.workspace) ?? ctx.workspace.rootDir;
     const result = await manager.startSession({
       identityId: ctx.identity.id, surfaceId: ctx.surface.id, branchId: ctx.branch.id,
       executionGeneration: ctx.branch.executionGeneration, command,
-      cwd: ctx.shellWorkspaceRoot?.(ctx.branch, args.workspace) ?? ctx.workspace.rootDir,
-      stdinMode: args.stdinMode, yieldMs: completesByDefault ? 86_400_000 : yieldMs,
+      cwd,
+      stdinMode: args.stdinMode,
+      yieldMs: hasInitialStdin ? 0 : (completesByDefault ? 86_400_000 : yieldMs),
       hardTimeoutMs, deadlineAt, abortSignal: ctx.signal,
-      wrapCommand: ctx.wrapCommand?.(ctx.branch, command, ctx.shellWorkspaceRoot?.(ctx.branch, args.workspace) ?? ctx.workspace.rootDir),
+      wrapCommand: ctx.wrapCommand?.(ctx.branch, command, cwd),
     });
-    if (result.status === "running" && completesByDefault) {
-      const completed = await manager.continueSession({
-        sessionId: result.sessionId, identityId: ctx.identity.id, surfaceId: ctx.surface.id, branchId: ctx.branch.id,
-        executionGeneration: ctx.branch.executionGeneration, hardTimeoutMs, deadlineAt, abortSignal: ctx.signal,
-      });
-      return shellText(completed, ctx);
-    }
-    if (result.status === "running" && args.stdin !== undefined) {
+    if (result.status === "running" && (hasInitialStdin || completesByDefault)) {
       const continued = await manager.continueSession({
         sessionId: result.sessionId, identityId: ctx.identity.id, surfaceId: ctx.surface.id, branchId: ctx.branch.id,
-        executionGeneration: ctx.branch.executionGeneration, stdin: args.stdin, closeStdin: args.closeStdin,
-        yieldMs: 1, deadlineAt, abortSignal: ctx.signal,
+        executionGeneration: ctx.branch.executionGeneration,
+        ...(sendsInitialStdin ? { stdin: args.stdin } : {}),
+        ...(args.closeStdin !== undefined ? { closeStdin: args.closeStdin } : {}),
+        ...(completesByDefault ? {} : { yieldMs }),
+        hardTimeoutMs, deadlineAt, abortSignal: ctx.signal,
       });
-      return shellText(continued, ctx);
+      return shellText({ ...continued, output: result.output + continued.output }, ctx);
     }
     return shellText(result, ctx);
-  });
+  }
+  const bash = defineTool<ShellArgs>({
+    name: "bash",
+    description: shellDescription(surface, defaultYieldMs),
+    parameters: shellSchema(surface, enableScratch),
+  }, false, executeShell);
   const bashSession = defineTool<ShellArgs>({
     name: "bash_session",
     description: "Continue a yielded shell session. Without yieldMs, wait until exit with streaming silent heartbeats.",
     parameters: parameters({
-      sessionId: nonempty, yieldMs: { ...positive, maximum: 86_400_000 }, stdin: { type: "string" },
-      closeStdin: { type: "boolean" }, signal: { type: "string", enum: ["SIGINT", "SIGTERM", "SIGKILL"] },
+      sessionId: nonempty,
+      yieldMs: { type: "integer", minimum: 0, maximum: 86_400_000 },
+      stdin: { type: "string" },
+      closeStdin: { type: "boolean" },
+      signal: { type: "string", enum: ["SIGINT", "SIGTERM", "SIGKILL"] },
+      timeoutMs: { ...positive, maximum: 600_000, description: "Optional hard-kill timer." },
     }, ["sessionId"]),
-  }, false, (args, ctx) => bash.execute({ ...args }, ctx));
+  }, false, executeShell);
   return { bash, bashSession };
 }
 

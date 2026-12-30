@@ -844,7 +844,7 @@ export class ProcessManager {
   private readonly pendingNotices: PendingExitNotice[] = [];
 
   constructor(options: ProcessManagerOptions = {}) {
-    this.defaultYieldMs = Math.max(1, options.defaultYieldMs ?? DEFAULT_YIELD_MS);
+    this.defaultYieldMs = Math.max(0, options.defaultYieldMs ?? DEFAULT_YIELD_MS);
     this.heartbeatIntervalMs = Math.max(
       10,
       options.heartbeatIntervalMs ?? DEFAULT_HEARTBEAT_INTERVAL_MS,
@@ -957,9 +957,9 @@ export class ProcessManager {
         : MAX_DEADLINE_HORIZON_MS;
     const hardBoundMs =
       input.hardTimeoutMs != null ? Math.max(1, input.hardTimeoutMs) : Infinity;
-    const requestedYieldMs = Math.max(1, input.yieldMs ?? this.defaultYieldMs);
+    const requestedYieldMs = Math.max(0, input.yieldMs ?? this.defaultYieldMs);
     const effectiveYieldMs = Math.max(
-      1,
+      0,
       Math.min(requestedYieldMs, hardBoundMs, remainingDeadlineMs),
     );
 
@@ -1417,9 +1417,9 @@ export class ProcessManager {
       input.hardTimeoutMs != null ? waitStart + Math.max(1, input.hardTimeoutMs) : Infinity;
     const effectiveMortalityAt = Math.min(record.mortalityAt, inputDlAt, inputHardAt);
 
-    // Tighten background mortality timer if caller passed a stricter deadlineAt.
-    if (inputDlAt < record.mortalityAt) {
-      record.mortalityAt = inputDlAt;
+    // Tighten background mortality timer if caller passed a stricter deadlineAt or hardTimeoutMs.
+    if (effectiveMortalityAt < record.mortalityAt) {
+      record.mortalityAt = effectiveMortalityAt;
       this.armBackgroundMortalityTimer(record);
     }
 
@@ -1460,7 +1460,7 @@ export class ProcessManager {
 
     const hasYieldHorizon = input.yieldMs !== undefined;
     const requestedYieldMs = hasYieldHorizon
-      ? Math.max(stdinWritten ? this.stdinCoalesceMs : 1, input.yieldMs!)
+      ? Math.max(stdinWritten ? this.stdinCoalesceMs : 0, input.yieldMs!)
       : Infinity;
 
     const mortalityFiresFirst =

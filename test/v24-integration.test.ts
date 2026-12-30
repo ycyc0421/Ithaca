@@ -6,7 +6,11 @@ import { afterEach, test } from "node:test";
 import {
   assistantText, assistantToolCalls, createHarness, createPolicyEngine, createProjector, createToolRegistry,
   ensureIthacaHome, loadIthacaConfig, openSqliteStore, resolveIthacaPaths, ScriptedModelDriver,
+  type HarnessHooks,
 } from "../src/index.ts";
+import { DeskService } from "../src/server/desks.ts";
+import { createProcessManager } from "../src/runtime/process-manager.ts";
+import { selectWorktreeBaseDir } from "../src/workspace/index.ts";
 import type { ModelCallInput } from "../src/contracts/interfaces.ts";
 
 const cleanups: Array<() => void> = [];
@@ -16,13 +20,15 @@ afterEach(() => {
 
 function fixture(options: {
   shellSurface?: "s1" | "s2" | "s3";
-  mainMode?: "direct" | "worktree_copy";
-  workMode?: "direct" | "worktree_copy";
+  mainMode?: "direct" | "worktree_copy" | "git_worktree";
+  workMode?: "direct" | "worktree_copy" | "git_worktree";
   enableScratch?: boolean;
   variant?: "a_baseline" | "b_unrestricted" | "c1_inherit" | "c2_cost" | "d_lightweight" | "e_parallel";
   promptLocation?: "tool" | "system";
   disableOptionalFork?: boolean;
   joinMode?: "auto_clean" | "review";
+  unattendedExitPolicy?: "none" | "advisory_audit" | "verified_audit";
+  hooks?: HarnessHooks;
   model?: ScriptedModelDriver;
 } = {}) {
   const base = mkdtempSync(join(tmpdir(), "ithaca-v24-integration-"));
@@ -44,14 +50,16 @@ function fixture(options: {
   const policy = createPolicyEngine();
   const workMode = options.workMode ?? "worktree_copy";
   const harness = createHarness({
-    identityId: identity.id, workspaceRoot: root, store, model, policy, projector: createProjector(policy),
+    identityId: identity.id, workspaceRoot: root, homeDir: paths.homeDir, store, model, policy, projector: createProjector(policy),
     tools: createToolRegistry({
       foregroundWriteMode: "auto_fold", workWorkspaceMode: workMode, shellSurface: options.shellSurface,
       enableScratch: options.enableScratch, forkPromptVariant: options.variant,
       forkPromptLocation: options.promptLocation, disableOptionalFork: options.disableOptionalFork,
     }),
+    hooks: options.hooks,
     workWorkspaceMode: workMode, proposalJoinMode: options.joinMode ?? "auto_clean",
     autoProposeBackground: true, shellSurface: options.shellSurface, enableScratch: options.enableScratch,
+    unattendedExitPolicy: options.unattendedExitPolicy,
     forkPromptVariant: options.variant, forkPromptLocation: options.promptLocation,
   });
   return { root, paths, store, identity, mainBranch, surface: privateSurface, model, harness };
@@ -221,23 +229,28 @@ test("parallel isolated forks overlap and hold conflicting auto-joins with stage
 });
 
 test("unattended task drains background fork delivery and records decomposed costs", async () => {
+  let mainTurn = 0;
   const model = new ScriptedModelDriver(async input => {
     if (input.role === "work") {
-      await new Promise(resolve => setTimeout(resolve, 120));
+      await new Promise(resolve => setTimeout(resolve, 140));
       return assistantText("Background check complete.");
     }
-    return assistantText("I consumed the worker report.");
+    mainTurn++;
+    if (mainTurn === 1) {
+      return assistantToolCalls([{ name: "fork", arguments: { goal: "check the project", mode: "background" } }]);
+    }
+    if (mainTurn === 2) {
+      await new Promise(resolve => setTimeout(resolve, 35));
+      return assistantText("I can finish before the worker.");
+    }
+    return assistantText("The worker report is consumed.");
   });
-  model.enqueueForRole("main",
-    assistantToolCalls([{ name: "fork", arguments: { goal: "check the project", mode: "background" } }]),
-    assistantText("I can finish before the worker."),
-    assistantText("The worker report is consumed."),
-  );
   const { surface, harness } = fixture({ model });
   await harness.submitUserMessage({ surfaceId: surface.id, text: "run the background check", channel: "task" });
   await harness.waitForBackgroundWork();
   const trace = harness.getForkTrace()[0]!;
-  assert.ok(trace.parentWait.parentChildOverlapMs > 0);
+  assert.ok(trace.parentWait.parentChildOverlapMs >= 15);
+  assert.ok(trace.parentWait.parentChildOverlapMs < 110);
   assert.ok(trace.parentWait.deliveredAt !== null);
   assert.ok(trace.parentWait.consumedAt !== null);
   assert.equal(trace.childInference.modelCalls, 1);
@@ -267,5 +280,428 @@ test("scratch leases persist across commands and isolated foreground edits are h
   assert.ok(existsSync(scratchPath));
   await scratch.harness.reapAllShellSessions();
   assert.equal(existsSync(scratchPath), false);
+});
 
+test("git_worktree auto-joins deliverPaths end-to-end and emits relative-path guidance", async () => {
+  const { root, surface, model, harness } = fixture({ workMode: "git_worktree" });
+  writeFileSync(join(root, "wal.py"), "before\n");
+  model.enqueueForRole("main",
+    assistantToolCalls([{ name: "fork", arguments: { goal: "Update wal.py only", deliverPaths: ["wal.py"] } }]),
+    assistantText("Done"),
+  );
+  model.enqueueForRole("work",
+    assistantToolCalls([
+      { name: "edit", arguments: { path: "wal.py", oldText: "before", newText: "after-git-worktree" } },
+      { name: "write", arguments: { path: "scratch.tmp", content: "ignored" } },
+    ]),
+    assistantText("Updated wal.py in git_worktree."),
+  );
+  await harness.submitUserMessage({ surfaceId: surface.id, text: "deliver wal.py via git_worktree" });
+  assert.equal(readFileSync(join(root, "wal.py"), "utf8"), "after-git-worktree\n");
+  assert.equal(existsSync(join(root, "scratch.tmp")), false);
+  const childCall = model.capturedCalls.find(call => call.branch.role === "work")!;
+  assert.match(JSON.stringify(childCall.projected.context.messages), /Use relative paths in your isolated working directory/);
+  const trace = harness.getForkTrace()[0]!;
+  assert.equal(trace.workspacePrep.workspaceMode, "git_worktree");
+  assert.equal(trace.publication.acceptedPatchCount, 1);
+  assert.equal(trace.publication.joinStatus, "resolved");
+  await harness.reapAllShellSessions();
+});
+
+test("Package beta isolated git_worktree main auto-joins own edits and syncs child joins back to main", async () => {
+  const { root, store, identity, surface, mainBranch, model, harness } = fixture({
+    mainMode: "git_worktree",
+    workMode: "git_worktree",
+  });
+  writeFileSync(join(root, "base.txt"), "initial\n");
+  model.enqueueForRole("main",
+    assistantToolCalls([{ name: "write", arguments: { path: "main.txt", content: "from-main\n" } }]),
+    assistantText("Main wrote main.txt."),
+  );
+  await harness.submitUserMessage({ surfaceId: surface.id, text: "write main.txt on isolated main" });
+  assert.equal(readFileSync(join(root, "main.txt"), "utf8"), "from-main\n");
+  assert.equal(store.listProposals(identity.id, { status: "open" }).length, 0);
+
+  model.enqueueForRole("main",
+    assistantToolCalls([{ name: "fork", arguments: { goal: "Update base.txt and add child.txt", deliverPaths: ["base.txt", "child.txt"] } }]),
+    assistantToolCalls([
+      { name: "read", arguments: { path: "base.txt" } },
+      { name: "read", arguments: { path: "child.txt" } },
+    ]),
+    assistantText("Main observed synced child edits."),
+  );
+  model.enqueueForRole("work",
+    assistantToolCalls([
+      { name: "edit", arguments: { path: "base.txt", oldText: "initial", newText: "from-child" } },
+      { name: "write", arguments: { path: "child.txt", content: "child-created\n" } },
+    ]),
+    assistantText("Child updated base.txt and created child.txt."),
+  );
+  await harness.submitUserMessage({ surfaceId: surface.id, text: "fork child and read synced edits" });
+  assert.equal(readFileSync(join(root, "base.txt"), "utf8"), "from-child\n");
+  assert.equal(readFileSync(join(root, "child.txt"), "utf8"), "child-created\n");
+  const texts = toolTexts(store, mainBranch.id);
+  assert.ok(texts.some(text => text.includes("from-child")));
+  assert.ok(texts.some(text => text.includes("child-created")));
+  assert.equal(store.listProposals(identity.id, { status: "open" }).length, 0);
+  await harness.reapAllShellSessions();
+});
+
+test("S3 bash(yieldMs: 0) continues cleanly through bash_session and S1 command+stdin preserves initial output", async () => {
+  let s3Call = 0;
+  const s3Model = new ScriptedModelDriver((input: ModelCallInput) => {
+    if (input.role !== "main") return assistantText("Done");
+    if (s3Call++ === 0) {
+      return assistantToolCalls([{ name: "bash", arguments: { command: "sleep 0.25; printf s3-done", yieldMs: 0 } }]);
+    }
+    if (s3Call === 2) {
+      const id = sessionIds(input).at(-1)!;
+      return assistantToolCalls([{ name: "bash_session", arguments: { sessionId: id, timeoutMs: 5_000 } }]);
+    }
+    return assistantText("S3 continuation finished.");
+  });
+  const s3 = fixture({ shellSurface: "s3", model: s3Model });
+  await s3.harness.submitUserMessage({ surfaceId: s3.surface.id, text: "run S3 yieldMs 0" });
+  const s3Results = toolTexts(s3.store, s3.mainBranch.id);
+  assert.match(s3Results[0] ?? "", /\[sessionId: sh_[a-zA-Z0-9]+\]/);
+  assert.match(s3Results[1] ?? "", /s3-done/);
+  assert.doesNotMatch(s3Results[1] ?? "", /Invalid|required/i);
+  await s3.harness.reapAllShellSessions();
+
+  const s1Model = new ScriptedModelDriver((input: ModelCallInput) => {
+    if (input.role !== "main") return assistantText("Done");
+    return assistantText("Stdin command completed.");
+  });
+  s1Model.enqueueForRole("main",
+    assistantToolCalls([{
+      name: "bash",
+      arguments: { command: "printf 'init:'; cat", stdinMode: "pipe", stdin: "from-stdin", closeStdin: true },
+    }]),
+    assistantText("Done"),
+  );
+  const s1 = fixture({ shellSurface: "s1", model: s1Model });
+  await s1.harness.submitUserMessage({ surfaceId: s1.surface.id, text: "run command with initial stdin" });
+  const s1Results = toolTexts(s1.store, s1.mainBranch.id);
+  assert.match(s1Results[0] ?? "", /init:from-stdin/);
+  await s1.harness.reapAllShellSessions();
+});
+
+test("fresh context fork keeps read/bash tools, workspace files, fresh history, and parent IFC taint", async () => {
+  const { root, store, surface, mainBranch, model, harness } = fixture({ workMode: "git_worktree" });
+  writeFileSync(join(root, "check.txt"), "workspace-secret-check\n");
+  store.updateBranchTaint(mainBranch.id, ["audience:private"]);
+  model.enqueueForRole("main",
+    assistantText("Prior private conversation marker XYZ."),
+    assistantToolCalls([{ name: "fork", arguments: { goal: "verify", context: "fresh", deliverPaths: [] } }]),
+    assistantText("Verification reported."),
+  );
+  model.enqueueForRole("work",
+    assistantToolCalls([
+      { name: "read", arguments: { path: "check.txt" } },
+      { name: "bash", arguments: { command: "printf fresh-bash-ok" } },
+    ]),
+    assistantText("Fresh child verified workspace."),
+  );
+  await harness.submitUserMessage({ surfaceId: surface.id, text: "Private setup turn" });
+  await harness.submitUserMessage({ surfaceId: surface.id, text: "Run fresh verification fork" });
+
+  const childCalls = model.capturedCalls.filter(call => call.branch.role === "work");
+  assert.equal(childCalls.length, 2);
+  const firstChildCall = childCalls[0]!;
+  const childToolNames = (firstChildCall.projected.context.tools ?? []).map(tool => tool.name);
+  assert.ok(childToolNames.includes("read"));
+  assert.ok(childToolNames.includes("bash"));
+  assert.doesNotMatch(JSON.stringify(firstChildCall.projected.context.messages), /Prior private conversation marker XYZ/);
+  assert.ok(firstChildCall.branch.taint.includes("audience:private"));
+  const childResults = toolTexts(store, firstChildCall.branch.id);
+  assert.match(childResults[0] ?? "", /workspace-secret-check/);
+  assert.match(childResults[1] ?? "", /fresh-bash-ok/);
+  await harness.reapAllShellSessions();
+});
+
+test("drainTaskForkDeliveries waits for suspended bash child and tracks true overlap and firstCallInputTokens", async () => {
+  let mainCalls = 0;
+  let childCalls = 0;
+  const model = new ScriptedModelDriver(async input => {
+    if (input.role === "work") {
+      childCalls++;
+      if (childCalls === 1) {
+        const msg = assistantToolCalls([{ name: "bash", arguments: { command: "sleep 0.18; printf child-bash-done" } }]);
+        msg.usage = { ...msg.usage, input: 100, cacheRead: 250, cacheWrite: 50, output: 20, totalTokens: 420 };
+        return msg;
+      }
+      if (childCalls === 2) {
+        const truncated = assistantText("Partial truncated summary");
+        truncated.stopReason = "length";
+        return truncated;
+      }
+      return assistantText("Suspended child finished bash.");
+    }
+    mainCalls++;
+    if (mainCalls === 1) {
+      return assistantToolCalls([{ name: "fork", arguments: { goal: "slow bash check", mode: "background" } }]);
+    }
+    if (mainCalls === 2) {
+      // Wait briefly while the child is already suspended in bash("sleep 0.18").
+      await new Promise(resolve => setTimeout(resolve, 30));
+      return assistantText("Initial main wrap-up before drain.");
+    }
+    assert.match(JSON.stringify(input.projected.context.messages), /Suspended child finished bash/);
+    return assistantText("Final main reply after consuming suspended child.");
+  });
+  const { surface, harness } = fixture({ model });
+  const result = await harness.submitUserMessage({ surfaceId: surface.id, text: "run suspended background bash", channel: "task" });
+  await harness.waitForBackgroundWork();
+  assert.ok(result.assistantEvent);
+  const trace = harness.getForkTrace()[0]!;
+  assert.equal(trace.contextInheritance.firstCallInputTokens, 400);
+  assert.equal(trace.contextInheritance.firstCallCacheReadTokens, 250);
+  assert.equal(trace.contextInheritance.firstCallCacheWriteTokens, 50);
+  assert.equal(trace.contextInheritance.firstCallUncachedInputTokens, 100);
+  assert.equal(trace.childInference.modelCalls, 3);
+  assert.ok(trace.parentWait.deliveredAt !== null);
+  assert.ok(trace.parentWait.consumedAt !== null);
+  assert.ok(trace.parentWait.parentChildOverlapMs >= 15);
+  assert.ok(trace.parentWait.parentChildOverlapMs < 110);
+  await harness.reapAllShellSessions();
+});
+
+test("IsolatedForkGroup does not deadlock when a sibling fork throws or hits join conflict", async () => {
+  const model = new ScriptedModelDriver(async input => {
+    if (input.role === "main") return assistantText("Parallel group completed.");
+    if (input.branch.headEventId && JSON.stringify(input.projected.context.messages).includes("toolResult")) {
+      return assistantText("Healthy worker finished.");
+    }
+    await new Promise(resolve => setTimeout(resolve, 40));
+    return assistantToolCalls([{ name: "write", arguments: { path: "healthy.txt", content: "ok\n" } }]);
+  });
+  model.enqueueForRole("main", assistantToolCalls([
+    { name: "fork", arguments: { goal: "failing sibling" } },
+    { name: "fork", arguments: { goal: "healthy sibling" } },
+  ]));
+  const { root, store, surface, mainBranch, harness } = fixture({
+    workMode: "git_worktree",
+    model,
+    hooks: {
+      beforeFork: ({ goal }) => goal.includes("failing") ? { allow: false, reason: "Simulated fork failure" } : { allow: true },
+    },
+  });
+  await harness.submitUserMessage({ surfaceId: surface.id, text: "run parallel forks where one fails" });
+  assert.equal(readFileSync(join(root, "healthy.txt"), "utf8"), "ok\n");
+  const texts = toolTexts(store, mainBranch.id);
+  assert.ok(texts.some(text => text.includes("Simulated fork failure")));
+  assert.ok(texts.some(text => text.includes("Healthy worker finished.")));
+  await harness.reapAllShellSessions();
+
+  // Also verify non-contending join conflict emits proposal_held instead of failing the fork tool call.
+  const heldEvents: string[] = [];
+  const conflictModel = new ScriptedModelDriver(async input => {
+    if (input.role === "main") return assistantText("Handled conflict cleanly.");
+    if (input.branch.headEventId && JSON.stringify(input.projected.context.messages).includes("toolResult")) {
+      if (input.branch.goal?.includes("alpha")) {
+        writeFileSync(join(conflictFx.root, "alpha.txt"), "concurrent-disk-edit\n");
+      }
+      return assistantText(`Finished ${input.branch.goal}.`);
+    }
+    const target = input.branch.goal?.includes("alpha") ? "alpha.txt" : "beta.txt";
+    return assistantToolCalls([{ name: "edit", arguments: { path: target, oldText: "v0", newText: "v1" } }]);
+  });
+  conflictModel.enqueueForRole("main", assistantToolCalls([
+    { name: "fork", arguments: { goal: "alpha worker" } },
+    { name: "fork", arguments: { goal: "beta worker" } },
+  ]));
+  const conflictFx = fixture({ workMode: "git_worktree", model: conflictModel });
+  writeFileSync(join(conflictFx.root, "alpha.txt"), "v0\n");
+  writeFileSync(join(conflictFx.root, "beta.txt"), "v0\n");
+  conflictFx.harness.onEvent(event => {
+    if (event.type === "proposal_held") heldEvents.push(event.reason);
+  });
+  await conflictFx.harness.submitUserMessage({ surfaceId: conflictFx.surface.id, text: "parallel non-contending conflict" });
+  assert.equal(readFileSync(join(conflictFx.root, "beta.txt"), "utf8"), "v1\n");
+  assert.equal(readFileSync(join(conflictFx.root, "alpha.txt"), "utf8"), "concurrent-disk-edit\n");
+  assert.equal(heldEvents.length, 1);
+  assert.equal(conflictFx.store.listProposals(conflictFx.identity.id, { status: "open" }).length, 1);
+  const conflictToolResults = conflictFx.store.getAncestry(conflictFx.store.getBranch(conflictFx.mainBranch.id)!.headEventId!)
+    .filter(event => event.kind === "tool_result")
+    .map(event => (event.payload as { message: { isError?: boolean } }).message);
+  assert.ok(conflictToolResults.every(msg => !msg.isError));
+  await conflictFx.harness.reapAllShellSessions();
+});
+
+test("P1/P2 hardening: DeskService revocation/close, stale scratch recovery, C2-C1 disclosure, CLI deadline, and hardTimeoutMs tightening", async () => {
+  // P2 #15: workspaceDisclosure omits cost sentence so C2 - C1 is unconfounded.
+  const c1 = fixture({ variant: "c1_inherit", workMode: "git_worktree" });
+  const c1Desc = c1.harness.project(c1.mainBranch.id).context.tools?.find(tool => tool.name === "fork")?.description ?? "";
+  assert.doesNotMatch(c1Desc, /uses its own inference and tool calls/i);
+  const c2 = fixture({ variant: "c2_cost", workMode: "git_worktree" });
+  const c2Desc = c2.harness.project(c2.mainBranch.id).context.tools?.find(tool => tool.name === "fork")?.description ?? "";
+  assert.match(c2Desc, /incurs its own inference and tool costs/i);
+
+  // P2 #16: cliDeadlineAt overrides both global and loaded config cleanly.
+  const deadlineFx = fixture();
+  writeFileSync(deadlineFx.paths.configPath, JSON.stringify({ budgetLimit: { deadlineAt: 1000 } }));
+  const globalWithCli = loadIthacaConfig({ paths: deadlineFx.paths, globalOnly: true, cliDeadlineAt: 9_999_999, env: {} });
+  assert.equal(globalWithCli.budgetLimit.deadlineAt, 9_999_999);
+
+  // P1 #14: recover() cleans stale ithaca-wt-scratch-* dirs while keeping active ones.
+  const staleBase = selectWorktreeBaseDir(deadlineFx.root, { ithacaHome: deadlineFx.paths.homeDir });
+  const staleDir = join(staleBase, "ithaca-wt-scratch-999999-stale");
+  mkdirSync(staleDir, { recursive: true });
+  deadlineFx.harness.recover();
+  assert.equal(existsSync(staleDir), false);
+
+  // P1 #9: DeskService.revokeScopes fans out to loaded harnesses and DeskService.close() reaps sessions.
+  let releaseDeskRevoke!: () => void;
+  let deskSessionReady!: () => void;
+  const deskRevokeGate = new Promise<void>(resolve => { releaseDeskRevoke = resolve; });
+  const deskSessionReached = new Promise<void>(resolve => { deskSessionReady = resolve; });
+  let deskCall = 0;
+  const deskModel = new ScriptedModelDriver(async input => {
+    if (input.role !== "main") return assistantText("Done");
+    if (deskCall++ === 0) {
+      return assistantToolCalls([{ name: "bash", arguments: { command: "sleep 10", yieldMs: 0 } }]);
+    }
+    deskSessionReady();
+    await deskRevokeGate;
+    return assistantText("Desk done.");
+  });
+  const deskFx = fixture({ enableScratch: true, model: deskModel });
+  writeFileSync(deskFx.paths.configPath, JSON.stringify({
+    foregroundWriteMode: "auto_fold",
+    foregroundWorkspaceMode: "direct",
+  }));
+  const global = loadIthacaConfig({ paths: deskFx.paths, globalOnly: true, env: {} });
+  const service = new DeskService({
+    store: deskFx.store,
+    global,
+    model: deskModel,
+    defaultModel: { provider: "test", modelId: "scripted" },
+    availableModels: [],
+    demo: false,
+  });
+  const createdDesk = service.create({ workspaceRoot: deskFx.root });
+  const wsDesk = service.surface(createdDesk.id);
+  const deskHarness = service.harness(wsDesk);
+  const deskRun = deskHarness.submitUserMessage({ surfaceId: wsDesk.id, text: "start desk bash" });
+  await deskSessionReached;
+  const rev = service.revokeScopes(["cap:bash"], "test fan-out");
+  assert.ok(rev.policyVersion > 0);
+  assert.ok(rev.identity.revokedScopes.includes("cap:bash"));
+  assert.equal(rev.revokedSessionIds.length, 1);
+  releaseDeskRevoke();
+  await deskRun;
+  await service.close();
+
+  // P1 #9: direct scratch lease & IFC taint revocation kill live sessions and remove scratch dir.
+  let releaseScratchRevoke!: () => void;
+  let scratchSessionReady!: () => void;
+  const scratchRevokeGate = new Promise<void>(resolve => { releaseScratchRevoke = resolve; });
+  const scratchSessionReached = new Promise<void>(resolve => { scratchSessionReady = resolve; });
+  let scratchCall = 0;
+  let scratchDirPath = "";
+  const scratchRevokeModel = new ScriptedModelDriver(async input => {
+    if (input.role !== "main") return assistantText("Done");
+    if (scratchCall++ === 0) {
+      return assistantToolCalls([{ name: "bash", arguments: { command: "pwd", workspace: "scratch" } }]);
+    }
+    if (scratchCall === 2) {
+      scratchDirPath = toolTexts(scratchRevokeFx.store, scratchRevokeFx.mainBranch.id)[0]!.trim();
+      return assistantToolCalls([{ name: "bash", arguments: { command: "sleep 10", yieldMs: 0, workspace: "scratch" } }]);
+    }
+    scratchSessionReady();
+    await scratchRevokeGate;
+    return assistantText("Done after path revoke.");
+  });
+  const scratchRevokeFx = fixture({ enableScratch: true, model: scratchRevokeModel });
+  const scratchRun = scratchRevokeFx.harness.submitUserMessage({ surfaceId: scratchRevokeFx.surface.id, text: "scratch revoke" });
+  await scratchSessionReached;
+  assert.ok(existsSync(scratchDirPath));
+  const pathRev = scratchRevokeFx.harness.revokeScopes(["path:secret.txt"]);
+  assert.equal(pathRev.revokedSessionIds.length, 1);
+  assert.equal(existsSync(scratchDirPath), false);
+  releaseScratchRevoke();
+  await scratchRun;
+  await scratchRevokeFx.harness.reapAllShellSessions();
+
+  // P1 #9: IFC scope revocation kills live session on tainted branch.
+  let releaseIfcRevoke!: () => void;
+  let ifcSessionReady!: () => void;
+  const ifcRevokeGate = new Promise<void>(resolve => { releaseIfcRevoke = resolve; });
+  const ifcSessionReached = new Promise<void>(resolve => { ifcSessionReady = resolve; });
+  let ifcCall = 0;
+  const ifcModel = new ScriptedModelDriver(async input => {
+    if (input.role !== "main") return assistantText("Done");
+    if (ifcCall++ === 0) {
+      return assistantToolCalls([{ name: "bash", arguments: { command: "sleep 10", yieldMs: 0 } }]);
+    }
+    ifcSessionReady();
+    await ifcRevokeGate;
+    return assistantText("Done after IFC revoke.");
+  });
+  const ifcFx = fixture({ model: ifcModel });
+  ifcFx.store.updateBranchTaint(ifcFx.mainBranch.id, ["audience:private"]);
+  const ifcRun = ifcFx.harness.submitUserMessage({ surfaceId: ifcFx.surface.id, text: "ifc revoke" });
+  await ifcSessionReached;
+  const ifcRev = ifcFx.harness.revokeScopes(["audience:private"]);
+  assert.equal(ifcRev.revokedSessionIds.length, 1);
+  releaseIfcRevoke();
+  await ifcRun;
+  await ifcFx.harness.reapAllShellSessions();
+
+  // P1 #14: end of runBranch reaps leftover running managed sessions on main.
+  let mainReapCall = 0;
+  const mainReapModel = new ScriptedModelDriver(() => {
+    if (mainReapCall++ === 0) {
+      return assistantToolCalls([{ name: "bash", arguments: { command: "sleep 10", yieldMs: 0 } }]);
+    }
+    return assistantText("Finished turn leaving background session open.");
+  });
+  const mainReapFx = fixture({ model: mainReapModel });
+  await mainReapFx.harness.submitUserMessage({ surfaceId: mainReapFx.surface.id, text: "leave session running" });
+  assert.equal(mainReapFx.harness.getShellTrace().reapedSessions, 1);
+
+  // P0 #4: unattended verified_audit gets fresh working tools and feeds non-zero failure back to main.
+  let auditMainCalls = 0;
+  let auditChildCalls = 0;
+  const auditModel = new ScriptedModelDriver(input => {
+    if (input.branch.role === "work") {
+      auditChildCalls++;
+      if (auditChildCalls === 1) {
+        return assistantToolCalls([{ name: "bash", arguments: { command: "echo failing-check; exit 1" } }]);
+      }
+      return assistantText("Verification command exited non-zero.");
+    }
+    auditMainCalls++;
+    if (auditMainCalls === 1) {
+      return assistantToolCalls([{ name: "write", arguments: { path: "app.txt", content: "v1\n" } }]);
+    }
+    if (auditMainCalls === 2) return assistantText("Initial answer.");
+    assert.match(JSON.stringify(input.projected.context.messages), /Independent verification found a non-zero command exit/);
+    return assistantText("Addressed audit failure.");
+  });
+  const auditFx = fixture({ unattendedExitPolicy: "verified_audit", model: auditModel });
+  await auditFx.harness.submitUserMessage({ surfaceId: auditFx.surface.id, text: "edit and verify", channel: "task" });
+  assert.equal(auditMainCalls, 3);
+  assert.equal(auditChildCalls, 2);
+  await auditFx.harness.reapAllShellSessions();
+
+  // P2 #17: continueSession tightens background mortalityAt with hardTimeoutMs.
+  const pm = createProcessManager({ defaultTerminateGraceMs: 80 });
+  try {
+    const started = await pm.startSession({
+      identityId: "id_1", surfaceId: "sf_1", branchId: "br_1", executionGeneration: 1,
+      command: "sleep 10", cwd: deadlineFx.root, yieldMs: 0,
+    });
+    assert.equal(started.status, "running");
+    const cont = await pm.continueSession({
+      sessionId: started.sessionId, identityId: "id_1", surfaceId: "sf_1", branchId: "br_1",
+      executionGeneration: 1, yieldMs: 20, hardTimeoutMs: 120,
+    });
+    assert.equal(cont.status, "running");
+    await new Promise(resolve => setTimeout(resolve, 300));
+    const state = pm.getSessionState(started.sessionId);
+    assert.ok(state === "terminated" || state === "exited_uncollected", `expected terminated after tightened hardTimeoutMs, got ${state}`);
+  } finally {
+    await pm.reapAll(80);
+  }
 });
