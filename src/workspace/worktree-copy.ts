@@ -1,7 +1,7 @@
 import { isUtf8 } from "node:buffer";
 import {
-  chmodSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync,
-  realpathSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync,
+  accessSync, chmodSync, constants, copyFileSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync,
+  readlinkSync, realpathSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
@@ -9,21 +9,128 @@ import { DEFAULT_READ_DENY } from "../config/config.ts";
 import { sha256Hex } from "../contracts/ids.ts";
 import type { IthacaStore } from "../contracts/interfaces.ts";
 import type {
-  BranchRecord, Capability, IdentityRecord, ProposalPatchDraft, WorkspaceOverlayMap, WorktreeManifest,
+  BranchRecord, Capability, IdentityRecord, ProposalPatchDraft, WorkspaceMode, WorkspaceOverlayMap, WorktreeManifest,
 } from "../contracts/types.ts";
 import { allowsPath, WORKSPACE_WRITE_DENY } from "../policy/capabilities.ts";
 import { createWorkspaceView, diffPreview } from "./overlay-fs.ts";
 
-function inside(root: string, path: string) {
+export interface AllocateWorktreeOptions {
+  worktreeBaseDir?: string;
+  ithacaHome?: string;
+  env?: NodeJS.ProcessEnv;
+}
+
+export type RemovableWorktreeBranch = Pick<BranchRecord, "id" | "workspaceRef"> & {
+  workspaceMode: WorkspaceMode | "git_worktree";
+};
+
+export function inside(root: string, path: string): boolean {
   const rel = relative(root, path);
   return !isAbsolute(rel) && rel !== ".." && !rel.startsWith(".." + sep);
 }
 
-export function allocateWorktree(workspaceRoot: string, branchId: string) {
+function unescapeMountPath(raw: string): string {
+  return raw.replace(/\\([0-7]{3})/g, (_, octal: string) => String.fromCharCode(parseInt(octal, 8)));
+}
+
+export function getMountFsType(targetPath: string, mountsContent?: string): string | null {
+  let content = mountsContent;
+  if (content === undefined) {
+    if (process.platform !== "linux") return null;
+    try {
+      content = readFileSync("/proc/mounts", "utf8");
+    } catch {
+      return null;
+    }
+  }
+  const normalizedTarget = resolve(targetPath);
+  let bestMountLen = -1;
+  let bestFsType: string | null = null;
+  for (const line of content.split("\n")) {
+    if (!line.trim()) continue;
+    const fields = line.split(/\s+/);
+    const mountRaw = fields[1];
+    const fsType = fields[2];
+    if (!mountRaw || !fsType) continue;
+    const mountPoint = unescapeMountPath(mountRaw);
+    const matches = mountPoint === "/"
+      ? normalizedTarget.startsWith("/")
+      : normalizedTarget === mountPoint || normalizedTarget.startsWith(mountPoint + "/");
+    if (matches && mountPoint.length > bestMountLen) {
+      bestMountLen = mountPoint.length;
+      bestFsType = fsType;
+    }
+  }
+  return bestFsType;
+}
+
+function isWritableDir(dir: string): boolean {
+  try {
+    const stat = statSync(dir);
+    if (!stat.isDirectory()) return false;
+    accessSync(dir, constants.W_OK | constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function selectWorktreeBaseDir(workspaceRoot: string, options?: AllocateWorktreeOptions): string {
   const root = realpathSync(workspaceRoot);
+  const env = options?.env ?? process.env;
+  const ithacaHomeRaw = options?.ithacaHome?.trim();
+  const explicitRaw = options?.worktreeBaseDir?.trim() || env.ITHACA_WORKTREE_DIR?.trim();
+
+  if (explicitRaw) {
+    mkdirSync(explicitRaw, { recursive: true });
+    const real = realpathSync(explicitRaw);
+    accessSync(real, constants.W_OK | constants.X_OK);
+    let insideIthacaWorktrees = false;
+    if (ithacaHomeRaw) {
+      try {
+        const ithacaWt = realpathSync(join(ithacaHomeRaw, "worktrees"));
+        insideIthacaWorktrees = inside(ithacaWt, real);
+      } catch {
+        insideIthacaWorktrees = false;
+      }
+    }
+    if (inside(root, real) && !insideIthacaWorktrees) {
+      throw new Error("Worktree base directory must be outside workspace");
+    }
+    return real;
+  }
+
+  if (ithacaHomeRaw) {
+    const candidate = join(ithacaHomeRaw, "worktrees");
+    mkdirSync(candidate, { recursive: true });
+    const real = realpathSync(candidate);
+    accessSync(real, constants.W_OK | constants.X_OK);
+    return real;
+  }
+
   const temp = realpathSync(tmpdir());
+  if (process.platform === "linux" && getMountFsType(temp) === "tmpfs") {
+    try {
+      const varTmp = realpathSync("/var/tmp");
+      if (isWritableDir(varTmp) && getMountFsType(varTmp) !== "tmpfs" && !inside(root, varTmp)) {
+        return varTmp;
+      }
+    } catch {
+      // Fall through to os.tmpdir().
+    }
+  }
+
   const parent = inside(root, temp) ? dirname(root) : temp;
   if (inside(root, parent)) throw new Error("No temporary directory outside workspace");
+  return parent;
+}
+
+export function allocateWorktree(
+  workspaceRoot: string,
+  branchId: string,
+  options?: AllocateWorktreeOptions,
+): string {
+  const parent = selectWorktreeBaseDir(workspaceRoot, options);
   return mkdtempSync(join(parent, `ithaca-wt-${branchId}-`));
 }
 
@@ -32,11 +139,43 @@ function permissionDenied(error: unknown) {
   return code === "EACCES" || code === "EPERM";
 }
 
-function prepareRemoval(dir: string, root: boolean) {
+function isFicloneFallbackError(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException).code;
+  return code === "ENOTSUP" || code === "EOPNOTSUPP" || code === "EXDEV" || code === "EINVAL" || code === "ENOSYS";
+}
+
+export function copyFileCow(src: string, dst: string, mode?: number): boolean {
+  try {
+    copyFileSync(src, dst, constants.COPYFILE_FICLONE | constants.COPYFILE_EXCL);
+  } catch (error) {
+    if (permissionDenied(error)) return false;
+    if (isFicloneFallbackError(error)) {
+      try {
+        copyFileSync(src, dst);
+      } catch (fallbackError) {
+        try {
+          unlinkSync(dst);
+        } catch {
+          // Ignore cleanup errors for partial destination files.
+        }
+        if (permissionDenied(fallbackError)) return false;
+        throw fallbackError;
+      }
+    } else {
+      throw error;
+    }
+  }
+  if (mode !== undefined) {
+    chmodSync(dst, mode);
+  }
+  return true;
+}
+
+function prepareRemoval(dir: string, root: boolean, inGit = false) {
   const stat = lstatSync(dir, { throwIfNoEntry: false });
   if (!stat?.isDirectory()) return;
   // Unlinking needs permissions on the directory only. Leave regular files
-  // alone since a build may have hard-linked them from an external cache.
+  // outside .git alone since a build may have hard-linked them from an external cache.
   if (stat.uid === process.getuid?.() && (stat.mode & 0o700) !== 0o700) {
     chmodSync(dir, stat.mode | 0o700);
   }
@@ -45,7 +184,16 @@ function prepareRemoval(dir: string, root: boolean) {
     if (lstatSync(modules, { throwIfNoEntry: false })?.isSymbolicLink()) unlinkSync(modules);
   }
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
-    if (entry.isDirectory()) prepareRemoval(join(dir, entry.name), false);
+    const child = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      prepareRemoval(child, false, inGit || entry.name === ".git");
+    } else if (inGit && entry.isFile()) {
+      // Isolated worktree .git objects/packfiles (0o444) are owned by this worktree only.
+      const fileStat = lstatSync(child, { throwIfNoEntry: false });
+      if (fileStat?.isFile() && fileStat.uid === process.getuid?.() && (fileStat.mode & 0o200) === 0) {
+        chmodSync(child, fileStat.mode | 0o200);
+      }
+    }
   }
 }
 
@@ -63,9 +211,13 @@ export function removeWorktreeDirectory(dir: string, branchId: string) {
   }
 }
 
-export function removeWorktree(branch: BranchRecord, store: IthacaStore) {
+export function removeWorktree(branch: RemovableWorktreeBranch, store: IthacaStore) {
   const dir = branch.workspaceRef;
-  if (branch.workspaceMode === "worktree_copy" && dir && removeWorktreeDirectory(dir, branch.id)) {
+  if (
+    (branch.workspaceMode === "worktree_copy" || branch.workspaceMode === "git_worktree") &&
+    dir &&
+    removeWorktreeDirectory(dir, branch.id)
+  ) {
     store.clearWorktree(branch.id);
   }
 }
@@ -141,6 +293,7 @@ interface WorktreeOptions {
   workspaceRoot: string;
   capabilities: Capability[];
   deny: string[];
+  deliverPaths?: string[];
 }
 
 export function materializeWorktree(options: WorktreeOptions & {
@@ -175,20 +328,34 @@ export function materializeWorktree(options: WorktreeOptions & {
       links.push(entry);
       continue;
     }
-    const bytes = readCopyFile(path);
-    if (!bytes) continue;
-    const mode = statSync(path).mode & 0o777;
+    let mode: number;
+    try {
+      mode = statSync(path).mode & 0o777;
+    } catch (error) {
+      if (permissionDenied(error)) continue;
+      throw error;
+    }
+    const inherited = Object.hasOwn(overlay, rel) ? overlay[rel] : undefined;
+    if (inherited?.deleted || inherited?.stagedArtifactId) {
+      if (!parentManifest) {
+        const bytes = readCopyFile(path);
+        if (!bytes) continue;
+        if (mode & 0o111) executable.add(rel);
+        hashes[rel] = sha256Hex(bytes);
+        if (!textFile(bytes)) binary.add(rel);
+      }
+      continue;
+    }
+    const dest = join(dir, rel);
+    mkdirSync(dirname(dest), { recursive: true });
+    if (!copyFileCow(path, dest, mode)) continue;
     if (!parentManifest) {
+      const bytes = readCopyFile(dest);
+      if (!bytes) continue;
       if (mode & 0o111) executable.add(rel);
       hashes[rel] = sha256Hex(bytes);
       if (!textFile(bytes)) binary.add(rel);
     }
-    const inherited = Object.hasOwn(overlay, rel) ? overlay[rel] : undefined;
-    if (inherited?.deleted || inherited?.stagedArtifactId) continue;
-    const dest = join(dir, rel);
-    mkdirSync(dirname(dest), { recursive: true });
-    writeFileSync(dest, bytes, { flag: "wx" });
-    chmodSync(dest, mode);
   }
 
   for (const [rel, entry] of Object.entries(overlay)) {
@@ -230,16 +397,76 @@ export function materializeWorktree(options: WorktreeOptions & {
   };
 }
 
-export function harvestWorktree(options: WorktreeOptions, manifest: WorktreeManifest): ProposalPatchDraft[] {
+function matchesGlobPattern(value: string, pattern: string): boolean {
+  const candidates = pattern.startsWith("**/") ? [pattern, pattern.slice(3)] : [pattern];
+  return candidates.some((candidate) => {
+    const parts = candidate.split("*");
+    const first = parts.shift()!;
+    const last = parts.pop() ?? "";
+    if (!value.startsWith(first) || !value.endsWith(last)) return false;
+    let offset = first.length;
+    for (const part of parts) {
+      const next = value.indexOf(part, offset);
+      if (next < 0) return false;
+      offset = next + part.length;
+    }
+    return offset <= value.length - last.length;
+  });
+}
+
+function normalizeRelativeDeliverPattern(pattern: string): string | undefined {
+  const cleaned = pattern.replace(/^(?:\.\/)+/, "");
+  if (!cleaned || cleaned.includes("\0") || cleaned.includes("\\") || cleaned.startsWith("/")) return undefined;
+  const parts: string[] = [];
+  for (const part of cleaned.split("/")) {
+    if (!part || part === ".") continue;
+    if (part === "..") {
+      if (!parts.pop()) return undefined;
+    } else {
+      parts.push(part);
+    }
+  }
+  return parts.join("/") || ".";
+}
+
+export function matchesDeliverPaths(rel: string, deliverPaths: string[], writeDeny: string[]): boolean {
+  if (!allowsPath(rel, ["."], writeDeny)) return false;
+  for (const raw of deliverPaths) {
+    const pattern = normalizeRelativeDeliverPattern(raw);
+    if (!pattern) continue;
+    if (!pattern.includes("*")) {
+      if (allowsPath(rel, [pattern], writeDeny)) return true;
+      continue;
+    }
+    if (pattern.endsWith("/**") && pattern.length > 3) {
+      const prefix = pattern.slice(0, -3);
+      if (rel === prefix || rel.startsWith(prefix + "/")) return true;
+    }
+    if (matchesGlobPattern(rel, pattern)) return true;
+  }
+  return false;
+}
+
+export function harvestWorktree(
+  options: WorktreeOptions,
+  manifest: WorktreeManifest & { deliverPaths?: string[] },
+): ProposalPatchDraft[] {
   const { branch, store, capabilities, deny, workspaceRoot } = options;
   const dir = branch.workspaceRef!;
   if (realpathSync(dir) !== dir || manifest.workspaceKey !== resolve(workspaceRoot)) {
     throw new Error("Worktree project or directory changed");
   }
+  const effectiveDeliverPaths = options.deliverPaths !== undefined ? options.deliverPaths : manifest.deliverPaths;
+  if (Array.isArray(effectiveDeliverPaths) && effectiveDeliverPaths.length === 0) {
+    return [];
+  }
   const roots = capabilities.flatMap(cap => cap.kind === "fs.write" ? cap.roots : []);
   const binary = new Set(manifest.binary);
   const executable = new Set(manifest.executable);
-  const writable = (rel: string) => !excluded(rel) && allowsPath(rel, roots, deny);
+  const writable = (rel: string) =>
+    !excluded(rel) &&
+    allowsPath(rel, roots, deny) &&
+    (effectiveDeliverPaths === undefined || matchesDeliverPaths(rel, effectiveDeliverPaths, deny));
   const remaining = new Map(Object.entries(manifest.hashes));
   const target = createWorkspaceView({ mode: "direct", rootDir: workspaceRoot });
   const patches: ProposalPatchDraft[] = [];
