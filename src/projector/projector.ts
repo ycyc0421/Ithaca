@@ -89,7 +89,7 @@ function renderEvent(event: EventRecord, eligibleIds: Set<string>): UserMessage 
       context.injectedCardIds = context.injectedCardIds.filter(id => eligibleIds.has(id));
       context.injectedCardSnippets = context.injectedCardSnippets.filter(card => eligibleIds.has(card.cardId));
       const directive = workMode === "read_only"
-        ? "Read-only verification branch. Check the request against current workspace files and report findings."
+        ? "Read-only verification branch. Check the request against current workspace files and run non-destructive checks/tests without modifying project files, then report concrete findings."
         : workMode === "direct"
           ? "Direct work branch. Changes apply in place. Report changes and verification."
           : workMode === "isolated"

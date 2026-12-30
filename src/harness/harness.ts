@@ -676,9 +676,10 @@ export class DefaultIthacaHarness implements IthacaHarness {
       opts.requestedCapabilities,
       { role, workspaceMode, revokedScopes: identity.revokedScopes },
     );
-    // A shell on the live project could bypass removal of fs.write.
+    // Strip structured write/commit/fork capabilities on read-only verification branches,
+    // while keeping bash in shell-capable modes (worktree_copy and foreground-serialized direct) to run tests/compilers.
     const attenuated = isolateWorkspace ? [] : opts.readOnly
-      ? grants.filter(cap => cap.kind === "fs.read" || (cap.kind === "exec.bash" && workspaceMode === "worktree_copy"))
+      ? grants.filter(cap => cap.kind === "fs.read" || (cap.kind === "exec.bash" && workspaceMode !== "virtual_overlay"))
       : grants;
     const coherence = this.policy.validateWorkspaceCapabilityCoherence(attenuated, workspaceMode);
     if (!coherence.ok) throw new PolicyDeniedError(coherence.reason);
@@ -1365,7 +1366,7 @@ export class DefaultIthacaHarness implements IthacaHarness {
         this.lastPrefixDigest.get(branch.parentBranchId) === projected.prefixDigest;
       if (!housekeeping) this.lastPrefixDigest.set(branch.id, projected.prefixDigest);
       message = (await this.model.complete({
-        ...input, sessionId: borrow ? branch.parentBranchId! : branch.id,
+        ...input, role, sessionId: borrow ? branch.parentBranchId! : branch.id,
         disableContinuation: housekeeping || borrow,
         ...(reasoningEffort ? { reasoningEffort } : {}),
       })).message;

@@ -773,7 +773,7 @@ test("nested verification reads its parent's live copy, with current taint and n
   assert.ok(!existsSync(join(parent.workspaceRef!, "cache")));
 });
 
-test("direct read-only forks cannot run a shell or mutate the live project", async () => {
+test("direct read-only forks serialize in foreground and strip write/edit/fork while keeping bash for checks", async () => {
   const { harness, model, main, store, identityId } = fixture({ workMode: "direct" });
   model.enqueueForRole("main", assistantToolCalls([{
     name: "fork", arguments: { goal: "inspect", readOnly: true, mode: "background" },
@@ -781,7 +781,7 @@ test("direct read-only forks cannot run a shell or mutate the live project", asy
   model.enqueueForRole("work", assistantText("direct review"));
   await harness.submitUserMessage({ surfaceId: main.surfaceId, text: "Verify" });
   const worker = model.capturedCalls.find(call => call.branch.role === "work")!;
-  assert.deepEqual(worker.projected.context.tools?.map(tool => tool.name), ["read", "ls", "find", "grep"]);
+  assert.deepEqual(worker.projected.context.tools?.map(tool => tool.name), ["read", "bash"]);
   assert.match(JSON.stringify(model.capturedCalls.at(-1)!.projected.context.messages), /direct review/);
   assert.deepEqual(store.listProposals(identityId), []);
 });

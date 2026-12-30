@@ -699,6 +699,7 @@ export type ModelStreamEvent =
   | { type: "toolcall_start"; name?: string };
 
 export interface ModelCallInput {
+  role?: BranchRole;
   sessionId?: string;
   disableContinuation?: boolean;
   branch: BranchRecord;
