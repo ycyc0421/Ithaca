@@ -2,18 +2,24 @@ import { isUtf8 } from "node:buffer";
 import { existsSync, realpathSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 import {
+  branchSecrecy,
+  canonicalAudienceId,
   compactionUntrustedTokens,
   eligibleCard,
+  eventForSurface,
+  hasRevokedCardPath,
+  matchesAudience,
+  matchesWorkspace,
   recentMemoryWindow,
   scanUncompactedUserConstraints,
+  sharesInbox,
   verifyAutoFactClaim,
   type RecallView,
 } from "../policy/index.ts";
-import { canonicalAudienceId, matchesAudience, matchesWorkspace, sharesInbox } from "../policy/audience.ts";
 import type { AssistantMessage, JsonObject, ToolCall } from "@earendil-works/pi-ai";
 import { newId, sha256Hex } from "../contracts/ids.ts";
 import type { ProposalJoinMode, WorkWorkspaceMode } from "../config/config.ts";
-import { allowsPath, intersectCapability } from "../policy/capabilities.ts";
+import { allowsPath, intersectCapability, isPathRevoked } from "../policy/capabilities.ts";
 import {
   BudgetExceededError,
   IthacaError,
@@ -328,7 +334,7 @@ export class DefaultIthacaHarness implements IthacaHarness {
       }
     }
 
-    const defaultSecrecy = branch.taint.length ? branch.taint : branch.secrecyCeiling;
+    const defaultSecrecy = branchSecrecy(branch);
     const items: ProposalItem[] = [];
     if (lastAssistant && lastAssistantText) {
       const artifactRef = lastAssistantText.length > 160
@@ -502,7 +508,7 @@ export class DefaultIthacaHarness implements IthacaHarness {
       artifactStore: this.store,
       identityId: branch.identityId,
       branchId: branch.id,
-      secrecy: branch.taint.length ? branch.taint : branch.secrecyCeiling,
+      secrecy: branchSecrecy(branch),
     });
   }
 
@@ -814,7 +820,7 @@ export class DefaultIthacaHarness implements IthacaHarness {
       policyVersion: identity.policyVersion,
       summary: input.summary,
       items: input.items,
-      secrecy: branch.taint.length ? branch.taint : branch.secrecyCeiling,
+      secrecy: branchSecrecy(branch),
     });
     const autoJoin = this.proposalJoinMode === "auto_clean" && branch.role === "work" &&
       branch.lifecycleStatus === "active" && branch.runStatus !== "interrupted";
@@ -1068,10 +1074,15 @@ export class DefaultIthacaHarness implements IthacaHarness {
     const allowed = (secrecy: ScopeTag[]) =>
       this.policy.canInspect(secrecy, surface.allowedScopes, identity.revokedScopes);
     const sameDeskOrPrivate = (id: string) => sharesInbox(surface, this.requireSurface(id));
+    const revokedPath = (path: string | null) => isPathRevoked(path, identity.revokedScopes);
+    const visibleCard = (card: MemoryCardRecord) => card.identityId === identity.id && card.status !== "revoked" &&
+      matchesAudience(card.audienceId, surface) && matchesWorkspace(card, surface.workspaceRoot ?? undefined) &&
+      allowed(card.secrecy) && !hasRevokedCardPath(card, identity.revokedScopes);
 
     const artifact = this.store.getArtifact(ref);
     if (artifact && artifact.identityId === this.identityId) {
-      if (!sameDeskOrPrivate(this.requireBranch(artifact.branchId).surfaceId) || !allowed(artifact.secrecy)) {
+      if (!sameDeskOrPrivate(this.requireBranch(artifact.branchId).surfaceId) || !allowed(artifact.secrecy) ||
+          revokedPath(artifact.path)) {
         return { allowed: false, kind: "artifact", reason: "Policy denied" };
       }
       const bytes = this.store.readArtifactBytes(ref);
@@ -1089,16 +1100,29 @@ export class DefaultIthacaHarness implements IthacaHarness {
 
     const event = this.store.getEvent(ref);
     if (event && event.identityId === this.identityId) {
-      if (!sameDeskOrPrivate(event.surfaceId) || !allowed(event.secrecy)) {
+      if (!sameDeskOrPrivate(event.surfaceId) || !allowed(event.secrecy) ||
+          event.artifactRefs.some(id => revokedPath(this.store.getArtifact(id)?.path ?? null))) {
         return { allowed: false, kind: "event", reason: "Policy denied" };
       }
-      return { allowed: true, kind: "event", data: event };
+      if (event.kind === "fork_context" && !allowed(branchSecrecy(this.requireBranch(event.branchId)))) {
+        return { allowed: false, kind: "event", reason: "Policy denied" };
+      }
+      if (event.kind === "checkpoint") {
+        const payload = event.payload as CheckpointEventPayload;
+        const cardsVisible = payload.derivedFromCardIds.every(id => {
+          const card = this.store.getMemoryCard(id);
+          return card?.status === "active" && visibleCard(card);
+        });
+        if (payload.policyVersion !== identity.policyVersion || !allowed(payload.taintCeiling) || !cardsVisible) {
+          return { allowed: false, kind: "event", reason: "Policy denied" };
+        }
+      }
+      return { allowed: true, kind: "event", data: eventForSurface(surface, event) };
     }
 
     const card = this.store.getMemoryCard(ref);
     if (card && card.identityId === this.identityId) {
-      if (card.status === "revoked" || !matchesAudience(card.audienceId, surface) || !allowed(card.secrecy) ||
-          !matchesWorkspace(card, this.workspaceRoot ?? undefined)) {
+      if (!visibleCard(card)) {
         return { allowed: false, kind: "card", reason: "Policy denied" };
       }
       return { allowed: true, kind: "card", data: card };
@@ -1107,7 +1131,7 @@ export class DefaultIthacaHarness implements IthacaHarness {
     const proposal = this.store.getProposal(ref);
     if (proposal && proposal.identityId === this.identityId) {
       if (!sameDeskOrPrivate(proposal.surfaceId) || !allowed(proposal.secrecy) ||
-          proposal.items.some(item => !allowed(item.scopeTags))) {
+          proposal.items.some(item => !allowed(item.scopeTags) || revokedPath(item.patchDraft?.relativePath ?? null))) {
         return { allowed: false, kind: "proposal", reason: "Policy denied" };
       }
       return { allowed: true, kind: "proposal", data: proposal };
@@ -1115,7 +1139,7 @@ export class DefaultIthacaHarness implements IthacaHarness {
 
     const branch = this.store.getBranch(ref);
     if (branch && branch.identityId === this.identityId) {
-      if (!sameDeskOrPrivate(branch.surfaceId) || !allowed(branch.taint.length ? branch.taint : branch.secrecyCeiling)) {
+      if (!sameDeskOrPrivate(branch.surfaceId) || !allowed(branchSecrecy(branch)) || Object.keys(branch.overlay).some(revokedPath)) {
         return { allowed: false, kind: "branch", reason: "Policy denied" };
       }
       return { allowed: true, kind: "branch", data: branch };
@@ -1130,7 +1154,7 @@ export class DefaultIthacaHarness implements IthacaHarness {
     return {
       policy: this.policy, identityId: identity.id, surface, revokedScopes: identity.revokedScopes,
       clearance: surface.allowedScopes.filter(scope => branch.secrecyCeiling.includes(scope)),
-      workspaceKey: this.workspaceRoot ?? undefined, nowMs: Date.now(),
+      workspaceKey: surface.workspaceRoot ?? undefined, nowMs: Date.now(),
       unsandboxedExec: branch.role === "work" && branch.capabilities.some(cap => cap.kind === "exec.bash"),
     };
   }
@@ -1142,6 +1166,7 @@ export class DefaultIthacaHarness implements IthacaHarness {
     return this.store.listMemoryCards(this.identityId).filter(card => {
       if (!includeHistory) return eligibleCard(card, view);
       return matchesAudience(card.audienceId, surface) &&
+        !hasRevokedCardPath(card, view.revokedScopes) &&
         matchesWorkspace(card, view.workspaceKey) &&
         this.policy.canFlow(card.secrecy, view.clearance, view.revokedScopes);
     });
@@ -1884,7 +1909,7 @@ export class DefaultIthacaHarness implements IthacaHarness {
     const conclusion = parsed.conclusion.trim();
 
     const items: ProposalItem[] = [];
-    const defaultSecrecy = branch.taint.length ? branch.taint : branch.secrecyCeiling;
+    const defaultSecrecy = branchSecrecy(branch);
     const isFailedBranch = branch.lifecycleStatus === "cancelled" || branch.runStatus === "interrupted";
 
     if (isFailedBranch) {

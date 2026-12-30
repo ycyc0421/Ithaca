@@ -531,7 +531,8 @@ export class DefaultProjector implements Projector {
     const systemPrompt = staticPrompt(identity.systemPrompt, role);
     if (role === "main" && input.activeBackgroundBranches.length) {
       const work = input.activeBackgroundBranches
-        .filter(item => item.runStatus === "running" || item.runStatus === "suspended")
+        .filter(item => (item.runStatus === "running" || item.runStatus === "suspended") &&
+          canFlow(item.secrecy ?? branch.secrecyCeiling))
         .map(({ branchId, goal, runStatus }) => ({ branchId, goal, runStatus }));
       if (work.length) {
         messages.push(user(dataBlock("active_work", work) +

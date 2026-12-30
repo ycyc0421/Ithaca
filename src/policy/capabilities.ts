@@ -133,6 +133,12 @@ function matchesGlob(value: string, pattern: string): boolean {
   });
 }
 
+export function isPathRevoked(path: string | null, revokedScopes: string[]): boolean {
+  if (!path) return false;
+  const denied = revokedScopes.filter(scope => scope.startsWith("path:")).map(scope => scope.slice(5));
+  return denied.length > 0 && !allowsPath(path, [".", "/"], denied);
+}
+
 export function allowsPath(path: unknown, roots: string[], deny: string[]): boolean {
   const target = typeof path === "string" ? normalize(path) : undefined;
   if (!target) return false;

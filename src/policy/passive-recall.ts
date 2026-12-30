@@ -2,6 +2,7 @@ import { canonicalJson, estimateTokens } from "../contracts/ids.ts";
 import type { PolicyEngine } from "../contracts/interfaces.ts";
 import type { MemoryCardRecord, SurfaceRecord } from "../contracts/types.ts";
 import { matchesAudience, matchesWorkspace } from "./audience.ts";
+import { isPathRevoked } from "./capabilities.ts";
 
 const stop = new Set(("the you for this that and want new into from set use default how can please " +
   "帮我 这个 一下 一些 新的 这种 怎么 一个 给我 看看 需要 这里 今天 以后 想要 现在 模块 逻辑 什么 时候 一起 可以 我们 不是 还有 问题 默认").split(" "));
@@ -41,9 +42,14 @@ export interface RecallView {
   unsandboxedExec?: boolean;
 }
 
+export function hasRevokedCardPath(card: MemoryCardRecord, revokedScopes: string[]) {
+  return Object.keys(card.validUnder).some(path => isPathRevoked(path, revokedScopes));
+}
+
 export function isCardIfcAllowed(card: MemoryCardRecord, view: RecallView): boolean {
   return card.identityId === view.identityId &&
     matchesAudience(card.audienceId, view.surface) &&
+    !hasRevokedCardPath(card, view.revokedScopes) &&
     view.policy.canFlow(card.secrecy, view.clearance, view.revokedScopes) &&
     !(view.unsandboxedExec && (card.scope === "personal" || card.audienceId === "private" ||
       [card.audienceId, ...card.secrecy, ...card.tags].some(tag => /^(audience:private|audience:dm:|private:)/.test(tag))));

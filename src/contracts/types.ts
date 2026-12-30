@@ -643,6 +643,7 @@ export interface BranchProjectionInput {
   /** Running/suspended background work branches on the same surface (for compact <active_work> status) */
   activeBackgroundBranches: Array<{
     branchId: string;
+    secrecy?: ScopeTag[];
     goal: string | null;
     runStatus: BranchRunStatus;
     startedAt: number;

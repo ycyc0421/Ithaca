@@ -1,9 +1,11 @@
-import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { isAbsolute, join, resolve } from "node:path";
 import { DatabaseSync, type SQLOutputValue, type StatementSync } from "node:sqlite";
 import { threadId } from "node:worker_threads";
 import { forbiddenMemoryDomain, sharesAutoFactTopic } from "../policy/auto-memory.ts";
-import { canonicalAudienceId, isPrivateAudience } from "../policy/audience.ts";
+import {
+  branchSecrecy, canonicalAudienceId, eventForSurface, isPrivateAudience, revocationForSurface,
+} from "../policy/audience.ts";
 import { createWorkspaceView, removeResolvedPatches } from "../workspace/index.ts";
 import { canonicalJson, estimateTokens, newId, requestFingerprint, sha256Hex } from "../contracts/ids.ts";
 import {
@@ -239,11 +241,7 @@ export class SqliteIthacaStore implements IthacaStore {
           for (const [name, definition] of Object.entries(additions)) {
             if (!columns.some(column => column.name === name)) {
               this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${definition}`);
-              if (name === "workspace_root") {
-                this.db.exec(`UPDATE surfaces SET workspace_root = (
-                  SELECT workspace_ref FROM branches WHERE id = surfaces.foreground_branch_id
-                )`);
-              }
+              if (name === "workspace_root") this.backfillWorkspaceRoots();
             }
           }
         }
@@ -265,6 +263,27 @@ export class SqliteIthacaStore implements IthacaStore {
   close() {
     this.db.close();
     localOwners.delete(this.owner);
+  }
+
+  private backfillWorkspaceRoots() {
+    this.db.exec(`UPDATE surfaces SET workspace_root = (
+      SELECT workspace_ref FROM branches WHERE id = surfaces.foreground_branch_id
+    )`);
+    const roots = this.db.prepare("SELECT DISTINCT workspace_root FROM surfaces WHERE workspace_root IS NOT NULL").all();
+    for (const { workspace_root: root } of roots) {
+      if (typeof root !== "string" || !isAbsolute(root)) continue;
+      let canonical: string;
+      try {
+        canonical = realpathSync(root);
+      } catch {
+        // Keep the original binding if a legacy workspace is offline.
+        continue;
+      }
+      if (canonical === root) continue;
+      this.run("UPDATE surfaces SET workspace_root = ? WHERE workspace_root = ?", canonical, root);
+      this.run("UPDATE branches SET workspace_ref = ? WHERE workspace_ref = ?", canonical, root);
+      this.run("UPDATE memory_cards SET workspace_key = ? WHERE workspace_key = ?", canonical, root);
+    }
   }
 
   private withImmediateTx<T>(fn: () => T): T {
@@ -469,7 +488,7 @@ export class SqliteIthacaStore implements IthacaStore {
           branchId: branch.id,
           surfaceId: surface.id,
           kind: "revocation",
-          payload: { revokedScopes: union(scopes), policyVersion: identity.policyVersion, reason },
+          payload: revocationForSurface(surface, { revokedScopes: union(scopes), policyVersion: identity.policyVersion, reason }),
           secrecy: [],
           audience: surface.allowedScopes,
           evidenceKind: "execution_receipt",
@@ -1179,7 +1198,7 @@ export class SqliteIthacaStore implements IthacaStore {
         const source = event.branchId === old.id ? old : this.branchFor(identityId, event.branchId);
         const origPayload = event.kind === "carry" ? (event.payload as CarryEventPayload) : null;
         const payload: CarryEventPayload = {
-          text: eventText(event.payload),
+          text: eventText(eventForSurface(surface, event).payload),
           ...("appliedPatchPaths" in event.payload ? { appliedPatchPaths: event.payload.appliedPatchPaths } : {}),
           originalKind: origPayload ? origPayload.originalKind : event.kind,
           originalBranchId: origPayload ? origPayload.originalBranchId : event.branchId,
@@ -2149,7 +2168,8 @@ export class SqliteIthacaStore implements IthacaStore {
       const branch = this.require("branches", branchId);
       const identity = this.require("identities", branch.identityId);
       const surface = assertOwner(identity.id, this.require("surfaces", branch.surfaceId));
-      const ancestryEvents = branch.headEventId ? this.getAncestry(branch.headEventId) : [];
+      const ancestryEvents = branch.headEventId
+        ? this.getAncestry(branch.headEventId).map(event => eventForSurface(surface, event)) : [];
       const allCards = this.listMemoryCards(identity.id);
       const cards = this.branchCards(branch, allCards.filter(card => card.status === "active" || card.status === "stale"));
       const active = new Set(cards.filter(card => card.status === "active").map(card => card.id));
@@ -2188,6 +2208,7 @@ export class SqliteIthacaStore implements IthacaStore {
         cards,
         activeBackgroundBranches: activeBackgroundBranches.map((work) => ({
           branchId: work.id,
+          secrecy: branchSecrecy(work),
           goal: work.goal,
           runStatus: work.runStatus,
           startedAt: work.createdAt,

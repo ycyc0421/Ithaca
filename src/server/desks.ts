@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { realpathSync, statSync } from "node:fs";
+import { isAbsolute } from "node:path";
 import {
   expandTilde, loadIthacaConfig, resolveIthacaPaths, type LoadedIthacaConfig,
 } from "../config/index.ts";
@@ -8,7 +9,10 @@ import {
 } from "../contracts/interfaces.ts";
 import type { BranchRecord, JoinRequest, ModelRef, ProposalRecord, SurfaceRecord } from "../contracts/types.ts";
 import { createHarness, type DefaultIthacaHarness, type HarnessEvent, type HarnessHooks } from "../harness/index.ts";
-import { canonicalAudienceId, createPolicyEngine, sharesInbox } from "../policy/index.ts";
+import {
+  branchSecrecy, canonicalAudienceId, createPolicyEngine, hasRevokedCardPath, matchesAudience, sharesInbox,
+} from "../policy/index.ts";
+import { isPathRevoked } from "../policy/capabilities.ts";
 import { createProjector } from "../projector/index.ts";
 import { createToolRegistry } from "../tools/index.ts";
 import {
@@ -34,11 +38,13 @@ interface NewDesk {
 }
 
 type DeskEvent = HarnessEvent | { type: "desk_updated" };
-type Listener = (event: DeskEvent & { surfaceId: string } | { type: string; originDeskId: string }) => void;
+type Listener = (event: DeskEvent & { surfaceId: string } | { type: string; originDeskId: string; autoJoin?: boolean }) => void;
 
 export function directory(path: string) {
+  const expanded = expandTilde(path);
+  if (!isAbsolute(expanded)) throw new IthacaError("INVALID_PATH", "Choose an absolute directory path");
   try {
-    const root = realpathSync(expandTilde(path));
+    const root = realpathSync(expanded);
     if (statSync(root).isDirectory()) return root;
   } catch {
     // Directory lookup can fail for missing or inaccessible paths.
@@ -99,7 +105,11 @@ export class DeskService {
     const { global } = this.options;
     if (!root) return global;
     const paths = resolveIthacaPaths({ homeOverride: global.paths.homeDir, workspaceRoot: root });
-    return loadIthacaConfig({ paths });
+    try {
+      return loadIthacaConfig({ paths });
+    } catch {
+      throw new IthacaError("INVALID_REQUEST", "Cannot load workspace .ithaca/config.json");
+    }
   }
 
   harness(surface: SurfaceRecord): DefaultIthacaHarness {
@@ -140,15 +150,25 @@ export class DeskService {
       const proposal = this.store.getProposal(event.proposalId);
       if (!proposal || proposal.surfaceId !== origin.id || !this.visibleProposal(origin, proposal)) return;
     }
-    const branch = "branchId" in event ? this.store.getBranch(event.branchId) : null;
-    if (branch && (branch.surfaceId !== origin.id || !this.canFlow(origin, branch.taint))) return;
+    if ("branchId" in event) {
+      const branch = this.store.getBranch(event.branchId);
+      if (!branch || branch.surfaceId !== origin.id || !this.canFlow(origin, branchSecrecy(branch))) return;
+    }
+    const card = event.type === "memory_updated" ? this.store.getMemoryCard(event.cardId) : null;
+    if (event.type === "memory_updated") {
+      const { revokedScopes } = this.store.getIdentity(this.identityId)!;
+      if (!card || card.identityId !== this.identityId || !matchesAudience(card.audienceId, origin) ||
+          !this.policy.canFlow(card.secrecy, origin.allowedScopes, revokedScopes) || hasRevokedCardPath(card, revokedScopes)) return;
+    }
     if (!this.canFlow(origin, origin.allowedScopes)) return;
     const notifyInbox = event.type.startsWith("proposal_") || event.type === "receipt_applied" ||
       event.type === "memory_updated" || event.type === "desk_updated";
     for (const [listener, target] of this.listeners) {
       if (target.id === origin.id) listener({ ...event, surfaceId: origin.id });
-      else if (notifyInbox && sharesInbox(target, origin) && this.canFlow(target, origin.allowedScopes)) {
-        listener({ type: event.type, originDeskId: origin.id });
+      else if (notifyInbox && sharesInbox(target, origin) && this.canFlow(target, origin.allowedScopes) &&
+          (!card || this.canFlow(target, card.secrecy))) {
+        listener({ type: event.type, originDeskId: origin.id,
+          ...(event.type === "proposal_created" && { autoJoin: event.autoJoin }) });
       }
     }
   }
@@ -170,9 +190,11 @@ export class DeskService {
   create(input: NewDesk) {
     const workspaceRoot = input.workspaceRoot == null ? null : directory(input.workspaceRoot);
     const audienceKind = input.audienceKind ?? "private";
+    const config = this.config(workspaceRoot);
     if (workspaceRoot && input.reuseExistingForWorkspace !== false) {
       const existing = this.store.listSurfaces(this.identityId).find(
-        surface => surface.audienceKind === audienceKind && surface.workspaceRoot === workspaceRoot,
+        surface => surface.audienceKind === audienceKind && surface.workspaceRoot === workspaceRoot &&
+          (input.surfaceId ? surface.id === input.surfaceId : audienceKind !== "group"),
       );
       if (existing) return this.summary(existing);
     }
@@ -183,7 +205,6 @@ export class DeskService {
       throw new IthacaError("INVALID_DESK", "Desk ID must match its audience");
     }
     if (this.store.getSurface(id)) throw new RequestConflictError("Desk ID already exists");
-    const config = this.config(workspaceRoot);
     const { surface } = this.store.createSurface({
       id, title: input.title, workspaceRoot, audienceKind, identityId: this.identityId,
       allowedScopes: ["public", canonicalAudienceId({ id, audienceKind })], capabilities: config.defaultCapabilities,
@@ -202,7 +223,7 @@ export class DeskService {
     const harness = this.harnesses.get(surface.id);
     return this.store.listBranches(this.identityId, { surfaceId: surface.id, lifecycleStatus: "active", role: "work" })
       .filter(branch => (branch.runStatus !== "idle" || harness?.isDistilling(branch.id)) &&
-        this.canFlow(surface, branch.taint));
+        this.canFlow(surface, branchSecrecy(branch)));
   }
 
   private summary(surface: SurfaceRecord): DeskSummary {
@@ -221,7 +242,10 @@ export class DeskService {
   }
 
   private visibleProposal(surface: SurfaceRecord, proposal: ProposalRecord) {
-    return this.canFlow(surface, this.policy.unionScopes(proposal.secrecy, ...proposal.items.map(item => item.scopeTags)));
+    const { revokedScopes } = this.store.getIdentity(this.identityId)!;
+    const scopes = this.policy.unionScopes(proposal.secrecy, ...proposal.items.map(item => item.scopeTags));
+    return this.policy.canFlow(scopes, surface.allowedScopes, revokedScopes) &&
+      !proposal.items.some(item => item.patchDraft && isPathRevoked(item.patchDraft.relativePath, revokedScopes));
   }
 
   proposals(surface: SurfaceRecord, all = false): DeskProposal[] {
@@ -251,10 +275,13 @@ export class DeskService {
     const memoryCards = harness.visibleMemoryCards(surface.id);
     const { softLimitTokens, hardReserveTokens } = harness.effectiveIdentity(this.store.getIdentity(this.identityId)!).config.compaction;
     const activeToolLabel = this.store.listOpenToolInvocations(branch.id)[0]?.toolName ?? null;
-    const workJobs: WorkJobSummary[] = this.work(surface).map(job => ({
-      branchId: job.id, goal: job.goal, runStatus: job.runStatus, startedAt: job.createdAt,
-      isDistilling: harness.isDistilling(job.id), activeToolLabel: this.store.listOpenToolInvocations(job.id)[0]?.toolName ?? null,
-    }));
+    const workJobs: WorkJobSummary[] = this.work(surface).map(job => {
+      const isDistilling = harness.isDistilling(job.id);
+      return {
+        branchId: job.id, goal: job.goal, runStatus: isDistilling ? "distilling" : job.runStatus, startedAt: job.createdAt,
+        isDistilling, activeToolLabel: this.store.listOpenToolInvocations(job.id)[0]?.toolName ?? null,
+      };
+    });
     return {
       desk: this.summary(surface), timeline: timeline(harness, surface, branch, projected, memoryCards),
       activeToolLabel, workJobs, openProposals: this.proposals(surface), memoryCards,
@@ -272,7 +299,8 @@ export class DeskService {
 
   submit(surface: SurfaceRecord, text: string, clientMessageId: string) {
     const prior = this.store.eventByKey(this.identityId, clientMessageId);
-    if (prior?.kind === "user" && sharesInbox(surface, this.surface(prior.surfaceId))) return prior.surfaceId;
+    if (prior?.kind === "user" && sharesInbox(surface, this.surface(prior.surfaceId)) &&
+        this.canFlow(surface, prior.secrecy)) return prior.surfaceId;
     if (surface.workspaceRoot && directory(surface.workspaceRoot) !== surface.workspaceRoot) {
       throw new RequestConflictError("Workspace path has changed");
     }
@@ -286,19 +314,21 @@ export class DeskService {
     return surface.id;
   }
 
-  private worker(branchId: string): BranchRecord {
+  private activeBranch(branchId: string): BranchRecord {
     const branch = this.store.getBranch(branchId);
     if (branch?.identityId !== this.identityId) throw new IthacaError("NOT_FOUND", "Branch not found");
-    if (branch.role !== "work" || branch.lifecycleStatus !== "active") {
-      throw new RequestConflictError("Expected an active work branch");
-    }
+    if (branch.lifecycleStatus !== "active") throw new RequestConflictError("Expected an active branch");
     return branch;
   }
 
   steer(branchId: string, deskId: string, text: string) {
-    const branch = this.worker(branchId);
+    const branch = this.activeBranch(branchId);
     const source = this.surface(deskId);
     const target = this.surface(branch.surfaceId);
+    const foreground = branch.role === "main" && target.foregroundBranchId === branch.id;
+    if ((!foreground && branch.role !== "work") || (branch.runStatus !== "running" && branch.runStatus !== "suspended")) {
+      throw new RequestConflictError("Expected running or suspended work or foreground branch");
+    }
     if (!sharesInbox(source, target) || !this.canFlow(target, source.allowedScopes)) {
       throw new PolicyDeniedError("Cannot steer work across audiences");
     }
@@ -310,7 +340,9 @@ export class DeskService {
   }
 
   cancel(branchId: string, reason = "Cancelled by user") {
-    const surface = this.surface(this.worker(branchId).surfaceId);
+    const branch = this.activeBranch(branchId);
+    if (branch.role !== "work") throw new RequestConflictError("Expected a work branch");
+    const surface = this.surface(branch.surfaceId);
     this.harness(surface).cancel(branchId, reason);
     this.publish(surface, { type: "desk_updated" });
     return { cancelled: true, statusNote: reason };

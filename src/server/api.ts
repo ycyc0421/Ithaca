@@ -1,4 +1,4 @@
-import { readdirSync, statSync } from "node:fs";
+import { readdirSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import type { IncomingMessage } from "node:http";
@@ -66,7 +66,12 @@ function selections(value: unknown): JoinSelectionItem[] {
 }
 
 function browse(path: string | null) {
-  const homePath = homedir();
+  let homePath = homedir();
+  try {
+    homePath = realpathSync(homePath);
+  } catch {
+    // An inaccessible home should not prevent browsing another directory.
+  }
   const currentPath = directory(path || homePath);
   const parent = dirname(currentPath);
   let children;

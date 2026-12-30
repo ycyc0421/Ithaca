@@ -82,10 +82,7 @@ export async function resolveModelSetup(
   }
 
   if (!defaultModel) {
-    if (flags.task || flags.taskFile) return null;
-    if (flags.daemon) {
-      return resolveModelSetup({ ...flags, demo: true }, loadedConfig, authStore);
-    }
+    if (flags.task || flags.taskFile || flags.daemon) return null;
     const fallbackRoot = mkdtempSync(join(tmpdir(), "ithaca-demo-"));
     process.once("exit", () => rmSync(fallbackRoot, { recursive: true, force: true }));
     return {

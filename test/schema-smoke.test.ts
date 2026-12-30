@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, realpathSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
@@ -48,6 +48,9 @@ describe("Step 0 contract & 11-table STRICT schema smoke", () => {
 
   it("upgrades a legacy surface from its branch once and preserves explicit null metadata", () => {
     const dir = mkdtempSync(join(tmpdir(), "ithaca-surface-"));
+    const alias = join(dir, "alias");
+    symlinkSync(dir, alias, "dir");
+    const canonical = realpathSync(dir);
     const paths = resolveIthacaPaths({ workspaceRoot: dir, env: { ITHACA_HOME: join(dir, "home") } });
     const config = loadIthacaConfig({ paths, env: {} });
     const file = join(dir, "v1.sqlite");
@@ -55,17 +58,24 @@ describe("Step 0 contract & 11-table STRICT schema smoke", () => {
     try {
       const { privateSurface, mainBranch } = store.bootstrapIdentity({
         name: config.name, systemPrompt: config.systemPrompt, defaultCapabilities: config.defaultCapabilities,
-        budgetLimit: config.budgetLimit, workspaceRoot: dir,
+        budgetLimit: config.budgetLimit, workspaceRoot: alias,
         config: { ...config.identityConfigBase, defaultModel: { provider: "test", modelId: "demo" } },
+      });
+      const card = store.createMemoryCard({
+        identityId: privateSurface.identityId, workspaceKey: alias, audienceId: "audience:private",
+        title: "Legacy", body: "Project", scope: "project", status: "active",
+        evidenceKind: "tool_observation", evidenceRefs: [], secrecy: ["audience:private"],
       });
       store.close();
       const db = new DatabaseSync(file);
       db.exec("ALTER TABLE surfaces DROP COLUMN title; ALTER TABLE surfaces DROP COLUMN workspace_root;");
       db.close();
       store = openSqliteStore(file);
-      assert.equal(store.getSurface(privateSurface.id)?.workspaceRoot, mainBranch.workspaceRef);
+      assert.equal(store.getSurface(privateSurface.id)?.workspaceRoot, canonical);
+      assert.equal(store.getBranch(mainBranch.id)?.workspaceRef, canonical);
+      assert.equal(store.getMemoryCard(card.id)?.workspaceKey, canonical);
       const renamed = store.updateSurfaceMeta(privateSurface.id, { title: "Recovered" });
-      assert.equal(renamed.workspaceRoot, dir);
+      assert.equal(renamed.workspaceRoot, canonical);
       store.updateSurfaceMeta(privateSurface.id, { workspaceRoot: null });
       store.close();
       store = openSqliteStore(file);

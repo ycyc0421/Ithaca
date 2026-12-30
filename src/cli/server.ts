@@ -4,13 +4,13 @@ import { realpathSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-import { expandTilde, resolveIthacaPaths } from "../config/index.ts";
+import { expandTilde, resolveIthacaPaths, type IthacaPaths } from "../config/index.ts";
 import { startDaemon } from "../server/daemon.ts";
 import { healthyDaemon, type DaemonInfo } from "../server/discovery.ts";
 import type { DeskSummary } from "../server/views.ts";
 
-async function attach(homeDir: string, port?: number, demo?: boolean) {
-  const current = await healthyDaemon(homeDir);
+async function attach({ homeDir, dbPath }: IthacaPaths, port?: number, demo?: boolean) {
+  const current = await healthyDaemon(homeDir, dbPath);
   if (current) return current;
   const args = [fileURLToPath(new URL("./main.ts", import.meta.url)), "serve", "--home", homeDir];
   if (port !== undefined) args.push("--port", String(port));
@@ -21,11 +21,11 @@ async function attach(homeDir: string, port?: number, demo?: boolean) {
   const deadline = Date.now() + 15000;
   do {
     await delay(100);
-    const info = await healthyDaemon(homeDir);
+    const info = await healthyDaemon(homeDir, dbPath);
     if (info) return info;
     if (child.exitCode !== null || child.signalCode !== null) break;
   } while (Date.now() < deadline);
-  throw new Error("Daemon failed to start. Run ithaca serve in the foreground to see the error.");
+  throw new Error("Daemon failed to start. Run ithaca serve in the foreground to see the error, or pass --demo to run offline.");
 }
 
 async function openBrowser(url: string, app: boolean) {
@@ -87,11 +87,11 @@ export async function runServerCommand(command: "web" | "serve", args: string[])
       app: { type: "boolean" }, "no-open": { type: "boolean" },
     },
   });
-  const homeDir = resolveIthacaPaths({ homeOverride: values.home, workspaceRoot: process.cwd() }).homeDir;
+  const paths = resolveIthacaPaths({ homeOverride: values.home, demo: values.demo });
   const port = values.port === undefined ? undefined : Number(values.port);
   if (port !== undefined && (!/^\d+$/.test(values.port!) || port > 65535)) throw new Error("Expected --port 0-65535");
   if (command === "serve") {
-    const daemon = await startDaemon({ homeDir, port, demo: values.demo });
+    const daemon = await startDaemon({ homeDir: paths.homeDir, port, demo: values.demo });
     console.log("Ithaca listening on " + daemon.url);
     const stop = () => {
       void daemon.close().catch(error => {
@@ -103,7 +103,7 @@ export async function runServerCommand(command: "web" | "serve", args: string[])
     process.once("SIGTERM", stop);
     return;
   }
-  const info = await attach(homeDir, port, values.demo);
+  const info = await attach(paths, port, values.demo);
   const url = await webUrl(info, values.desk, values.workspace);
   console.log(url);
   if (!values["no-open"]) await openBrowser(url, !!values.app);

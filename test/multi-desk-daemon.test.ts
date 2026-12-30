@@ -1,13 +1,18 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync,
+} from "node:fs";
 import { request } from "node:http";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { afterEach, test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
-import { assistantText, assistantToolCalls, ScriptedModelDriver, type MemoryCardRecord } from "../src/index.ts";
+import {
+  assistantText, assistantToolCalls, createToolRegistry, createWorkspaceView, openSqliteStore,
+  ScriptedModelDriver, type MemoryCardRecord,
+} from "../src/index.ts";
 import { startDaemon, type DaemonOptions } from "../src/server/daemon.ts";
 import { readDiscovery } from "../src/server/discovery.ts";
 import type { DeskSummary } from "../src/server/views.ts";
@@ -18,7 +23,7 @@ afterEach(async () => {
 });
 
 function sandbox() {
-  const dir = mkdtempSync(join(tmpdir(), "ithaca-desks-"));
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "ithaca-desks-")));
   cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
   const folders = ["home", "repoA", "repoB", "dist"].map(name => join(dir, name));
   for (const folder of folders) mkdirSync(folder);
@@ -59,7 +64,7 @@ interface Frame {
   seq: number;
   timestamp: number;
   deskId: string;
-  event: { type: string; originDeskId?: string; surfaceId?: string; delta?: string; isForeground?: boolean };
+  event: { type: string; originDeskId?: string; surfaceId?: string; delta?: string; isForeground?: boolean; autoJoin?: boolean };
 }
 
 async function subscribe(daemon: Daemon, deskId: string) {
@@ -109,6 +114,48 @@ function suspendRead() {
   } };
   return { hooks, resume: () => gate.resolve() };
 }
+
+test("a workspace reuses only the requested group and rejects relative roots and invalid config", async () => {
+  const { a, b, api, create } = await fixture();
+  const group = { audienceKind: "group", workspaceRoot: a };
+  const alpha = await create({ ...group, surfaceId: "group:alpha" });
+  const beta = await create({ ...group, surfaceId: "group:beta" });
+  assert.equal(alpha.id, "group:alpha");
+  assert.equal(beta.id, "group:beta");
+  assert.equal((await create({ ...group, surfaceId: beta.id })).id, beta.id);
+  assert.ok(![alpha.id, beta.id].includes((await create(group)).id));
+  const invalid = await api<{ error: { code: string } }>("/desks", { workspaceRoot: "." }, 400);
+  assert.equal(invalid.error.code, "INVALID_PATH");
+  const browse = await api<{ homePath: string }>("/fs/browse?path=" + encodeURIComponent(a));
+  assert.equal(browse.homePath, realpathSync(homedir()));
+  mkdirSync(join(b, ".ithaca"));
+  writeFileSync(join(b, ".ithaca/config.json"), "{");
+  await api("/desks", { workspaceRoot: b }, 400);
+});
+
+test("steer delivers to a suspended foreground at the next boundary, and cancel remains work-only", async () => {
+  const { hooks, resume } = suspendRead();
+  const { service, model, a, create, send, stream, api } = await fixture({ hooks });
+  cleanup.push(resume);
+  const desk = await create({ workspaceRoot: a });
+  const client = await stream(desk.id);
+  const branchId = desk.foregroundBranchId!;
+  const path = "/work/" + branchId;
+  const body = { deskId: desk.id, text: "focus on the last line" };
+  await api(path + "/steer", body, 409);
+  writeFileSync(join(a, "file"), "line");
+  model.enqueue(assistantToolCalls([{ name: "read", arguments: { path: "file" } }]));
+  await send(desk.id, "read file");
+  await client.waitFor("tool_started");
+  assert.equal(service.store.getBranch(branchId)?.runStatus, "suspended");
+  await api(path + "/cancel", {}, 409);
+  const { inboxItemId } = await api<{ inboxItemId: string }>(path + "/steer", body);
+  assert.equal(service.store.listQueuedInbox(branchId)[0]?.id, inboxItemId);
+  resume();
+  await client.waitFor("assistant_message");
+  assert.match(JSON.stringify(model.capturedCalls.at(-1)?.projected.context), /focus on the last line/);
+  assert.deepEqual(service.store.listQueuedInbox(branchId), []);
+});
 
 test("a suspended A stays on its own foreground while B chats, with per-repo grants and budgets", async () => {
   const dirs = sandbox();
@@ -217,7 +264,7 @@ test("a private inbox joins against the originating desk only and refuses a redi
   await send(origin.id, "edit config");
   await updates.waitFor("proposal_created");
   assert.deepEqual(updates.frames.find(frame => frame.event.type === "proposal_created")!.event,
-    { type: "proposal_created", originDeskId: origin.id });
+    { type: "proposal_created", originDeskId: origin.id, autoJoin: false });
   assert.doesNotMatch(JSON.stringify(updates.frames), /edit config|private result|assistant_stream/);
   const [proposal] = (await snapshot(other.id)).openProposals;
   assert.equal(proposal?.deskTitle, "Origin");
@@ -319,6 +366,126 @@ test("Study preferences cross private desks, project facts stay local, and publi
   assert.doesNotMatch(JSON.stringify(revoked), /李老师|Discussion of preferences/);
 });
 
+test("shared desks redact private revocations in storage, timelines and both forms of inspection", async () => {
+  const { service, study, a, create, snapshot, api } = await fixture();
+  const { store, identityId } = service;
+  const shared = await create({ audienceKind: "shared_screen", surfaceId: "shared_screen" });
+  const group = await create({ audienceKind: "group", surfaceId: "group:lab", workspaceRoot: a });
+  const scopes = ["audience:private", "private:diary", "path:diary/**", "audience:group:lab"];
+  const reason = "confidential withdrawal";
+  const { identity } = store.revokeScopes(identityId, scopes, reason);
+  for (const desk of [shared, group]) {
+    const branchId = desk.foregroundBranchId!;
+    const id = store.getBranch(branchId)!.headEventId!;
+    const allowed = desk.id === shared.id ? [] : ["audience:group:lab"];
+    assert.deepEqual(store.getEvent(id)?.payload, { revokedScopes: allowed, policyVersion: identity.policyVersion });
+    const legacy = store.appendEvent({
+      identityId, surfaceId: desk.id, branchId, kind: "revocation", evidenceKind: "execution_receipt",
+      secrecy: [], audience: service.surface(desk.id).allowedScopes,
+      payload: { revokedScopes: scopes, reason, policyVersion: identity.policyVersion },
+    });
+    const state = await snapshot(desk.id);
+    const path = "/desks/" + desk.id + "/inspect";
+    const projected = await api(path);
+    const inspected = await api(path + "?ref=" + legacy.id);
+    assert.equal(state.timeline.length, 2);
+    assert.ok(state.timeline.every(item => item.kind === "revocation" && item.reason === undefined));
+    assert.doesNotMatch(JSON.stringify([state, projected, inspected]), /audience:private|diary|confidential withdrawal/);
+  }
+  const [notice] = (await snapshot(study)).timeline;
+  assert.equal(notice?.kind, "revocation");
+  assert.deepEqual(notice.revokedScopes, scopes);
+  assert.equal(notice.reason, reason);
+});
+
+test("revocation hides untainted jobs and denies cross-desk message replay", async () => {
+  const { a, service, study, create, send, snapshot, api } = await fixture();
+  const { store, identityId } = service;
+  const desk = await create({ workspaceRoot: a });
+  const surface = service.surface(desk.id);
+  const harness = service.harness(surface);
+  const branchId = surface.foregroundBranchId!;
+  store.appendEvent({
+    identityId, branchId, surfaceId: desk.id, kind: "status", secrecy: [], audience: surface.allowedScopes,
+    payload: { branchId, status: "ready", goal: null, note: "ready" }, evidenceKind: "execution_receipt",
+  });
+  const worker = harness.fork(harness.anchor(branchId).id, { goal: "withdrawn job", workspaceMode: "virtual_overlay" });
+  assert.deepEqual(worker.taint, []);
+  await api("/work/" + worker.id + "/steer", { deskId: desk.id, text: "steer idle" }, 409);
+  store.acquireRunLease(worker.id);
+  assert.equal((await snapshot(desk.id)).workJobs[0]?.goal, "withdrawn job");
+  await send(study, "withdrawn message", "prior");
+  store.revokeScopes(identityId, ["audience:private"]);
+  const after = await snapshot(desk.id);
+  assert.deepEqual(after.workJobs, []);
+  assert.equal(after.desk.activeWorkCount, 0);
+  assert.equal(harness.inspect(worker.headEventId!, desk.id).allowed, false);
+  assert.doesNotMatch(JSON.stringify(await api("/desks/" + desk.id + "/inspect")), /withdrawn job/);
+  await api("/desks/" + desk.id + "/messages", { clientMessageId: "prior", text: "retry" }, 409);
+});
+
+test("inspection follows the requested desk, artifact origin and live path and checkpoint policy", async () => {
+  const { a, b, service, create, send, api, model } = await fixture();
+  const { store, identityId } = service;
+  const desk = await create({ workspaceRoot: a });
+  const other = await create({ workspaceRoot: b });
+  const shared = await create({ audienceKind: "shared_screen", workspaceRoot: b });
+  const harness = service.harness(service.surface(desk.id));
+  const card = store.createMemoryCard({
+    identityId, audienceId: "audience:private", workspaceKey: a, scope: "project", status: "active",
+    title: "Project notes", body: "Only A", evidenceKind: "tool_observation", evidenceRefs: [],
+    secrecy: ["audience:private"], validUnder: { "notes.txt": "hash" },
+  });
+  assert.equal(harness.inspect(card.id, desk.id).allowed, true);
+  assert.equal(harness.inspect(card.id, other.id).allowed, false);
+  assert.deepEqual(harness.visibleMemoryCards(other.id), []);
+  const artifact = store.createArtifact({
+    identityId, branchId: desk.foregroundBranchId!, kind: "tool_output", path: "notes.txt",
+    content: "private desk notes", secrecy: [], evidenceKind: "tool_observation",
+  });
+  const inspect = createToolRegistry().getDefinition("inspect_artifact")!;
+  const read = (target: DeskSummary) => inspect.execute({ artifactId: artifact.id }, {
+    store, identity: store.getIdentity(identityId)!, branch: store.getBranch(target.foregroundBranchId!)!,
+    surface: service.surface(target.id), workspace: createWorkspaceView({ mode: "direct", rootDir: target.workspaceRoot! }),
+  });
+  assert.equal((await read(other)).text, "private desk notes");
+  assert.equal((await read(shared)).isError, true);
+  await send(desk.id, "summarize notes");
+  model.enqueue(assistantText(JSON.stringify({ summary: "Notes", openQuestions: [], activeConstraints: [] })));
+  const { checkpointEventId } = await api<{ checkpointEventId: string }>("/desks/" + desk.id + "/turn-page", {});
+  assert.equal(harness.inspect(checkpointEventId, desk.id).allowed, true);
+  store.revokeScopes(identityId, ["path:**/*.txt"]);
+  assert.equal((await read(desk)).isError, true);
+  for (const ref of [card.id, artifact.id, checkpointEventId]) assert.equal(harness.inspect(ref, desk.id).allowed, false);
+  assert.deepEqual(harness.visibleMemoryCards(desk.id), []);
+});
+
+test("distilling work stays visible and sibling notifications carry the auto-join decision", async () => {
+  const { service, a, study, model, send, create, stream, snapshot } = await fixture({ demo: false });
+  const desk = await create({ workspaceRoot: a });
+  await send(desk.id, "start");
+  const client = await stream(study);
+  const harness = service.harness(service.surface(desk.id));
+  const worker = harness.fork(harness.anchor(desk.foregroundBranchId!).id, { goal: "report", workspaceMode: "virtual_overlay" });
+  const gate = Promise.withResolvers<void>();
+  model.enqueueForBranch(worker.id, async () => {
+    await gate.promise;
+    return assistantText(JSON.stringify({ conclusion: "done" }));
+  });
+  const distillation = harness.distill(worker.id);
+  try {
+    const [job] = (await snapshot(desk.id)).workJobs;
+    assert.equal(job?.runStatus, "distilling");
+    assert.equal(job.isDistilling, true);
+  } finally {
+    gate.resolve();
+    await distillation;
+  }
+  await client.waitFor("proposal_created");
+  assert.deepEqual(client.frames.find(frame => frame.event.type === "proposal_created")?.event,
+    { type: "proposal_created", originDeskId: desk.id, autoJoin: true });
+});
+
 test("loopback discovery, Host and Origin validation, scoped cookies, SPA routes and assets", async () => {
   const { daemon, info, api, settings, homeDir, headers, uiDistDir, dir, a } = await fixture();
   const discovery = join(homeDir, "run", "daemon.json");
@@ -349,8 +516,10 @@ test("loopback discovery, Host and Origin validation, scoped cookies, SPA routes
   assert.equal((await post("http://other.example:" + info.port, headers)).status, 403);
   assert.equal((await post("http://localhost:1234", headers)).status, 403);
   assert.equal((await post("null", headers)).status, 403);
-  assert.equal((await post("http://localhost:5173", {})).status, 401);
-  assert.equal((await post("http://localhost:5173", headers)).status, 200);
+  const local = await post("http://localhost:" + info.port, headers);
+  assert.equal(local.status, 200);
+  assert.equal(local.headers.get("access-control-allow-credentials"), "true");
+  assert.equal(local.headers.get("access-control-allow-origin"), "http://localhost:" + info.port);
   const bootstrap = (next: string) => fetch(url + "/auth/bootstrap?token=" + info.token +
     "&next=" + encodeURIComponent(next), { redirect: "manual" });
   for (const path of ["//other.example", "/\\other.example", "https://other.example", "/a/..//other.example"]) {
@@ -358,10 +527,21 @@ test("loopback discovery, Host and Origin validation, scoped cookies, SPA routes
   }
   const redirect = await bootstrap("/desk/private");
   assert.equal(redirect.status, 302);
+  assert.equal(redirect.headers.get("x-frame-options"), "DENY");
+  assert.equal(redirect.headers.get("content-security-policy"), "frame-ancestors 'none'");
   assert.equal(redirect.headers.get("location"), "/desk/private");
   const cookie = redirect.headers.get("set-cookie")!;
   assert.match(cookie, /^ithaca_session=.+; HttpOnly; SameSite=Strict; Path=\/$/);
   const session = { Cookie: cookie.split(";")[0]! };
+  for (const origin of ["http://localhost:5173", "http://127.0.0.1:5173"]) {
+    assert.equal((await post(origin, headers)).status, 403);
+    assert.equal((await post(origin, session)).status, 403);
+    const foreign = await fetch(url + "/api/bootstrap", { headers: { ...session, Origin: origin } });
+    assert.equal(foreign.headers.get("access-control-allow-origin"), null);
+    assert.equal(foreign.headers.get("access-control-allow-credentials"), null);
+    const preflight = await fetch(url + "/api/desks", { method: "OPTIONS", headers: { Origin: origin } });
+    assert.equal(preflight.status, 403);
+  }
   assert.equal((await post(url, session)).status, 200);
   assert.equal((await post("https://other.example", session)).status, 403);
   assert.equal((await fetch(url + "/api/bootstrap", { headers: session })).status, 200);
@@ -388,6 +568,72 @@ test("loopback discovery, Host and Origin validation, scoped cookies, SPA routes
   assert.equal(existsSync(discovery), false);
 });
 
+test("web isolates live and demo discovery, and credential-free serve preserves the live identity", async () => {
+  const dirs = sandbox();
+  const { homeDir, dir } = dirs;
+  const env = { ITHACA_HOME: homeDir, HOME: dir, PATH: process.env.PATH };
+  const cli = (...args: string[]) => promisify(execFile)(process.execPath, ["src/cli/main.ts", ...args],
+    { env, timeout: 10000 });
+  const liveModel = { provider: "local", modelId: "test" };
+  const config = join(homeDir, "config.json");
+  writeFileSync(config, JSON.stringify({ defaultModel: liveModel }));
+  const live = await fixture({ demo: false }, dirs);
+  assert.equal(live.info.dbPath, join(homeDir, "data/ithaca.sqlite"));
+  await assert.rejects(cli("web", "--demo", "--no-open"), /different database/);
+  const active = await cli("web", "--no-open");
+  assert.equal(new URL(active.stdout.trim()).origin, live.daemon.url);
+  await live.daemon.close();
+  rmSync(config);
+  await assert.rejects(cli("serve", "--port", "0"), /No live model credentials.*--demo/);
+  assert.equal(readDiscovery(homeDir), null);
+  const demo = await fixture({ model: undefined }, dirs);
+  assert.equal(demo.info.dbPath, join(homeDir, "data/demo.sqlite"));
+  await assert.rejects(cli("web", "--no-open"), /different database/);
+  const db = openSqliteStore(live.info.dbPath);
+  try {
+    assert.deepEqual(db.getIdentity("id_self")?.config.defaultModel, liveModel);
+  } finally {
+    db.close();
+  }
+});
+
+test("discovery recovers dead cleanup owners and respects a live cleaner", async () => {
+  const dirs = sandbox();
+  const run = join(dirs.homeDir, "run");
+  mkdirSync(run);
+  const path = join(run, "daemon.json");
+  const stale = JSON.stringify({
+    host: "127.0.0.1", pid: 2147483647, port: 4280, token: "dead", dbPath: join(dirs.homeDir, "data/demo.sqlite"),
+  });
+  writeFileSync(path, stale);
+  writeFileSync(path + ".stale", stale);
+  const guard = path + ".stale." + process.pid + ".abcd";
+  writeFileSync(guard, "");
+  await assert.rejects(startDaemon({ homeDir: dirs.homeDir, demo: true, port: 0 }), /already owns/);
+  assert.equal(readFileSync(path, "utf8"), stale);
+  const dead = path + ".stale.2147483647.abcd";
+  renameSync(guard, dead);
+  const { info } = await fixture({}, dirs);
+  assert.deepEqual(readDiscovery(dirs.homeDir), info);
+  assert.equal(existsSync(dead), false);
+  assert.equal(existsSync(path + ".stale"), false);
+});
+
+test("a demo desk in an empty folder reports a missing queue without proposing fictitious changes", async () => {
+  const dirs = sandbox();
+  writeFileSync(join(dirs.homeDir, "config.json"), JSON.stringify({ autoDistillBackground: true }));
+  const { service, a, create, snapshot } = await fixture({ model: undefined }, dirs);
+  const desk = await create({ workspaceRoot: a });
+  const harness = service.harness(service.surface(desk.id));
+  await harness.submitUserMessage({ surfaceId: desk.id, text: "benchmark queue.json" });
+  await harness.waitForBackgroundWork();
+  const [proposal] = (await snapshot(desk.id)).openProposals;
+  assert.match(proposal!.summary, /needs a readable queue.json/);
+  assert.deepEqual(proposal!.items.map(item => item.kind), ["conclusion"]);
+  assert.doesNotMatch(JSON.stringify(proposal), /4-way|staged patch ready/);
+  assert.equal(existsSync(join(a, "queue.json")), false);
+});
+
 test("web starts a detached daemon, reuses the selected workspace, launches app mode and cleans up on SIGTERM", async () => {
   const { homeDir, a, dir } = sandbox();
   const env = { ...process.env, ITHACA_HOME: homeDir, PATH: dir + delimiter + process.env.PATH };
@@ -411,7 +657,7 @@ test("web starts a detached daemon, reuses the selected workspace, launches app 
     if (process.platform !== "win32") {
       const marker = join(homeDir, "browser-argument");
       writeFileSync(join(dir, "chromium"), '#!/bin/sh\nprintf "%s" "$1" > "$ITHACA_HOME/browser-argument"\n', { mode: 0o700 });
-      await cli("web", "--app", "--desk", "private", "--workspace", a);
+      await cli("web", "--demo", "--app", "--desk", "private", "--workspace", a);
       const deadline = Date.now() + 2000;
       while (!existsSync(marker) && Date.now() < deadline) await delay(20);
       assert.equal(readFileSync(marker, "utf8"), "--app=" + other.href);

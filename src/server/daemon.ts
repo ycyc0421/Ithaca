@@ -38,12 +38,13 @@ function listen(server: Server, port: number) {
 }
 
 export async function startDaemon(options: DaemonOptions = {}) {
-  const paths = resolveIthacaPaths({ homeOverride: options.homeDir, workspaceRoot: process.cwd(), demo: options.demo });
+  const paths = resolveIthacaPaths({ homeOverride: options.homeDir, demo: options.demo });
   ensureIthacaHome(paths);
   const global = loadIthacaConfig({ paths, globalOnly: true });
-  const setup = await resolveModelSetup({ demo: !!options.demo || !!options.model, daemon: true },
+  const setup = options.model && !options.demo ? null : await resolveModelSetup({ demo: !!options.demo, daemon: true },
     global, new FileCredentialStore(paths.authPath));
-  if (!setup) throw new Error("Unable to configure a model");
+  const model = options.model ?? setup?.driver;
+  if (!model) throw new Error("No live model credentials configured. Pass --demo to run offline.");
   const server = createServer();
   let port: number;
   try {
@@ -62,10 +63,11 @@ export async function startDaemon(options: DaemonOptions = {}) {
   try {
     release = claimDiscovery(paths.homeDir, info);
     store = openSqliteStore(paths.dbPath, { blobDir: paths.blobDir, durability: global.identityConfigBase.durability });
+    const defaultModel = setup?.defaultModel ?? store.getIdentity("id_self")?.config.defaultModel ??
+      global.explicitModel ?? { provider: "custom", modelId: "injected" };
     const service = new DeskService({
-      store, global, model: options.model ?? setup.driver, hooks: options.hooks,
-      demo: options.demo ?? setup.defaultModel.provider === "demo",
-      defaultModel: setup.defaultModel, availableModels: setup.availableModels,
+      store, global, model, hooks: options.hooks, demo: !!options.demo,
+      defaultModel, availableModels: setup?.availableModels ?? [defaultModel],
     });
     const dist = options.uiDistDir ?? fileURLToPath(new URL("../../ui/dist/", import.meta.url));
     const handler = httpHandler(service, port, info.token, dist);

@@ -4,6 +4,7 @@ import type {
   ProposalRecord, ReceiptNotePayload, RevocationPayload, SurfaceRecord,
 } from "../contracts/types.ts";
 import type { DefaultIthacaHarness } from "../harness/index.ts";
+import { revocationForSurface } from "../policy/audience.ts";
 
 export interface DeskSummary {
   id: string;
@@ -29,7 +30,7 @@ export type DeskProposal = ProposalRecord & { deskTitle: string; workspaceRoot: 
 export interface WorkJobSummary {
   branchId: string;
   goal: string | null;
-  runStatus: BranchRecord["runStatus"];
+  runStatus: BranchRecord["runStatus"] | "distilling";
   startedAt: number;
   isDistilling: boolean;
   activeToolLabel: string | null;
@@ -99,7 +100,7 @@ export function timeline(
         acceptedCardCount: note.acceptedCardIds.length, rejectedCount: note.rejectedCount };
     }
     if (kind === "revocation") {
-      const { revokedScopes, reason } = payload as RevocationPayload;
+      const { revokedScopes, reason } = revocationForSurface(surface, payload as RevocationPayload);
       return { kind, eventId, createdAt, revokedScopes, reason };
     }
   }

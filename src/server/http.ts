@@ -72,7 +72,7 @@ function fail(res: ServerResponse, error: unknown) {
 export function httpHandler(service: DeskService, port: number, token: string, dist: string) {
   const session = randomBytes(32).toString("hex");
   const hosts = ["127.0.0.1", "localhost"];
-  const origins = new Set(hosts.flatMap(host => ["http://" + host + ":" + port, "http://" + host + ":5173"]));
+  const origins = new Set(hosts.map(host => "http://" + host + ":" + port));
   const streams = new Set<ServerResponse>();
   let stopping = false;
 
@@ -84,9 +84,14 @@ export function httpHandler(service: DeskService, port: number, token: string, d
     });
     res.write(": keepalive\n\n");
     streams.add(res);
-    const heartbeat = setInterval(() => res.write(": keepalive\n\n"), 15000);
+    const heartbeat = setInterval(() => {
+      if (res.writableEnded || res.destroyed) return;
+      res.write(": keepalive\n\n");
+    }, 15000);
+    heartbeat.unref();
     let seq = 0;
     const unsubscribe = service.subscribe(surface, event => {
+      if (res.writableEnded || res.destroyed) return;
       if (res.writableLength > 1024 * 1024) {
         res.destroy();
         return;
@@ -102,6 +107,8 @@ export function httpHandler(service: DeskService, port: number, token: string, d
   }
 
   async function route(req: IncomingMessage, res: ServerResponse) {
+    res.setHeader("X-Frame-Options", "DENY");
+    res.setHeader("Content-Security-Policy", "frame-ancestors 'none'");
     if (stopping) return res.end();
     res.setHeader("Cache-Control", "no-store");
     res.setHeader("Referrer-Policy", "no-referrer");

@@ -10,6 +10,7 @@ import type {
   WorkspaceMode,
 } from "../contracts/types.ts";
 import { isPrivateAudience, matchesAudience } from "./audience.ts";
+import { hasRevokedCardPath } from "./passive-recall.ts";
 import { allowsCommand, allowsPath, intersectCapability, WORKSPACE_WRITE_DENY } from "./capabilities.ts";
 
 const kernelTools: Partial<Record<BranchRole, string[]>> = {
@@ -212,6 +213,7 @@ export class DefaultPolicyEngine implements PolicyEngine {
         card.secrecy.some(isPrivateTag) ||
         card.tags.some(isPrivateTag);
       if (!matchesAudience(card.audienceId, input.surface) ||
+          hasRevokedCardPath(card, input.revokedScopes) ||
           !this.canFlow(card.secrecy, clearance, input.revokedScopes) ||
           (input.unsandboxedExec && isPrivateForUnsandboxed)) {
         omittedByAudienceCount++;
