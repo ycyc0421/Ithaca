@@ -1,11 +1,9 @@
 #!/usr/bin/env node
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
 import { join, resolve } from "node:path";
-import type { ModelDriver } from "../contracts/interfaces.ts";
 import type { ForkMode, IdentityConfig, ModelRef } from "../contracts/types.ts";
 import {
-  buildConfiguredModels,
   ensureIthacaHome,
   FileCredentialStore,
   initConfigFile,
@@ -17,13 +15,12 @@ import {
   type ProposalJoinMode,
 } from "../config/index.ts";
 import { createHarness, type DefaultIthacaHarness, type HarnessEvent } from "../harness/index.ts";
-import { PiAiModelDriver } from "../model/index.ts";
 import { createPolicyEngine } from "../policy/index.ts";
 import { createProjector } from "../projector/index.ts";
 import { openSqliteStore } from "../store/index.ts";
 import { createToolRegistry } from "../tools/index.ts";
 import type { CliSessionState } from "./commands.ts";
-import { createDemoModelDriver } from "./demo-model.ts";
+import { resolveModelSetup } from "./model-setup.ts";
 import { runPlainRepl, runTuiApp } from "./tui-app.ts";
 
 interface CliFlags {
@@ -87,6 +84,8 @@ function parseArgs(argv: string[]): CliFlags {
           "  <workspace>/.ithaca/config.json  Optional safe project-level overrides",
           "",
           "Usage: ithaca [options]",
+          "       ithaca serve [--port <n>] [--home <dir>] [--demo]",
+          "       ithaca web [--app] [--port <n>] [--desk <id>] [--workspace <dir>] [--no-open]",
           "  --home <dir>              Override ~/.ithaca directory (or set ITHACA_HOME)",
           "  --init-config             Create starter ~/.ithaca/config.json and exit",
           "  --demo                    Run offline interactive walkthrough (uses data/demo.sqlite)",
@@ -109,101 +108,6 @@ function parseArgs(argv: string[]): CliFlags {
   if (flags.task && flags.taskFile) throw new Error("Choose either --task or --task-file");
   if (flags.resultJson && !flags.task && !flags.taskFile) throw new Error("--result-json requires a task");
   return flags;
-}
-
-async function resolveModelSetup(
-  flags: CliFlags,
-  loadedConfig: LoadedIthacaConfig,
-  authStore: FileCredentialStore,
-): Promise<{
-  driver: ModelDriver;
-  defaultModel: ModelRef;
-  modeLabel: string;
-  fallbackRoot?: string;
-  availableModels: Array<{ provider: string; modelId: string }>;
-} | null> {
-  if (flags.demo) {
-    return {
-      driver: createDemoModelDriver(loadedConfig.paths.workspaceRoot),
-      defaultModel: { provider: "demo", modelId: "scripted-walkthrough" },
-      modeLabel: "DEMO (offline scripted)",
-      availableModels: [{ provider: "demo", modelId: "scripted-walkthrough" }],
-    };
-  }
-
-  const models = buildConfiguredModels({
-    credentials: authStore,
-    providers: loadedConfig.providers,
-  });
-
-  const configured: Array<{ provider: string; modelId: string }> = [];
-  const customProviderIds = Object.keys(loadedConfig.providers);
-  const preferredProviders = [...customProviderIds, "anthropic", "openai", "google", "deepseek", "openrouter"];
-  const seenProviders = new Set<string>();
-  const orderedProviders: string[] = [];
-  for (const id of [...preferredProviders, ...models.getProviders().map((p) => p.id)]) {
-    if (seenProviders.has(id)) continue;
-    seenProviders.add(id);
-    orderedProviders.push(id);
-  }
-
-  for (const providerId of orderedProviders) {
-    const provider = models.getProvider(providerId);
-    if (!provider) continue;
-    let authCheck;
-    try {
-      authCheck = await models.checkAuth(providerId);
-    } catch {
-      authCheck = undefined;
-    }
-    if (!authCheck) continue;
-    const providerModels = provider.getModels();
-    for (const m of providerModels.slice(0, 6)) {
-      configured.push({ provider: m.provider, modelId: m.id });
-    }
-  }
-
-  let defaultModel: ModelRef | null = loadedConfig.explicitModel ?? null;
-  if (defaultModel) {
-    // Allow explicit model when its provider exists and has auth (or if explicitly passed via --model).
-    const knownModel = models.getModel(defaultModel.provider, defaultModel.modelId);
-    let authCheck;
-    try {
-      authCheck = await models.checkAuth(defaultModel.provider);
-    } catch {
-      authCheck = undefined;
-    }
-    if (!authCheck && flags.model && (flags.task || flags.taskFile)) return null;
-    if (!knownModel || !authCheck) {
-      // If user explicitly passed --model on CLI, honor it so PiAiModelDriver gives the exact error if misconfigured;
-      // if it only came from config without credentials yet, fall back to any configured provider or DEMO.
-      if (!flags.model) {
-        defaultModel = configured[0] ?? null;
-      }
-    }
-  } else if (configured.length > 0) {
-    defaultModel = configured[0]!;
-  }
-
-  if (!defaultModel) {
-    if (flags.task || flags.taskFile) return null;
-    const fallbackRoot = mkdtempSync(join(tmpdir(), "ithaca-demo-"));
-    process.once("exit", () => rmSync(fallbackRoot, { recursive: true, force: true }));
-    return {
-      fallbackRoot,
-      driver: createDemoModelDriver(fallbackRoot),
-      defaultModel: { provider: "demo", modelId: "scripted-walkthrough" },
-      modeLabel: `DEMO (no API key detected; run /auth set <provider> <key>, edit ${loadedConfig.paths.configPath}, or export API key env)`,
-      availableModels: [{ provider: "demo", modelId: "scripted-walkthrough" }],
-    };
-  }
-
-  return {
-    driver: new PiAiModelDriver(models),
-    defaultModel,
-    modeLabel: `LIVE (${defaultModel.provider}/${defaultModel.modelId})`,
-    availableModels: configured,
-  };
 }
 
 async function runTask(
@@ -286,6 +190,12 @@ async function runTask(
 }
 
 async function main(): Promise<void> {
+  const [command, ...args] = process.argv.slice(2);
+  if (command === "web" || command === "serve") {
+    const { runServerCommand } = await import("./server.ts");
+    await runServerCommand(command, args);
+    return;
+  }
   const flags = parseArgs(process.argv.slice(2));
   const paths = resolveIthacaPaths({
     homeOverride: flags.homeOverride,
@@ -337,11 +247,16 @@ async function main(): Promise<void> {
     durability: loadedConfig.identityConfigBase.durability,
   });
 
+  const global = loadIthacaConfig({
+    paths, globalOnly: true, cliModel: flags.model, cliForkMode: flags.forkMode,
+  });
   const fullIdentityConfig: IdentityConfig = {
-    ...loadedConfig.identityConfigBase,
+    ...global.identityConfigBase,
     blobDir: paths.blobDir,
-    defaultModel,
+    defaultModel: loadedConfig.loadedProjectConfig && !flags.demo && !fallbackRoot
+      ? global.explicitModel ?? availableModels[0] ?? defaultModel : defaultModel,
   };
+  paths.workspaceRoot = realpathSync(paths.workspaceRoot);
 
   // Single living Personal Agent Identity across workspaces & restarts ("弱化会话概念")!
   const identityId = "id_self";
@@ -353,20 +268,21 @@ async function main(): Promise<void> {
       name: loadedConfig.name,
       systemPrompt: loadedConfig.systemPrompt,
       config: fullIdentityConfig,
-      defaultCapabilities: loadedConfig.defaultCapabilities,
-      budgetLimit: loadedConfig.budgetLimit,
+      defaultCapabilities: global.defaultCapabilities,
+      budgetLimit: global.budgetLimit,
       workspaceRoot: paths.workspaceRoot,
     });
     identity = boot.identity;
     activeSurfaceId = boot.privateSurface.id;
   } else {
     // Sync active model, roleModels, compaction, and forkMode from config/flags on restart while keeping history & cards!
-    identity = store.updateIdentityConfig(identity.id, {
-      ...identity.config,
-      ...fullIdentityConfig,
-    }, loadedConfig.defaultCapabilities);
-    const surfaces = store.listSurfaces(identity.id);
-    activeSurfaceId = surfaces.find((s) => s.audienceKind === "private")?.id ?? surfaces[0]?.id ?? "private";
+    identity = store.updateIdentityConfig(identity.id, fullIdentityConfig, global.defaultCapabilities, global);
+    const existing = store.listSurfaces(identity.id).find(surface =>
+      surface.audienceKind === "private" && surface.workspaceRoot === paths.workspaceRoot);
+    activeSurfaceId = existing?.id ?? store.createSurface({
+      id: "private:desk_" + randomBytes(4).toString("hex"), identityId,
+      audienceKind: "private", allowedScopes: ["public", "audience:private"], workspaceRoot: paths.workspaceRoot,
+    }).surface.id;
   }
 
   const policy = createPolicyEngine();
@@ -380,6 +296,11 @@ async function main(): Promise<void> {
     projector,
     tools,
     model: driver,
+    deskCapabilities: loadedConfig.defaultCapabilities,
+    capabilitiesForWorkspace: workspaceRoot => loadIthacaConfig({
+      paths: resolveIthacaPaths({ homeOverride: paths.homeDir, workspaceRoot }),
+    }).defaultCapabilities,
+    deskConfig: loadedConfig.loadedProjectConfig ? { ...loadedConfig.identityConfigBase, defaultModel } : undefined,
     runBudgetLimit: loadedConfig.budgetLimit,
     workWorkspaceMode: (flags.demo || fallbackRoot) && !flags.workMode ? "virtual_overlay" : loadedConfig.workWorkspaceMode,
     proposalJoinMode: (flags.demo || fallbackRoot) && !flags.joinMode ? "review" : loadedConfig.proposalJoinMode,

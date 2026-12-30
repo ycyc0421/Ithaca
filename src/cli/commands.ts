@@ -71,16 +71,19 @@ export function resolveBranchRef(harness: DefaultIthacaHarness, identityId: stri
   throw new Error(matched.length > 1 ? `Ambiguous branch reference: ${token}` : `Unknown branch: ${token}`);
 }
 
-export function resolveProposalRef(harness: DefaultIthacaHarness, identityId: string, token?: string): ProposalRecord {
+export function resolveProposalRef(
+  harness: DefaultIthacaHarness, identityId: string, token?: string, surfaceId?: string,
+): ProposalRecord {
+  const visible = (proposal: ProposalRecord) => !surfaceId || harness.inspect(proposal.id, surfaceId).allowed;
   if (!token) {
-    const open = harness.store.listProposals(identityId, { status: "open" });
+    const open = harness.store.listProposals(identityId, { status: "open" }).filter(visible);
     if (!open.length) throw new Error("No open proposals in Review Inbox.");
     return open.at(-1)!;
   }
   const exact = harness.store.getProposal(token);
-  if (exact && exact.identityId === identityId) return exact;
+  if (exact && exact.identityId === identityId && visible(exact)) return exact;
   const all = harness.store.listProposals(identityId);
-  const matched = all.filter((p) => matchesRef(p.id, token));
+  const matched = all.filter((p) => matchesRef(p.id, token) && visible(p));
   if (matched.length === 1) return matched[0]!;
   throw new Error(matched.length > 1 ? `Ambiguous proposal reference: ${token}` : `Unknown proposal: ${token}`);
 }
@@ -126,9 +129,10 @@ function jobLabel(harness: DefaultIthacaHarness, branch: BranchRecord): string {
 }
 
 export function formatStatusBar(harness: DefaultIthacaHarness, state: CliSessionState): string {
-  const identity = harness.store.getIdentity(state.identityId);
+  const global = harness.store.getIdentity(state.identityId);
   const surface = harness.store.getSurface(state.activeSurfaceId);
-  if (!identity || !surface) return "Ithaca · uninitialized";
+  if (!global || !surface) return "Ithaca · uninitialized";
+  const identity = harness.effectiveIdentity(global);
 
   const fg = surface.foregroundBranchId ? harness.store.getBranch(surface.foregroundBranchId) : null;
   const activeWork = activeJobs(harness, state);
@@ -214,9 +218,10 @@ export async function executeSlashCommand(
   const cmd = (spaceIdx < 0 ? trimmed.slice(1) : trimmed.slice(1, spaceIdx)).toLowerCase();
   const rest = spaceIdx < 0 ? "" : trimmed.slice(spaceIdx + 1).trim();
 
-  const identity = harness.store.getIdentity(state.identityId);
+  const global = harness.store.getIdentity(state.identityId);
   const surface = harness.store.getSurface(state.activeSurfaceId);
-  if (!identity || !surface) throw new Error("Identity or surface not initialized.");
+  if (!global || !surface) throw new Error("Identity or surface not initialized.");
+  const identity = harness.effectiveIdentity(global);
 
   switch (cmd) {
     case "help":
@@ -410,7 +415,7 @@ export async function executeSlashCommand(
     }
 
     case "review": {
-      const proposal = resolveProposalRef(harness, identity.id, rest || undefined);
+      const proposal = resolveProposalRef(harness, identity.id, rest || undefined, surface.id);
       if (opts?.interactiveTui) {
         return { openReviewProposal: proposal };
       }
@@ -423,7 +428,7 @@ export async function executeSlashCommand(
       const proposalToken = parts[0];
       const itemTokens = parts.slice(1);
       if (!proposalToken) return { output: ansi.yellow(`Usage: /${cmd} <proposalId> [itemId... | all]`) };
-      const proposal = resolveProposalRef(harness, identity.id, proposalToken);
+      const proposal = resolveProposalRef(harness, identity.id, proposalToken, surface.id);
       const targets =
         itemTokens.length === 0 || (itemTokens.length === 1 && itemTokens[0] === "all")
           ? proposal.items.filter((i) => i.decision === "pending")
@@ -530,6 +535,13 @@ export async function executeSlashCommand(
         return { output: [ansi.bold("Surfaces:"), ...lines].join("\n") };
       }
       let target = harness.store.getSurface(rest);
+      if (rest === "private" && target?.workspaceRoot !== state.workspaceRoot) {
+        target = harness.store.listSurfaces(identity.id).find(desk =>
+          desk.audienceKind === "private" && desk.workspaceRoot === state.workspaceRoot) ?? target;
+      }
+      if (target && (target.identityId !== identity.id || target.workspaceRoot !== state.workspaceRoot)) {
+        return { output: ansi.yellow("Open this desk in its own workspace with ithaca web --desk " + rest) };
+      }
       if (!target) {
         const isGroup = rest.startsWith("group:");
         const isShared = rest.startsWith("shared");
@@ -575,7 +587,7 @@ export async function executeSlashCommand(
           output: `Current forkMode: ${ansi.bold(identity.config.forkMode)}. Usage: /mode model_assisted | harness_driven`,
         };
       }
-      harness.store.updateIdentityConfig(identity.id, { ...identity.config, forkMode: rest });
+      harness.updateModelConfig({ forkMode: rest });
       return { output: `${ansi.green("✓ forkMode")} -> ${ansi.bold(rest)}` };
     }
 
@@ -596,10 +608,7 @@ export async function executeSlashCommand(
       }
       const provider = rest.slice(0, slash);
       const modelId = rest.slice(slash + 1);
-      harness.store.updateIdentityConfig(identity.id, {
-        ...identity.config,
-        defaultModel: { provider, modelId },
-      });
+      harness.updateModelConfig({ defaultModel: { provider, modelId } });
       return { output: `${ansi.green("✓ Active model")} -> ${ansi.cyan(`${provider}/${modelId}`)}` };
     }
 

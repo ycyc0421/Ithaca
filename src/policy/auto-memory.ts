@@ -2,6 +2,7 @@ import { canonicalJson, estimateTokens, sha256Hex } from "../contracts/ids.ts";
 import type { AutoFactInput } from "../contracts/interfaces.ts";
 import type { BranchRole, EventRecord, MemoryCardRecord, UserEventPayload } from "../contracts/types.ts";
 import { recallTerms, type RecallView } from "./passive-recall.ts";
+import { canonicalAudienceId } from "./audience.ts";
 
 const security = /extra[\s_-]*deny|sandbox|capabilit|permission|credentials?|password|secrets?|tokens?|keys?\b|auth\.json|system[\s_-]*prompt|unrestricted|bypass|sudo|chmod|network|allowlist|denylist|ssh|bearer|authorization|access[_ -]?grant|\.env\b|sk-[a-z0-9_-]{10,}|联网|网络授权|权限|授权|密码|口令|令牌|凭证|密钥|秘钥|沙箱|硬编码|关闭限制/i;
 const quoted = /["“”「」『』\x60]|(?:^|\n)\s*>|(?:^|\s)'[^']+'/;
@@ -172,9 +173,12 @@ export function verifyAutoFactClaim(claim: unknown, context: AutoFactContext): A
   }
 
   const workspaceKey = scope === "project" ? context.workspaceKey : null;
+  const audienceId = canonicalAudienceId(context.surface);
+  // Keep the original v1 key for preferences recorded on the default private surface.
+  const audienceKey = audienceId.slice("audience:".length);
   return {
-    identityId: event.identityId, audienceId: event.surfaceId, secrecy: event.secrecy,
-    canonicalKey: canonicalJson([event.surfaceId, workspaceKey, key.trim()]), workspaceKey,
+    identityId: event.identityId, audienceId, secrecy: event.secrecy,
+    canonicalKey: canonicalJson([audienceKey, workspaceKey, key.trim()]), workspaceKey,
     scope, title: label, body: quote, cues: triggers, tags: [key.trim()],
     evidenceKind: "user_statement", evidenceRefs: [event.id],
   };

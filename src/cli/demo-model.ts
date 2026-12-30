@@ -8,9 +8,9 @@ import { assistantText, assistantToolCalls, ScriptedModelDriver } from "../model
  * Ithaca's §01 walkthrough (E40–E55), VirtualOverlayFS staged patches, Suffix-Only
  * distill/compact, interactive /review overlay, and /surface T10 isolation!
  */
-export function createDemoModelDriver(workspaceRoot: string): ScriptedModelDriver {
-  const samplePath = join(workspaceRoot, "queue.json");
-  if (!existsSync(samplePath)) {
+export function createDemoModelDriver(workspaceRoot: string | null): ScriptedModelDriver {
+  const samplePath = workspaceRoot && join(workspaceRoot, "queue.json");
+  if (samplePath && !existsSync(samplePath)) {
     writeFileSync(
       samplePath,
       JSON.stringify({ name: "vexel-test-queue", concurrency: 10, memoryLimitGiB: 8 }, null, 2) + "\n",
@@ -61,6 +61,9 @@ export function createDemoModelDriver(workspaceRoot: string): ScriptedModelDrive
     }
 
     // 3. Background work branch tool execution flow
+    if (!input.projected.context.tools?.length) {
+      return assistantText("[Demo Mode] " + lastText.slice(0, 120));
+    }
     if (input.branch.role === "work") {
       const hasEdited = msgs.some((m) => m.role === "toolResult" && m.toolName === "edit");
       const hasRead = msgs.some((m) => m.role === "toolResult" && m.toolName === "read");

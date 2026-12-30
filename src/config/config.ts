@@ -387,6 +387,7 @@ function validateUserConfig(raw: Record<string, unknown>, filePath: string): Ith
 
 export function loadIthacaConfig(opts: {
   paths: IthacaPaths;
+  globalOnly?: boolean;
   cliModel?: string;
   cliForkMode?: ForkMode;
   env?: NodeJS.ProcessEnv;
@@ -397,7 +398,7 @@ export function loadIthacaConfig(opts: {
 
   // Avoid double-loading if workspaceRoot happens to be the parent of homeDir (~)
   const sameConfigFile = opts.paths.projectConfigPath === opts.paths.configPath;
-  const projectRaw = sameConfigFile ? null : readJsonObject(opts.paths.projectConfigPath);
+  const projectRaw = opts.globalOnly || sameConfigFile ? null : readJsonObject(opts.paths.projectConfigPath);
   const ignoredProjectKeys: string[] = [];
   let projectCfg: IthacaUserConfig = {};
   if (projectRaw) {

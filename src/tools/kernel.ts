@@ -1,7 +1,7 @@
 import { isUtf8 } from "node:buffer";
 import type { JsonObject } from "@earendil-works/pi-ai";
 import type { ToolRuntimeContext } from "../contracts/interfaces.ts";
-import { matchesAudience } from "../policy/audience.ts";
+import { matchesAudience, matchesWorkspace } from "../policy/audience.ts";
 import { defineTool, lines, nonempty, parameters, positive, sliceLines, strings } from "./definition.ts";
 
 function visible(ctx: ToolRuntimeContext, identityId: string, secrecy: string[]): boolean {
@@ -57,6 +57,7 @@ const readCard = defineTool<{ cardId: string }>({
     card.status === "revoked" ||
     (!allowCandidate && card.status === "candidate") ||
     !matchesAudience(card.audienceId, ctx.surface) ||
+    !matchesWorkspace(card, ctx.surface.workspaceRoot ?? undefined) ||
     !visible(ctx, card.identityId, card.secrecy)
   ) {
     throw new Error(`Card unavailable: ${cardId}`);

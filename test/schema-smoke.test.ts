@@ -7,6 +7,7 @@ import { DatabaseSync } from "node:sqlite";
 import { openSqliteStore } from "../src/store/sqlite-store.ts";
 import { buildInitPragmas, SCHEMA_DDL, SCHEMA_VERSION } from "../src/store/schema.ts";
 import { canonicalJson, newId, sha256Hex } from "../src/contracts/ids.ts";
+import { loadIthacaConfig, resolveIthacaPaths } from "../src/config/index.ts";
 
 describe("Step 0 contract & 11-table STRICT schema smoke", () => {
   it("applies cleanly on node:sqlite in both Node 24 and Bun 1.4", () => {
@@ -43,6 +44,38 @@ describe("Step 0 contract & 11-table STRICT schema smoke", () => {
     const fkErrors = db.prepare("PRAGMA foreign_key_check").all();
     assert.equal(fkErrors.length, 0);
     db.close();
+  });
+
+  it("upgrades a legacy surface from its branch once and preserves explicit null metadata", () => {
+    const dir = mkdtempSync(join(tmpdir(), "ithaca-surface-"));
+    const paths = resolveIthacaPaths({ workspaceRoot: dir, env: { ITHACA_HOME: join(dir, "home") } });
+    const config = loadIthacaConfig({ paths, env: {} });
+    const file = join(dir, "v1.sqlite");
+    let store = openSqliteStore(file);
+    try {
+      const { privateSurface, mainBranch } = store.bootstrapIdentity({
+        name: config.name, systemPrompt: config.systemPrompt, defaultCapabilities: config.defaultCapabilities,
+        budgetLimit: config.budgetLimit, workspaceRoot: dir,
+        config: { ...config.identityConfigBase, defaultModel: { provider: "test", modelId: "demo" } },
+      });
+      store.close();
+      const db = new DatabaseSync(file);
+      db.exec("ALTER TABLE surfaces DROP COLUMN title; ALTER TABLE surfaces DROP COLUMN workspace_root;");
+      db.close();
+      store = openSqliteStore(file);
+      assert.equal(store.getSurface(privateSurface.id)?.workspaceRoot, mainBranch.workspaceRef);
+      const renamed = store.updateSurfaceMeta(privateSurface.id, { title: "Recovered" });
+      assert.equal(renamed.workspaceRoot, dir);
+      store.updateSurfaceMeta(privateSurface.id, { workspaceRoot: null });
+      store.close();
+      store = openSqliteStore(file);
+      assert.equal(store.getSurface(privateSurface.id)?.workspaceRoot, null);
+      assert.equal(store.getSurface(privateSurface.id)?.title, "Recovered");
+      assert.equal(store.updateSurfaceMeta(privateSurface.id, { title: null }).title, null);
+    } finally {
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it("rejects a newer schema before migrations inspect or change incompatible tables", () => {

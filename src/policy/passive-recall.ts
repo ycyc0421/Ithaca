@@ -1,7 +1,7 @@
 import { canonicalJson, estimateTokens } from "../contracts/ids.ts";
 import type { PolicyEngine } from "../contracts/interfaces.ts";
 import type { MemoryCardRecord, SurfaceRecord } from "../contracts/types.ts";
-import { matchesAudience } from "./audience.ts";
+import { matchesAudience, matchesWorkspace } from "./audience.ts";
 
 const stop = new Set(("the you for this that and want new into from set use default how can please " +
   "帮我 这个 一下 一些 新的 这种 怎么 一个 给我 看看 需要 这里 今天 以后 想要 现在 模块 逻辑 什么 时候 一起 可以 我们 不是 还有 问题 默认").split(" "));
@@ -55,7 +55,7 @@ export function eligibleCard(card: MemoryCardRecord, view: RecallView): boolean 
     : view.policy.isCardValidUnder(card, view.workspaceBaseline).valid;
   return card.status === "active" &&
     isCardIfcAllowed(card, view) &&
-    (card.workspaceKey == null || card.workspaceKey === view.workspaceKey) &&
+    matchesWorkspace(card, view.workspaceKey) &&
     (card.expiresAt == null || card.expiresAt > view.nowMs) &&
     validBaseline;
 }

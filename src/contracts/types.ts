@@ -161,6 +161,8 @@ export interface IdentityRecord {
 
 export interface SurfaceRecord {
   id: string; // e.g. "private", "group:lab"
+  title: string | null;
+  workspaceRoot: string | null;
   identityId: string;
   audienceKind: SurfaceAudienceKind;
   allowedScopes: ScopeTag[];
@@ -660,6 +662,9 @@ export interface BranchProjectionInput {
 }
 
 export interface ProjectedModelRequest {
+  /** Display metadata derived from the same authorized chain as the model context. */
+  timelineFolds?: Array<ContextViewFold & { foldId: string; createdAt: number }>;
+  messageZones?: Array<"zone0" | "zone1_fold" | "zone1_verbatim" | "zone2_tail">;
   frozenTokens?: number;
   liveTailTokens?: number;
   /** Private mapping for compiling the numeric compact suffix. */
