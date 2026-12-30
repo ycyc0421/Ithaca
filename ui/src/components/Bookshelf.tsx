@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react"
 import { api } from "../api/client.ts";
 import type { AudienceKind, DeskSummary } from "../api/types.ts";
 import { audienceTag, relativeTime, tildify } from "../lib/format.ts";
+import { desktop } from "../platform/desktop.ts";
 import { FolderBrowser } from "./FolderBrowser.tsx";
 
 export function Bookshelf({
@@ -155,6 +156,7 @@ export function DeskCreator({
   const [groupName, setGroupName] = useState("");
   const [withFolder, setWithFolder] = useState(false);
   const [folder, setFolder] = useState<string | null>(null);
+  const [browserKey, setBrowserKey] = useState(0);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -218,7 +220,25 @@ export function DeskCreator({
           <input type="radio" name="folder" checked={withFolder} onChange={() => setWithFolder(true)} />
           摊开一个文件夹
         </label>
-        {withFolder && <FolderBrowser value={folder} onChange={setFolder} />}
+        {withFolder && desktop.isDesktop && (
+          <div className="native-pick">
+            <button
+              type="button"
+              className="ink-button"
+              onClick={async () => {
+                const picked = await desktop.pickDirectory(folder);
+                if (!picked) return;
+                setFolder(picked);
+                // Re-open the inline browser at the chosen folder so both views agree.
+                setBrowserKey((k) => k + 1);
+              }}
+            >
+              选择本地文件夹…
+            </button>
+            <span className="muted">{folder ? `已选：${folder}` : "或在下面逐层找"}</span>
+          </div>
+        )}
+        {withFolder && <FolderBrowser key={browserKey} value={folder} onChange={setFolder} />}
       </fieldset>
 
       {error && <p className="fb-error">{error}</p>}

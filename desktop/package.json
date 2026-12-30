@@ -1,0 +1,24 @@
+{
+  "name": "@ithaca/desktop",
+  "productName": "Ithaca",
+  "desktopName": "ithaca.desktop",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Ithaca native desktop shell — a thin Electron window around the local study daemon.",
+  "main": "dist/main.cjs",
+  "scripts": {
+    "build": "bun build src/main.ts --outfile dist/main.cjs --target node --format cjs --external electron && bun build src/preload.ts --outfile dist/preload.cjs --target node --format cjs --external electron",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "node --test \"tests/**/*.test.ts\"",
+    "start": "node ../src/cli/main.ts app --wait",
+    "download-electron": "node node_modules/electron/install.js",
+    "stage": "node scripts/stage-sidecar.mjs",
+    "dist": "pnpm run build && node scripts/stage-sidecar.mjs && pnpm dlx electron-builder@26 --config electron-builder.json"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "electron": "^45.5.0",
+    "typescript": "^5.9.3"
+  }
+}

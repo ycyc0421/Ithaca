@@ -33,6 +33,8 @@ jobs:
         with:
           bun-version: latest
 
+      # electron is listed with `allowBuilds: false`, so this installs its
+      # TypeScript definitions only — no 120 MB binary download per run.
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
@@ -44,3 +46,23 @@ jobs:
 
       - name: Run tests on Bun
         run: pnpm run test:bun
+
+      - name: Web UI typecheck
+        run: pnpm run ui:typecheck
+
+      - name: Web UI tests
+        run: pnpm run ui:test
+
+      - name: Web UI build
+        run: pnpm run ui:build
+
+      - name: Desktop typecheck
+        run: pnpm run desktop:typecheck
+
+      - name: Desktop tests
+        run: pnpm run desktop:test
+        env:
+          ITHACA_SKIP_LOGIN_PATH: "1"
+
+      - name: Desktop build
+        run: pnpm run desktop:build

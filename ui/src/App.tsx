@@ -7,9 +7,11 @@ import { Drawer, type DrawerPage } from "./components/Drawer.tsx";
 import { Timeline } from "./components/Timeline.tsx";
 import { AudienceRibbon, TitleBar } from "./components/TitleBar.tsx";
 import { useDesk, type DeskSignal } from "./hooks/useDesk.ts";
-import { useTheme } from "./hooks/useTheme.ts";
+import { useFolderDrop } from "./hooks/useFolderDrop.ts";
+import { useReadingMode, useTheme } from "./hooks/useTheme.ts";
 import { PresenceBus } from "./lib/presence.ts";
 import { decideRoute, deskPath } from "./lib/routing.ts";
+import { desktop } from "./platform/desktop.ts";
 
 const WINDOW_ID = newId();
 
@@ -110,7 +112,7 @@ function Gate({ error }: { error: Error }) {
 }
 
 function openDeskWindow(id: string) {
-  window.open(deskPath(id), "_blank", "noopener");
+  desktop.openDeskWindow(id, deskPath(id));
 }
 
 function DeskView({
@@ -129,27 +131,28 @@ function DeskView({
   onDeskCreated: (d: DeskSummary) => void;
 }) {
   const { theme, cycle } = useTheme();
+  const readingMode = useReadingMode(theme);
   const [shelfOpen, setShelfOpen] = useState(false);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [drawerPage, setDrawerPage] = useState<DrawerPage>("work");
+  const [dropNote, setDropNote] = useState<string | null>(null);
   const presence = useRef<PresenceBus | null>(null);
   const unseen = useRef(0);
+  const desksRef = useRef(desks);
+  desksRef.current = desks;
 
   const onSignal = useCallback((s: DeskSignal) => {
     const away = document.hidden || !document.hasFocus();
     if (!away) return;
     unseen.current += 1;
     if (!presence.current?.canNotify()) return;
-    if (typeof Notification !== "function" || Notification.permission !== "granted") return;
-    try {
-      const n = new Notification(s.title, { body: s.body, tag: `ithaca:${s.originDeskId}:${s.kind}`, icon: "/icon.svg" });
-      n.onclick = () => {
-        window.focus();
-        n.close();
-      };
-    } catch {
-      /* some platforms only allow notifications from a service worker */
-    }
+    if (!desktop.isDesktop && (typeof Notification !== "function" || Notification.permission !== "granted")) return;
+    // Unknown origin desks count as private: the desktop shell then mutes them while an audience desk is on screen.
+    const origin = desksRef.current.find((d) => d.id === s.originDeskId);
+    desktop.notify({
+      title: s.title, body: s.body, deskId: s.originDeskId, kind: s.kind,
+      isPrivate: (origin?.audienceKind ?? "private") === "private",
+    });
   }, []);
 
   const model = useDesk(deskId, { onSignal, onDesksChanged });
@@ -193,6 +196,27 @@ function DeskView({
     if (!paper) return;
     for (const m of document.querySelectorAll<HTMLMetaElement>('meta[name="theme-color"]')) m.content = paper;
   }, [audience, theme]);
+  // Native window chrome + the shell's privacy muting follow the page's light and audience.
+  useEffect(() => {
+    desktop.setTheme(readingMode, audience);
+  }, [readingMode, audience]);
+
+  // Desktop: drop a local folder onto the Study to open (or create) its Desk.
+  const dropping = useFolderDrop(desktop.isDesktop, (path) => {
+    setDropNote("正在摊开…");
+    api
+      .createDesk({ workspaceRoot: path, reuseExistingForWorkspace: true })
+      .then(({ desk: d }) => {
+        setDropNote(null);
+        onDeskCreated(d);
+        onDesksChanged();
+        if (d.id !== deskId) openDeskWindow(d.id);
+      })
+      .catch((err: Error) => {
+        setDropNote(`摊不开：${err.message || "只能放上一个文件夹"}`);
+        setTimeout(() => setDropNote(null), 3600);
+      });
+  });
 
   const openDrawer = useCallback((page?: DrawerPage) => {
     if (page) setDrawerPage(page);
@@ -223,7 +247,7 @@ function DeskView({
 
   const send = useCallback(
     (text: string) => {
-      if (typeof Notification === "function" && Notification.permission === "default") {
+      if (!desktop.isDesktop && typeof Notification === "function" && Notification.permission === "default") {
         void Notification.requestPermission().catch(() => undefined);
       }
       void model.send(text);
@@ -245,7 +269,12 @@ function DeskView({
         : "这张桌子前有别人。这里看不到你的私事。";
 
   return (
-    <div className="app" data-audience={audience} data-drawer={drawerOpen ? "open" : "closed"}>
+    <div className="app" data-audience={audience} data-drawer={drawerOpen ? "open" : "closed"} data-dropping={dropping ? "true" : undefined}>
+      {(dropping || dropNote) && (
+        <div className="drop-cue" role="status" aria-live="polite">
+          <span>{dropNote ?? "放下文件夹，摊开一张书桌"}</span>
+        </div>
+      )}
       <AudienceRibbon desk={desk} />
       <TitleBar
         desk={desk}

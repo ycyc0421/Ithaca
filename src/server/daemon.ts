@@ -69,7 +69,8 @@ export async function startDaemon(options: DaemonOptions = {}) {
       store, global, model, hooks: options.hooks, demo: !!options.demo,
       defaultModel, availableModels: setup?.availableModels ?? [defaultModel],
     });
-    const dist = options.uiDistDir ?? fileURLToPath(new URL("../../ui/dist/", import.meta.url));
+    // ITHACA_UI_DIST lets a packaged desktop app point its compiled sidecar at the staged web UI.
+    const dist = options.uiDistDir ?? process.env.ITHACA_UI_DIST ?? fileURLToPath(new URL("../../ui/dist/", import.meta.url));
     const handler = httpHandler(service, port, info.token, dist);
     server.on("request", handler.handle);
     let closing: Promise<void> | undefined;

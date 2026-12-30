@@ -7,6 +7,7 @@ import { parseArgs } from "node:util";
 import { expandTilde, resolveIthacaPaths, type IthacaPaths } from "../config/index.ts";
 import { startDaemon } from "../server/daemon.ts";
 import { healthyDaemon, type DaemonInfo } from "../server/discovery.ts";
+import { prewarmLoginPath } from "../server/login-path.ts";
 import type { DeskSummary } from "../server/views.ts";
 
 async function attach({ homeDir, dbPath }: IthacaPaths, port?: number, demo?: boolean) {
@@ -91,6 +92,8 @@ export async function runServerCommand(command: "web" | "serve", args: string[])
   const port = values.port === undefined ? undefined : Number(values.port);
   if (port !== undefined && (!/^\d+$/.test(values.port!) || port > 65535)) throw new Error("Expected --port 0-65535");
   if (command === "serve") {
+    // Runs alongside startup so GUI-launched daemons see the login-shell PATH (≤1.5 s, never throws).
+    void prewarmLoginPath();
     const daemon = await startDaemon({ homeDir: paths.homeDir, port, demo: values.demo });
     console.log("Ithaca listening on " + daemon.url);
     const stop = () => {

@@ -86,6 +86,7 @@ function parseArgs(argv: string[]): CliFlags {
           "Usage: ithaca [options]",
           "       ithaca serve [--port <n>] [--home <dir>] [--demo]",
           "       ithaca web [--app] [--port <n>] [--desk <id>] [--workspace <dir>] [--no-open]",
+          "       ithaca app [workspaceDir] [--demo] [--home <dir>]   Native desktop window (Electron)",
           "  --home <dir>              Override ~/.ithaca directory (or set ITHACA_HOME)",
           "  --init-config             Create starter ~/.ithaca/config.json and exit",
           "  --demo                    Run offline interactive walkthrough (uses data/demo.sqlite)",
@@ -194,6 +195,11 @@ async function main(): Promise<void> {
   if (command === "web" || command === "serve") {
     const { runServerCommand } = await import("./server.ts");
     await runServerCommand(command, args);
+    return;
+  }
+  if (command === "app") {
+    const { runAppCommand } = await import("./desktop-launch.ts");
+    await runAppCommand(args);
     return;
   }
   const flags = parseArgs(process.argv.slice(2));

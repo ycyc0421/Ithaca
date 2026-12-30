@@ -1,5 +1,10 @@
 packages:
   - ui
+  - desktop
 
 allowBuilds:
   protobufjs: false
+  # Install only Electron's TypeScript definitions; `ithaca app` resolves a
+  # runtime binary (ITHACA_ELECTRON_PATH, a local download, or PATH) instead
+  # of fetching ~120 MB on every `pnpm install`.
+  electron: false
