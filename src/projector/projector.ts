@@ -88,13 +88,11 @@ function renderEvent(event: EventRecord, eligibleIds: Set<string>): UserMessage 
       const { recentUntrustedTokens, workspaceBaseline, workMode, ...context } = payload as ForkContextPayload;
       context.injectedCardIds = context.injectedCardIds.filter(id => eligibleIds.has(id));
       context.injectedCardSnippets = context.injectedCardSnippets.filter(card => eligibleIds.has(card.cardId));
-      const directive = workMode === "read_only"
-        ? "Read-only verification branch. Check the request against current workspace files and run non-destructive checks/tests without modifying project files, then report concrete findings."
-        : workMode === "direct"
-          ? "Direct work branch. Changes apply in place. Report changes and verification."
-          : workMode === "isolated"
-            ? "Isolated work branch. Stage changes for review and report results."
-            : "";
+      const directive = workMode === "direct"
+        ? "Direct work branch. Changes apply in place. Report changes and verification."
+        : workMode === "isolated"
+          ? "Isolated work branch. Stage changes for review and report results."
+          : "";
       return user([directive, dataBlock("fork_context", context)].filter(Boolean).join("\n"), createdAt);
     }
     default:
@@ -136,7 +134,7 @@ function replay(events: EventRecord[], groups: BranchProjectionInput["toolInvoca
 
   const messages: Message[] = [];
   const replayedIds = new Set<string>();
-  const userMessages = new Map<string, UserMessage>();
+  const recallTurns: { event: EventRecord; message: UserMessage }[] = [];
   let trailingReceipts = 0;
   let omittedOpenToolGroupsCount = 0;
   for (const event of events) {
@@ -157,14 +155,16 @@ function replay(events: EventRecord[], groups: BranchProjectionInput["toolInvoca
       }
     } else {
       const message = renderEvent(event, eligibleIds);
-      if (event.kind === "user" || event.kind === "fork_context") userMessages.set(event.id, message);
+      // A new user replaces the recall window. Fork goals extend it in place.
+      if (event.kind === "user") recallTurns.length = 0;
+      if (event.kind === "user" || event.kind === "fork_context") recallTurns.push({ event, message });
       messages.push(message);
     }
     replayedIds.add(event.id);
     if (event.kind === "receipt_note" && "receiptId" in event.payload) replayedIds.add(event.payload.receiptId);
     trailingReceipts = event.kind === "receipt_note" ? trailingReceipts + 1 : 0;
   }
-  return { messages, userMessages, replayedIds, trailingReceipts, omittedOpenToolGroupsCount };
+  return { messages, recallTurns, replayedIds, trailingReceipts, omittedOpenToolGroupsCount };
 }
 
 interface Epoch {
@@ -333,23 +333,19 @@ function forTargetModel(messages: Message[], target: BranchProjectionInput["targ
 }
 
 function attachRecall(
-  input: BranchProjectionInput,
   view: RecallView,
   cards: MemoryCardRecord[],
   removed: Set<string>,
   removedById: Map<string, MemoryCardRecord>,
   visible: EventRecord[],
-  turn: EventRecord,
   stream: ReturnType<typeof replay>,
 ) {
-  const { branch } = input;
-  const message = stream.userMessages.get(turn.id)!;
-  const query = turn.kind === "fork_context" ? (turn.payload as ForkContextPayload).goal : (turn.payload as UserEventPayload).text;
+  const firstTurn = stream.recallTurns[0]!.event;
   const stale = new Map<string, number>();
   const assistantNumberAfterEvent = new Map<string, number>();
   let assistantNumber = 0;
   let pendingEventIds: string[] = [];
-  let turnCardIds: string[] | undefined;
+  const recalledByBranch = new Map<string, string[]>();
   for (const event of visible) {
     if (event.kind !== "assistant") {
       if (stream.replayedIds.has(event.id)) pendingEventIds.push(event.id);
@@ -360,15 +356,17 @@ function attachRecall(
     for (const id of pendingEventIds) assistantNumberAfterEvent.set(id, assistantNumber);
     pendingEventIds = [];
     const { recalledCardIds } = event.payload as AssistantEventPayload;
-    if (event.seq > turn.seq && event.branchId === branch.id) turnCardIds ??= recalledCardIds;
+    if (event.seq > firstTurn.seq && recalledCardIds && !recalledByBranch.has(event.branchId)) {
+      recalledByBranch.set(event.branchId, recalledCardIds);
+    }
     for (const id of recalledCardIds ?? []) if (removed.has(id)) stale.set(id, assistantNumber);
   }
   for (const rc of removedById.values()) {
     if (stale.has(rc.id)) continue;
-    const hitRef = rc.evidenceRefs.find(ref => ref !== turn.id && stream.replayedIds.has(ref));
+    const hitRef = rc.evidenceRefs.find(ref => ref !== firstTurn.id && stream.replayedIds.has(ref));
     if (hitRef) stale.set(rc.id, assistantNumberAfterEvent.get(hitRef) ?? 0);
   }
-    const overrides = [...stale].reverse().map(([id, number]) => {
+  const overrides = [...stale].reverse().map(([id, number]) => {
     const rc = removedById.get(id);
     const next = cards.find(card =>
       card.supersedesCardId === id ||
@@ -377,16 +375,23 @@ function attachRecall(
     const detail = rc ? " (" + escapeMemory(rc.title + " — " + rc.body) + ")" : "";
     return '<' + tag + ' id="' + escapeMemory(id) + '" assistant="' + number + '">Disregard earlier preference' + detail + ".</" + tag + ">";
   });
-  const { selected, text } = selectPassiveRecallCards({
-    ...view, query, cards, replayedIds: stream.replayedIds, overrides, turnCardIds,
-  });
-  if (text && typeof message.content === "string") {
-    message.content = [{ type: "text", text: message.content }, { type: "text", text }];
+  const recalledIds = new Set<string>();
+  const exposedRemovedSecrecy: string[] = [];
+  for (const { event: turn, message } of stream.recallTurns) {
+    const query = turn.kind === "fork_context" ? (turn.payload as ForkContextPayload).goal : (turn.payload as UserEventPayload).text;
+    const { selected, text } = selectPassiveRecallCards({
+      ...view, query, cards, replayedIds: stream.replayedIds, suppressedIds: recalledIds,
+      overrides: turn === firstTurn ? overrides : [], turnCardIds: recalledByBranch.get(turn.branchId),
+    });
+    if (text && typeof message.content === "string") {
+      message.content = [{ type: "text", text: message.content }, { type: "text", text }];
+      if (turn === firstTurn) {
+        for (const id of stale.keys()) exposedRemovedSecrecy.push(...(removedById.get(id)?.secrecy ?? []));
+      }
+    }
+    for (const row of selected) recalledIds.add(row.card.id);
   }
-  const exposedRemovedSecrecy = text
-    ? [...stale.keys()].flatMap(id => removedById.get(id)?.secrecy ?? [])
-    : [];
-  return { recalledIds: selected.map(row => row.card.id), exposedRemovedSecrecy };
+  return { recalledIds: [...recalledIds], exposedRemovedSecrecy };
 }
 
 export class DefaultProjector implements Projector {
@@ -485,19 +490,19 @@ export class DefaultProjector implements Projector {
     const compactionTaint = new Set<string>();
     let recalledCardIds: string[] = [];
     if (input.suffixInstruction?.kind !== "distill") {
-      const turn = visible.findLast(event => event.branchId === branch.id && stream.userMessages.has(event.id));
+      const firstTurn = stream.recallTurns.at(-1)?.event.branchId === branch.id ? stream.recallTurns[0] : undefined;
       const transient = explicit.filter(card => !card.pinned &&
         (!card.evidenceRefs.length || !card.evidenceRefs.every(id => stream.replayedIds.has(id))));
       const index = memoryIndex(transient, budget - memory.cost);
       if (index.header) {
         // Keep the index fixed as assistant replies and tool results extend this turn.
-        const position = turn ? stream.messages.indexOf(stream.userMessages.get(turn.id)!)
+        const position = firstTurn ? stream.messages.indexOf(firstTurn.message)
           : stream.messages.length - stream.trailingReceipts;
         stream.messages.splice(position, 0, index.header);
         for (const id of index.ids) activeCardIds.add(id);
       }
-      if (turn && (role === "main" || role === "work")) {
-        const attached = attachRecall(input, view, cards, removed, removedById, visible, turn, stream);
+      if (firstTurn && (role === "main" || role === "work")) {
+        const attached = attachRecall(view, cards, removed, removedById, visible, stream);
         recalledCardIds = attached.recalledIds;
         for (const id of recalledCardIds) activeCardIds.add(id);
         for (const scope of attached.exposedRemovedSecrecy) compactionTaint.add(scope);

@@ -2,7 +2,7 @@ import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node
 import { join, resolve } from "node:path";
 import { DatabaseSync, type SQLOutputValue, type StatementSync } from "node:sqlite";
 import { threadId } from "node:worker_threads";
-import { DEFAULT_SYSTEM_PROMPT, LEGACY_DEFAULT_SYSTEM_PROMPT } from "../config/config.ts";
+import { DEFAULT_SYSTEM_PROMPT, LEGACY_DEFAULT_SYSTEM_PROMPTS } from "../config/config.ts";
 import { forbiddenMemoryDomain, sharesAutoFactTopic } from "../policy/auto-memory.ts";
 import { createWorkspaceView, removeResolvedPatches } from "../workspace/index.ts";
 import { canonicalJson, estimateTokens, newId, requestFingerprint, sha256Hex } from "../contracts/ids.ts";
@@ -405,8 +405,9 @@ export class SqliteIthacaStore implements IthacaStore {
         id,
       );
       if (systemPrompt === DEFAULT_SYSTEM_PROMPT) {
-        this.run("UPDATE identities SET system_prompt = ? WHERE id = ? AND system_prompt = ?",
-          DEFAULT_SYSTEM_PROMPT, id, LEGACY_DEFAULT_SYSTEM_PROMPT);
+        const placeholders = LEGACY_DEFAULT_SYSTEM_PROMPTS.map(() => "?").join(", ");
+        this.run(`UPDATE identities SET system_prompt = ? WHERE id = ? AND system_prompt IN (${placeholders})`,
+          DEFAULT_SYSTEM_PROMPT, id, ...LEGACY_DEFAULT_SYSTEM_PROMPTS);
       }
       if (capabilities) {
         const json = JSON.stringify(capabilities);

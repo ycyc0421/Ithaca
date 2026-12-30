@@ -273,10 +273,21 @@ describe("role-scoped tools", () => {
     assert.deepEqual(names("main", "auto_fold"), all);
   });
 
-  it("describes fork isolation, scope and scheduling to the model", () => {
+  it("describes fork according to the available tools and exposes only goal, scope and scheduling", () => {
     const tool = registry.getDefinition("fork")!.tool;
-    assert.match(tool.description, /from='here'.*from='turn_start'.*readOnly=true/);
+    const delegation = "Delegate file edits, builds, or multi-step shell work to an isolated work branch and return its report.";
+    const isolation = "Delegate a self-contained sub-task to a separate branch only when isolating heavy trial-and-error output from your current context. Handle normal implementation, debugging, and verification directly without forking.";
+    for (const foregroundWriteMode of ["fork_only", "auto_fold"] as const) {
+      const tools = createToolRegistry({ foregroundWriteMode });
+      for (const role of ["main", "work"] as const) {
+        const projected = tools.getToolsForBranch({
+          role, capabilities, forkMode: "model_assisted", depth: role === "main" ? 0 : 1,
+        }).find(item => item.name === "fork")!;
+        assert.equal(projected.description, role === "main" && foregroundWriteMode === "fork_only" ? delegation : isolation);
+      }
+    }
     const { properties: props } = tool.parameters as { properties: Record<string, { description: string }> };
+    assert.deepEqual(Object.keys(props).sort(), ["goal", "mode", "scopePaths"]);
     assert.match(props.goal!.description, /result/);
     assert.match(props.scopePaths!.description, /workspace-relative/);
     assert.match(props.mode!.description, /foreground.*default.*waits.*background.*immediately/);

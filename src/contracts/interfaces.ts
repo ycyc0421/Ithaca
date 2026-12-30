@@ -650,8 +650,6 @@ export interface ToolRuntimeContext {
   signal?: AbortSignal;
   readArtifact?: (id: string) => { content: string; secrecy: ScopeTag[] };
   onForkRequest?: (args: {
-    from?: "here" | "current" | "turn_start";
-    readOnly?: boolean;
     goal: string;
     scopePaths?: string[];
     mode?: "background" | "foreground";
@@ -757,7 +755,6 @@ export interface IthacaHarness {
     workspaceMode?: WorkspaceMode;
     targetSurfaceId?: string;
     worldSource?: "anchor" | "parent_live";
-    readOnly?: boolean;
     budgetLimit?: Partial<BudgetLimits>;
   }): BranchRecord;
   split(input: SplitForegroundInput): SplitForegroundResult;

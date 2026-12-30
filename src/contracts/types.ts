@@ -345,7 +345,7 @@ export interface ForkContextPayload {
   workspaceBaseline?: Record<string, string>;
   goal: string;
   workInstructions?: string;
-  workMode?: "direct" | "isolated" | "read_only";
+  workMode?: "direct" | "isolated";
   injectedCardIds: string[];
   injectedCardSnippets: Array<{
     cardId: string;

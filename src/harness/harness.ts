@@ -243,8 +243,8 @@ export class DefaultIthacaHarness implements IthacaHarness {
   private readonly sessionOverlays = new Map<string, WorkspaceOverlayMap>();
   private readonly abortControllers = new Map<string, AbortController>();
   private readonly splitAnchors = new Map<string, string>();
-  private readonly turnStartAnchors = new Map<string, string>();
   private readonly preCallAnchors = new Map<string, string>();
+  private readonly foregroundForks = new Set<string>();
   private readonly lastPrefixDigest = new Map<string, string>();
   private readonly activeBackgroundTasks = new Map<string, Promise<void>>();
   private readonly suffixControllers = new Map<string, { kind: "distill" | "compact"; controller: AbortController }>();
@@ -431,7 +431,7 @@ export class DefaultIthacaHarness implements IthacaHarness {
 
   launchBackgroundWork(
     branchId: string,
-    opts?: { autoPropose?: boolean; autoDistill?: boolean; readOnly?: boolean },
+    opts?: { autoPropose?: boolean; autoDistill?: boolean },
   ): Promise<void> {
     const existing = this.activeBackgroundTasks.get(branchId);
     if (existing) return existing;
@@ -442,13 +442,7 @@ export class DefaultIthacaHarness implements IthacaHarness {
         if (!answer || (answer.payload as { message: AssistantMessage }).message.stopReason === "toolUse") return;
         const finished = this.store.getBranch(branchId);
         if (finished && finished.lifecycleStatus === "active" && finished.headEventId) {
-          if (opts?.readOnly && finished.parentBranchId) {
-            this.store.enqueueInbox({
-              identityId: this.identityId, targetBranchId: finished.parentBranchId, sourceEventId: answer.id,
-              deliveryKind: "fault_result", secrecy: answer.secrecy,
-              payload: { status: "verified", note: this.forkReport(answer).summary },
-            });
-          } else if (opts?.autoDistill ?? this.autoDistillBackground) {
+          if (opts?.autoDistill ?? this.autoDistillBackground) {
             await this.distill(branchId);
           } else if (opts?.autoPropose ?? this.autoProposeBackground) {
             this.finalizeWorkProposal(branchId);
@@ -463,7 +457,6 @@ export class DefaultIthacaHarness implements IthacaHarness {
         });
       } finally {
         this.activeBackgroundTasks.delete(branchId);
-        if (opts?.readOnly) removeWorktree(this.requireBranch(branchId), this.store);
       }
     })();
     this.activeBackgroundTasks.set(branchId, task);
@@ -574,12 +567,11 @@ export class DefaultIthacaHarness implements IthacaHarness {
   }
 
   getPreWorkAnchor(branchId: string): string | undefined {
-    return this.splitAnchors.get(branchId) ?? this.turnStartAnchors.get(branchId);
+    return this.splitAnchors.get(branchId);
   }
 
   private clearTurnAnchors(branchId: string): void {
     this.splitAnchors.delete(branchId);
-    this.turnStartAnchors.delete(branchId);
     this.preCallAnchors.delete(branchId);
   }
 
@@ -623,7 +615,6 @@ export class DefaultIthacaHarness implements IthacaHarness {
       workspaceMode?: WorkspaceMode;
       targetSurfaceId?: string;
       worldSource?: "anchor" | "parent_live";
-      readOnly?: boolean;
       budgetLimit?: Partial<BudgetLimits>;
       scopeTags?: ScopeTag[];
       workspaceBaseline?: Record<string, string>;
@@ -676,11 +667,7 @@ export class DefaultIthacaHarness implements IthacaHarness {
       opts.requestedCapabilities,
       { role, workspaceMode, revokedScopes: identity.revokedScopes },
     );
-    // Strip structured write/commit/fork capabilities on read-only verification branches,
-    // while keeping bash in shell-capable modes (worktree_copy and foreground-serialized direct) to run tests/compilers.
-    const attenuated = isolateWorkspace ? [] : opts.readOnly
-      ? grants.filter(cap => cap.kind === "fs.read" || (cap.kind === "exec.bash" && workspaceMode !== "virtual_overlay"))
-      : grants;
+    const attenuated = isolateWorkspace ? [] : grants;
     const coherence = this.policy.validateWorkspaceCapabilityCoherence(attenuated, workspaceMode);
     if (!coherence.ok) throw new PolicyDeniedError(coherence.reason);
 
@@ -715,7 +702,7 @@ export class DefaultIthacaHarness implements IthacaHarness {
       recent.secrecy,
     );
 
-    const workMode = opts.readOnly ? "read_only" : workspaceMode === "direct" ? "direct" : "isolated";
+    const workMode = workspaceMode === "direct" ? "direct" : "isolated";
     const forkContext: ForkContextPayload = {
       recentUntrustedTokens: recent.tokens,
       workspaceBaseline: opts.workspaceBaseline,
@@ -1275,7 +1262,6 @@ export class DefaultIthacaHarness implements IthacaHarness {
       });
     }
 
-    this.turnStartAnchors.set(targetBranchId, this.anchor(targetBranchId).id);
     const assistantEvent = await this.runBranch(targetBranchId);
     return { branchId: targetBranchId, didSplit, workerBranchId, assistantEvent };
   }
@@ -1361,12 +1347,15 @@ export class DefaultIthacaHarness implements IthacaHarness {
       const added = cards.flatMap(card => card?.secrecy ?? []).filter(scope => !branch.taint.includes(scope));
       if (added.length) input.branch = this.store.updateBranchTaint(branch.id, added);
       const reasoningEffort = input.reasoningEffort ?? this.requireIdentity().config.reasoningEffort;
-      // Borrow cache affinity only for an identical dispatched prefix, never the parent's thread.
-      const borrow = !housekeeping && branch.parentBranchId !== null && branch.budgetUsed.turns === 0 &&
-        this.lastPrefixDigest.get(branch.parentBranchId) === projected.prefixDigest;
+      // A parent may also be suspended on unrelated tools while a background child runs.
+      const parentId = branch.parentBranchId;
+      const borrow = !housekeeping && parentId !== null && (
+        (this.foregroundForks.has(branch.id) && this.requireBranch(parentId).runStatus === "suspended") ||
+        (branch.budgetUsed.turns === 0 && this.lastPrefixDigest.get(parentId) === projected.prefixDigest)
+      );
       if (!housekeeping) this.lastPrefixDigest.set(branch.id, projected.prefixDigest);
       message = (await this.model.complete({
-        ...input, role, sessionId: borrow ? branch.parentBranchId! : branch.id,
+        ...input, role, sessionId: borrow ? parentId : branch.id,
         disableContinuation: housekeeping || borrow,
         ...(reasoningEffort ? { reasoningEffort } : {}),
       })).message;
@@ -1433,9 +1422,9 @@ export class DefaultIthacaHarness implements IthacaHarness {
 
     if (this.store.listOpenToolInvocations(branchId).length === 0) {
       this.store.drainInboxAtBoundary(branchId);
-      // Workers and manually resumed runs enter here without submitUserMessage.
-      if (initial.headEventId && !this.turnStartAnchors.has(branchId)) {
-        this.turnStartAnchors.set(branchId, this.anchor(branchId).id);
+      // First turns and resumed foreground runs may lack a pre-user boundary.
+      if (initial.role === "main" && initial.headEventId && !this.splitAnchors.has(branchId)) {
+        this.splitAnchors.set(branchId, this.anchor(branchId).id);
       }
     }
 
@@ -1786,9 +1775,8 @@ export class DefaultIthacaHarness implements IthacaHarness {
           store: this.store,
           signal,
           readArtifact: id => this.readArtifact(branch, id),
-          onForkRequest: async ({ goal, scopePaths, mode = "foreground", from = "here", readOnly = from === "turn_start" }) => {
-            const anchors = from === "turn_start" ? this.turnStartAnchors : this.preCallAnchors;
-            const preAnchorId = anchors.get(branchId);
+          onForkRequest: async ({ goal, scopePaths, mode = "foreground" }) => {
+            const preAnchorId = this.preCallAnchors.get(branchId);
             if (!preAnchorId) throw new RequestConflictError("Missing pre-call anchor for fork()");
             const normalizedScopes = normalizeScopePathsForWorkspace(scopePaths, this.workspaceRootFor(branch));
             const requestedCapabilities: Capability[] | undefined = normalizedScopes?.length
@@ -1805,11 +1793,11 @@ export class DefaultIthacaHarness implements IthacaHarness {
               requestedCapabilities,
               workspaceMode: this.workWorkspaceMode,
               worldSource: "parent_live",
-              readOnly,
             });
             if (mode === "foreground" || child.workspaceMode === "direct") {
               const interrupt = () => this.abortActiveTurn(child.id);
               signal.addEventListener("abort", interrupt, { once: true });
+              this.foregroundForks.add(child.id);
               try {
                 signal.throwIfAborted();
                 const answer = await this.runBranch(child.id);
@@ -1819,8 +1807,8 @@ export class DefaultIthacaHarness implements IthacaHarness {
                   return { branchId: child.id, status: "interrupted" };
                 }
                 let proposal: ProposalRecord | null = null;
-                if (!readOnly && this.autoDistillBackground) proposal = await this.distill(child.id);
-                else if (!readOnly && this.autoProposeBackground) proposal = this.finalizeWorkProposal(child.id);
+                if (this.autoDistillBackground) proposal = await this.distill(child.id);
+                else if (this.autoProposeBackground) proposal = this.finalizeWorkProposal(child.id);
                 const revoked = this.requireIdentity().revokedScopes;
                 if (!this.policy.canFlow(answer.secrecy, surface.allowedScopes, revoked) ||
                     !this.policy.canFlow(answer.secrecy, branch.secrecyCeiling, revoked)) {
@@ -1837,11 +1825,11 @@ export class DefaultIthacaHarness implements IthacaHarness {
                 };
               } finally {
                 signal.removeEventListener("abort", interrupt);
-                if (readOnly) removeWorktree(child, this.store);
+                this.foregroundForks.delete(child.id);
               }
             }
-            if (readOnly || this.autoDistillBackground || this.autoProposeBackground) {
-              void this.launchBackgroundWork(child.id, { readOnly });
+            if (this.autoDistillBackground || this.autoProposeBackground) {
+              void this.launchBackgroundWork(child.id);
               return { branchId: child.id, status: "running" };
             }
             return { branchId: child.id, status: "queued" };

@@ -51,7 +51,13 @@ export class DefaultToolRegistry implements ToolRegistry {
     } else {
       names = kernelRoles[role];
     }
-    return names.map(name => this.definitions.get(name)!.tool);
+    return names.map(name => {
+      const tool = this.definitions.get(name)!.tool;
+      if (name === "fork" && !names.includes("write") && !names.includes("bash")) {
+        return { ...tool, description: "Delegate file edits, builds, or multi-step shell work to an isolated work branch and return its report." };
+      }
+      return tool;
+    });
   }
 }
 

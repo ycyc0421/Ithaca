@@ -494,6 +494,38 @@ test("only latest user has Zone 2, stable through tools and compact, stripped fo
   assert.doesNotMatch(JSON.stringify(model.capturedCalls.at(-1)!.projected.context), /memory_retraction/);
 });
 
+test("fork preserves the user memory index and recall and appends only new goal recall", async () => {
+  const { store, identityId, surface, fact, send, model, root } = setup();
+  store.createMemoryCard({
+    identityId, scope: "project", title: "Storage", body: "References", status: "active",
+    audienceId: surface.id, evidenceKind: "user_confirmation", evidenceRefs: [], secrecy: [],
+  });
+  const parentCard = fact("regression");
+  const goalCard = fact("packaging");
+  writeFileSync(join(root, "file"), "observed");
+  const read = assistantToolCalls([{ name: "read", arguments: { path: "file" } }]);
+  model.enqueueForRole("main", read, assistantToolCalls([{ name: "fork", arguments: {
+    goal: "Run regression and packaging",
+  } }]), assistantText("done"));
+  model.enqueueForRole("work", read, assistantText("built"));
+  await send("Run regression");
+  const parent = model.capturedCalls[1]!.projected;
+  assert.match(String(parent.context.messages[0]!.content), /<memory_index>/);
+  assert.deepEqual(parent.recalledCardIds, [parentCard.id]);
+  assert.match(JSON.stringify(parent.context.messages[1]), /recalled_context.*Use regression/);
+  const workers = model.capturedCalls.filter(call => call.branch.role === "work");
+  assert.equal(workers.length, 2);
+  for (const { projected } of workers) {
+    const boundary = parent.context.messages.length;
+    assert.equal(JSON.stringify(projected.context.messages.slice(0, boundary)), JSON.stringify(parent.context.messages));
+    assert.deepEqual(projected.recalledCardIds, [parentCard.id, goalCard.id]);
+    const context = projected.context.messages[boundary]!;
+    assert.ok(Array.isArray(context.content));
+    assert.match(JSON.stringify(context.content[1]), /recalled_context.*Use packaging/);
+    assert.doesNotMatch(JSON.stringify(context.content[1]), /Use regression/);
+  }
+});
+
 test("explicit pinned header stays capped while recalled secrecy reaches branch, tools and assistant", async () => {
   const { store, identityId, harness, branch, model, fact, append, root } = setup();
   for (let i = 0; i < 8; i++) {
