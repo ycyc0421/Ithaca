@@ -136,7 +136,16 @@ export class DeskService {
     const harness = createHarness({
       store: this.store, identityId: this.identityId, workspaceRoot: surface.workspaceRoot,
       policy: this.policy, projector: createProjector(this.policy), model, hooks,
-      tools: createToolRegistry({ foregroundWriteMode: config.foregroundWriteMode }),
+      tools: createToolRegistry({
+        foregroundWriteMode: config.foregroundWriteMode,
+        workWorkspaceMode: demo ? "virtual_overlay" : config.workWorkspaceMode,
+        shellSurface: config.shellSurface,
+        defaultYieldMs: config.defaultYieldMs,
+        enableScratch: config.enableScratch,
+        forkPromptVariant: config.forkPromptVariant,
+        forkPromptLocation: config.forkPromptLocation,
+        disableOptionalFork: config.disableOptionalFork,
+      }),
       deskConfig: {
         ...config.identityConfigBase,
         defaultModel: demo || this.modelChosen ? defaultModel : config.explicitModel ?? defaultModel,
@@ -147,6 +156,13 @@ export class DeskService {
       autoProposeBackground: true, autoDistillBackground: config.autoDistillBackground,
       autoCompactBackground: config.autoCompactBackground,
       workWorkspaceMode: demo ? "virtual_overlay" : config.workWorkspaceMode,
+      shellSurface: config.shellSurface,
+      defaultYieldMs: config.defaultYieldMs,
+      enableScratch: config.enableScratch,
+      bwrapMode: config.bwrapMode,
+      unattendedExitPolicy: config.unattendedExitPolicy,
+      forkPromptVariant: config.forkPromptVariant,
+      forkPromptLocation: config.forkPromptLocation,
       proposalJoinMode: demo ? "review" : config.proposalJoinMode,
     });
     harness.onEvent(event => this.publish(surface, event));
@@ -432,5 +448,6 @@ export class DeskService {
     for (const harness of this.harnesses.values()) harness.abortAllTurns("Daemon shutting down");
     await Promise.allSettled(this.pending);
     await Promise.allSettled(Array.from(this.harnesses.values(), harness => harness.waitForBackgroundWork()));
+    await Promise.allSettled(Array.from(this.harnesses.values(), harness => harness.reapAllShellSessions()));
   }
 }

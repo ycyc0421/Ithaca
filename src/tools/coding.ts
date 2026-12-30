@@ -223,7 +223,7 @@ const edit = defineTool<{ path: string; oldText: string; newText: string }>({
   }, ["path", "oldText", "newText"]),
 }, false, ({ path, oldText, newText }, ctx) => writeStatus(ctx.workspace.editFile(path, oldText, newText)));
 
-const bash = defineTool<{ command: string; timeoutMs?: number }>({
+const legacyBash = defineTool<{ command: string; timeoutMs?: number }>({
   name: "bash", description: "Run a command with bash -c in the workspace root (fresh shell per call; cd and exports do not persist). Returns stdout, then stderr, plus exit status on failure or empty output; long output is middle-truncated with a read(artifact:<id>) continuation. Timeout kills the process group. Start background servers or jobs detached with stdio redirected (nohup CMD >/tmp/job.log 2>&1 </dev/null &) and inspect the log separately.",
   parameters: parameters({ command: nonempty, timeoutMs: { ...positive, maximum: 600_000, description: "Timeout in milliseconds (default 120000, maximum 600000)." } }, ["command"]),
 }, false, ({ command, timeoutMs }, ctx) => {
@@ -330,4 +330,172 @@ const bash = defineTool<{ command: string; timeoutMs?: number }>({
   });
 });
 
-export const codingTools = [read, ls, find, grep, write, edit, bash];
+interface ShellArgs {
+  command?: string;
+  sessionId?: string;
+  background?: boolean;
+  yieldMs?: number;
+  stdin?: string;
+  closeStdin?: boolean;
+  stdinMode?: "closed" | "pipe" | "tty";
+  signal?: "SIGINT" | "SIGTERM" | "SIGKILL";
+  timeoutMs?: number;
+  workspace?: "branch" | "scratch";
+}
+
+export interface CodingToolOptions {
+  shellSurface?: "s1" | "s2" | "s3";
+  defaultYieldMs?: number;
+  enableScratch?: boolean;
+}
+
+function effectiveShellCapabilities(ctx: ToolRuntimeContext, command: string) {
+  const revokedPaths = ctx.identity.revokedScopes.filter(tag => tag.startsWith("path:")).map(tag => tag.slice(5));
+  return ctx.identity.defaultCapabilities
+    .filter(cap => cap.kind === "exec.bash")
+    .flatMap(grant => ctx.branch.capabilities
+      .filter(cap => cap.kind === "exec.bash")
+      .map(request => intersectCapability(grant, request, ctx.branch.workspaceMode, revokedPaths)))
+    .filter(cap => cap?.kind === "exec.bash" && allowsCommand(command, cap));
+}
+
+function shellText(result: {
+  status: string;
+  output: string;
+  sessionId?: string;
+  exitCode?: number | null;
+  signalName?: string | null;
+  timedOut?: boolean;
+  revoked?: boolean;
+}, ctx: ToolRuntimeContext): ToolExecutionResult {
+  const parts = [result.output];
+  if (result.status === "running") parts.push("[sessionId: " + (result.sessionId ?? "") + "]");
+  else if (result.revoked) parts.push("[shell session revoked]");
+  else if (result.timedOut) parts.push("[timed out and process group terminated]");
+  else if (result.signalName) parts.push("[signal: " + result.signalName + "]");
+  else if (result.exitCode !== undefined && result.exitCode !== 0) parts.push("[exit code: " + String(result.exitCode) + "]");
+  const text = parts.filter(Boolean).join("\n") || "(exit 0, no output)";
+  return output(ctx, text, !!result.revoked || !!result.timedOut || (result.exitCode !== undefined && result.exitCode !== 0) || !!result.signalName);
+}
+
+function shellSchema(surface: "s1" | "s2" | "s3", enableScratch: boolean) {
+  if (surface === "s3") {
+    const properties: Record<string, object> = {
+      command: nonempty,
+      yieldMs: { ...positive, maximum: 86_400_000 },
+      stdinMode: { type: "string", enum: ["closed", "pipe", "tty"] },
+      timeoutMs: { ...positive, maximum: 600_000, description: "Optional hard-kill timer." },
+    };
+    if (enableScratch) properties.workspace = { type: "string", enum: ["branch", "scratch"] };
+    return parameters(properties, ["command"]);
+  }
+  const properties: Record<string, object> = {
+    command: nonempty,
+    sessionId: nonempty,
+    yieldMs: { ...positive, maximum: 86_400_000 },
+    stdin: { type: "string" },
+    closeStdin: { type: "boolean" },
+    stdinMode: { type: "string", enum: ["closed", "pipe", "tty"] },
+    signal: { type: "string", enum: ["SIGINT", "SIGTERM", "SIGKILL"] },
+    timeoutMs: { ...positive, maximum: 600_000, description: "Optional hard-kill timer." },
+  };
+  if (surface === "s2") properties.background = { type: "boolean" };
+  if (enableScratch) properties.workspace = { type: "string", enum: ["branch", "scratch"] };
+  return parameters(properties, []);
+}
+
+function shellDescription(surface: "s1" | "s2" | "s3", defaultYieldMs: number) {
+  const stdin = " stdinMode may be closed, pipe, or tty.";
+  if (surface === "s2") {
+    return "Run a shell command in the workspace. Commands wait for completion by default. Set background:true to return after yieldMs (default 2000ms) while the process continues under its sessionId. Calling with sessionId continues that session." + stdin + " timeoutMs is an optional hard-kill timer.";
+  }
+  if (surface === "s3") {
+    return "Run a shell command in the workspace. The default observation window is " + defaultYieldMs + "ms. Yielding returns a sessionId without killing the process. Continue with bash_session." + stdin + " timeoutMs is an optional hard-kill timer.";
+  }
+  return "Run a shell command in the workspace. yieldMs is the primary observation window (default " + defaultYieldMs + "ms). Yielding returns a sessionId without killing the process. Calling with sessionId and no yieldMs waits until exit with streaming silent heartbeats. timeoutMs is an optional hard-kill timer only when actual termination is desired." + stdin;
+}
+
+function createShellTools(options: CodingToolOptions = {}) {
+  const surface = options.shellSurface ?? "s1";
+  const defaultYieldMs = options.defaultYieldMs ?? 120_000;
+  const enableScratch = options.enableScratch ?? false;
+  const bash = defineTool<ShellArgs>({
+    name: "bash",
+    description: shellDescription(surface, defaultYieldMs),
+    parameters: shellSchema(surface, enableScratch),
+  }, false, async (args, ctx) => {
+    if (!ctx.processManager) {
+      if (!args.command) return { text: "A command is required.", isError: true };
+      return legacyBash.execute({ command: args.command, ...(args.timeoutMs !== undefined ? { timeoutMs: args.timeoutMs } : {}) }, ctx);
+    }
+    if (ctx.workspace.mode === "virtual_overlay") return { text: "Shell execution is disabled in virtual_overlay mode.", isError: true };
+    if (ctx.identity.revokedScopes.includes("cap:bash")) return { text: "Shell execution has been revoked.", isError: true };
+    if (hasStaleShellAccess(ctx.branch, ctx.identity.revokedScopes)) return { text: "Path access changed. Fork a fresh worktree before running shell commands.", isError: true };
+    const live = args.sessionId ? ctx.processManager.getAuthSnapshot(args.sessionId) : undefined;
+    const command = args.command ?? live?.command;
+    if (!command) return { text: "A command or live sessionId is required.", isError: true };
+    const effective = effectiveShellCapabilities(ctx, command);
+    if (!effective.length) return { text: "Shell execution is not authorized.", isError: true };
+    if (!effective.some(cap => cap?.kind === "exec.bash" && cap.network)) {
+      return { text: "Shell execution with network:false requires an isolated network sandbox.", isError: true };
+    }
+    ctx.signal?.throwIfAborted();
+    const manager = ctx.processManager;
+    const deadlineAt = ctx.deadlineAt ?? null;
+    const hardTimeoutMs = args.timeoutMs === undefined ? undefined : Math.min(args.timeoutMs, 600_000);
+    if (args.sessionId) {
+      if (!live || live.identityId !== ctx.identity.id || live.surfaceId !== ctx.surface.id || live.branchId !== ctx.branch.id ||
+          live.executionGeneration !== ctx.branch.executionGeneration || hasStaleShellAccess(ctx.branch, ctx.identity.revokedScopes)) {
+        return { text: "Shell session is unavailable or no longer authorized.", isError: true };
+      }
+      const result = await manager.continueSession({
+        sessionId: args.sessionId, identityId: ctx.identity.id, surfaceId: ctx.surface.id, branchId: ctx.branch.id,
+        executionGeneration: ctx.branch.executionGeneration, stdin: args.stdin, closeStdin: args.closeStdin, signal: args.signal,
+        ...(args.yieldMs !== undefined ? { yieldMs: args.yieldMs } : {}), hardTimeoutMs, deadlineAt, abortSignal: ctx.signal,
+      });
+      return shellText(result, ctx);
+    }
+    const completesByDefault = surface === "s2" && args.background !== true && args.yieldMs === undefined;
+    const yieldMs = args.yieldMs ?? (surface === "s2" && args.background ? 2_000 : defaultYieldMs);
+    const result = await manager.startSession({
+      identityId: ctx.identity.id, surfaceId: ctx.surface.id, branchId: ctx.branch.id,
+      executionGeneration: ctx.branch.executionGeneration, command,
+      cwd: ctx.shellWorkspaceRoot?.(ctx.branch, args.workspace) ?? ctx.workspace.rootDir,
+      stdinMode: args.stdinMode, yieldMs: completesByDefault ? 86_400_000 : yieldMs,
+      hardTimeoutMs, deadlineAt, abortSignal: ctx.signal,
+      wrapCommand: ctx.wrapCommand?.(ctx.branch, command, ctx.shellWorkspaceRoot?.(ctx.branch, args.workspace) ?? ctx.workspace.rootDir),
+    });
+    if (result.status === "running" && completesByDefault) {
+      const completed = await manager.continueSession({
+        sessionId: result.sessionId, identityId: ctx.identity.id, surfaceId: ctx.surface.id, branchId: ctx.branch.id,
+        executionGeneration: ctx.branch.executionGeneration, hardTimeoutMs, deadlineAt, abortSignal: ctx.signal,
+      });
+      return shellText(completed, ctx);
+    }
+    if (result.status === "running" && args.stdin !== undefined) {
+      const continued = await manager.continueSession({
+        sessionId: result.sessionId, identityId: ctx.identity.id, surfaceId: ctx.surface.id, branchId: ctx.branch.id,
+        executionGeneration: ctx.branch.executionGeneration, stdin: args.stdin, closeStdin: args.closeStdin,
+        yieldMs: 1, deadlineAt, abortSignal: ctx.signal,
+      });
+      return shellText(continued, ctx);
+    }
+    return shellText(result, ctx);
+  });
+  const bashSession = defineTool<ShellArgs>({
+    name: "bash_session",
+    description: "Continue a yielded shell session. Without yieldMs, wait until exit with streaming silent heartbeats.",
+    parameters: parameters({
+      sessionId: nonempty, yieldMs: { ...positive, maximum: 86_400_000 }, stdin: { type: "string" },
+      closeStdin: { type: "boolean" }, signal: { type: "string", enum: ["SIGINT", "SIGTERM", "SIGKILL"] },
+    }, ["sessionId"]),
+  }, false, (args, ctx) => bash.execute({ ...args }, ctx));
+  return { bash, bashSession };
+}
+
+export function createCodingTools(options: CodingToolOptions = {}) {
+  const { bash, bashSession } = createShellTools(options);
+  return [read, ls, find, grep, write, edit, bash, bashSession];
+}
+
+export const codingTools = createCodingTools();

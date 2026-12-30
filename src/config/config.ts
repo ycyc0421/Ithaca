@@ -20,6 +20,8 @@ export type CompactionPolicy = IdentityConfig["compaction"];
 export type ProposalJoinMode = "auto_clean" | "review";
 export type WorkWorkspaceMode = WorkspaceMode;
 export type ForegroundWriteMode = "fork_only" | "auto_fold";
+export type ForkPromptVariant = "a_baseline" | "b_unrestricted" | "c1_inherit" | "c2_cost" | "d_lightweight" | "e_parallel";
+export type ForkPromptLocation = "tool" | "system";
 
 export const REASONING_EFFORTS: readonly ReasoningEffort[] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 
@@ -76,6 +78,9 @@ export interface IthacaUserConfig {
   enableScratch?: boolean;
   bwrapMode?: BwrapMode;
   unattendedExitPolicy?: UnattendedExitPolicy;
+  forkPromptVariant?: ForkPromptVariant;
+  forkPromptLocation?: ForkPromptLocation;
+  disableOptionalFork?: boolean;
   proposalJoinMode?: ProposalJoinMode;
   memoryNotices?: boolean;
   autoCompactBackground?: boolean;
@@ -109,6 +114,9 @@ export interface LoadedIthacaConfig {
   enableScratch: boolean;
   bwrapMode: BwrapMode;
   unattendedExitPolicy: UnattendedExitPolicy;
+  forkPromptVariant: ForkPromptVariant;
+  forkPromptLocation: ForkPromptLocation;
+  disableOptionalFork: boolean;
   proposalJoinMode: ProposalJoinMode;
   memoryNotices?: boolean;
   autoCompactBackground: boolean;
@@ -161,6 +169,7 @@ const VALID_APIS = new Set<CustomProviderApi>([
 const PROJECT_RESTRICTED_KEYS = new Set([
   "providers", "name", "systemPrompt", "memoryNotices", "reasoningEffort",
   "bwrapMode", "shellSurface", "defaultYieldMs", "enableScratch", "unattendedExitPolicy",
+  "forkPromptVariant", "forkPromptLocation", "disableOptionalFork",
 ]);
 
 const WORKSPACE_MODES: readonly WorkspaceMode[] = ["virtual_overlay", "worktree_copy", "git_worktree", "direct"];
@@ -310,6 +319,25 @@ function validateUserConfig(raw: Record<string, unknown>, filePath: string): Ith
       throw new Error('Config field "unattendedExitPolicy" in ' + filePath + ' must be none, advisory_audit, or verified_audit.');
     }
     out.unattendedExitPolicy = raw.unattendedExitPolicy;
+  }
+  if (raw.forkPromptVariant !== undefined) {
+    const variants = ["a_baseline", "b_unrestricted", "c1_inherit", "c2_cost", "d_lightweight", "e_parallel"];
+    if (typeof raw.forkPromptVariant !== "string" || !variants.includes(raw.forkPromptVariant)) {
+      throw new Error('Config field "forkPromptVariant" in ' + filePath + ' must be a supported variant.');
+    }
+    out.forkPromptVariant = raw.forkPromptVariant as ForkPromptVariant;
+  }
+  if (raw.forkPromptLocation !== undefined) {
+    if (raw.forkPromptLocation !== "tool" && raw.forkPromptLocation !== "system") {
+      throw new Error('Config field "forkPromptLocation" in ' + filePath + ' must be tool or system.');
+    }
+    out.forkPromptLocation = raw.forkPromptLocation;
+  }
+  if (raw.disableOptionalFork !== undefined) {
+    if (typeof raw.disableOptionalFork !== "boolean") {
+      throw new Error('Config field "disableOptionalFork" in ' + filePath + ' must be a boolean.');
+    }
+    out.disableOptionalFork = raw.disableOptionalFork;
   }
 
   if (raw.proposalJoinMode !== undefined) {
@@ -521,6 +549,14 @@ export function loadIthacaConfig(opts: {
   cliForkMode?: ForkMode;
   cliForegroundWorkspaceMode?: WorkspaceMode;
   cliWorkWorkspaceMode?: WorkspaceMode;
+  cliShellSurface?: ShellSurface;
+  cliDefaultYieldMs?: number;
+  cliEnableScratch?: boolean;
+  cliBwrapMode?: BwrapMode;
+  cliUnattendedExitPolicy?: UnattendedExitPolicy;
+  cliForkPromptVariant?: ForkPromptVariant;
+  cliForkPromptLocation?: ForkPromptLocation;
+  cliDisableOptionalFork?: boolean;
   env?: NodeJS.ProcessEnv;
 }): LoadedIthacaConfig {
   const env = opts.env ?? process.env;
@@ -668,11 +704,14 @@ export function loadIthacaConfig(opts: {
     foregroundWriteMode,
     foregroundWorkspaceMode,
     workWorkspaceMode,
-    shellSurface: globalCfg.shellSurface ?? "s1",
-    defaultYieldMs: globalCfg.defaultYieldMs ?? 120_000,
-    enableScratch: globalCfg.enableScratch ?? false,
-    bwrapMode: globalCfg.bwrapMode ?? "off",
-    unattendedExitPolicy: globalCfg.unattendedExitPolicy ?? "none",
+    shellSurface: opts.cliShellSurface ?? globalCfg.shellSurface ?? "s1",
+    defaultYieldMs: opts.cliDefaultYieldMs ?? globalCfg.defaultYieldMs ?? 120_000,
+    enableScratch: opts.cliEnableScratch ?? globalCfg.enableScratch ?? false,
+    bwrapMode: opts.cliBwrapMode ?? globalCfg.bwrapMode ?? "off",
+    unattendedExitPolicy: opts.cliUnattendedExitPolicy ?? globalCfg.unattendedExitPolicy ?? "none",
+    forkPromptVariant: opts.cliForkPromptVariant ?? globalCfg.forkPromptVariant ?? "a_baseline",
+    forkPromptLocation: opts.cliForkPromptLocation ?? globalCfg.forkPromptLocation ?? "tool",
+    disableOptionalFork: opts.cliDisableOptionalFork ?? globalCfg.disableOptionalFork ?? false,
     proposalJoinMode,
     memoryNotices: globalCfg.memoryNotices ?? true,
     autoCompactBackground: projectCfg.autoCompactBackground ?? globalCfg.autoCompactBackground ?? true,

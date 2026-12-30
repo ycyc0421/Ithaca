@@ -777,7 +777,7 @@ test("nested work inherits live files and taint but leaves its proposal open", a
 test("direct auto_fold forks serialize with byte-identical tools and sticky foreground cache affinity", async () => {
   const { harness, model, main, store } = fixture({ workMode: "direct", foreground: "auto_fold" });
   model.enqueueForRole("main", assistantToolCalls([{
-    name: "fork", arguments: { goal: "build", mode: "background" },
+    name: "fork", arguments: { goal: "build" },
   }]), assistantText("Finished"));
   model.enqueueForRole("work", bash("echo built > output"),
     assistantToolCalls([{ name: "read", arguments: { path: "output" } }]), assistantText("direct report"));

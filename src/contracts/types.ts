@@ -29,6 +29,7 @@ export type Capability =
 export type WorkspaceMode = "virtual_overlay" | "worktree_copy" | "git_worktree" | "direct";
 export type ShellSurface = "s1" | "s2" | "s3";
 export type ShellStdinMode = "closed" | "pipe" | "tty";
+export type ShellSignalName = "SIGINT" | "SIGTERM" | "SIGKILL";
 export type BwrapMode = "auto" | "off";
 export type UnattendedExitPolicy = "none" | "advisory_audit" | "verified_audit";
 export type ForkContextMode = "inherit" | "fresh";
@@ -51,7 +52,7 @@ export interface WorktreeManifest {
   binary: string[];
   executable?: string[];
   backend?: WorktreeBackendKind;
-  baseCommit?: string;
+  baseCommit?: string | null;
   stats?: Record<string, { size: number; mtimeMs: number; mode: number }>;
   deliverPaths?: string[];
   parentFingerprint?: Record<string, string>;
@@ -664,6 +665,7 @@ export interface ProjectionCapabilities {
 
 export interface BranchProjectionInput {
   nowMs?: number;
+  systemGuidance?: string;
   workspaceKey?: string;
   workspaceBaseline?: Record<string, string>;
   removedCardIds?: string[];

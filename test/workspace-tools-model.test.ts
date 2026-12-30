@@ -276,7 +276,6 @@ describe("role-scoped tools", () => {
 
   it("describes fork according to the available tools and exposes only goal, scope and scheduling", () => {
     const tool = registry.getDefinition("fork")!.tool;
-    const delegation = /^Delegate file edits, builds, or shell work/;
     const isolation = /^Run a self-contained sub-task.*Handle normal work directly/;
     for (const foregroundWriteMode of ["fork_only", "auto_fold"] as const) {
       const tools = createToolRegistry({ foregroundWriteMode });
@@ -284,14 +283,14 @@ describe("role-scoped tools", () => {
         const projected = tools.getToolsForBranch({
           role, capabilities, forkMode: "model_assisted", depth: role === "main" ? 0 : 1,
         }).find(item => item.name === "fork")!;
-        assert.match(projected.description, role === "main" && foregroundWriteMode === "fork_only" ? delegation : isolation);
+        assert.match(projected.description, isolation);
       }
     }
     const { properties: props } = tool.parameters as { properties: Record<string, { description: string }> };
-    assert.deepEqual(Object.keys(props).sort(), ["goal", "mode", "scopePaths"]);
+    assert.deepEqual(Object.keys(props).sort(), ["context", "deliverPaths", "goal", "mode", "scopePaths"]);
     assert.match(props.goal!.description, /result/);
     assert.match(props.scopePaths!.description, /workspace-relative/);
-    assert.match(props.mode!.description, /foreground.*default.*waits.*background.*immediately/);
+    assert.match(props.mode!.description, /Foreground waits.*Background returns/);
   });
 
   it("projects exact role sets, gating coding, execution and fork independently", () => {

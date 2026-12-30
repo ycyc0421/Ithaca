@@ -29,6 +29,10 @@ export {
 export type BackendWorkspaceMode = WorkspaceMode | "git_worktree";
 export type IsolatedBackendKind = "worktree_copy" | "git_worktree";
 
+export function isIsolatedWorktree(mode: WorkspaceMode): mode is IsolatedBackendKind {
+  return mode === "worktree_copy" || mode === "git_worktree";
+}
+
 export const LARGE_FILE_THRESHOLD_BYTES = 16 * 1024 * 1024;
 const STREAM_HASH_CHUNK_BYTES = 64 * 1024;
 const BINARY_PEEK_BYTES = 8 * 1024;

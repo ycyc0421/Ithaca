@@ -1,28 +1,18 @@
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
+import type { ShellSessionAuthSnapshot, ShellSignalName, ShellStdinMode } from "../contracts/types.ts";
+export type { ShellSessionAuthSnapshot, ShellSignalName, ShellStdinMode } from "../contracts/types.ts";
 
 // ============================================================================
 // Canonical v2.4 Types (re-exportable directly to src/contracts/types.ts)
 // ============================================================================
 
-export type ShellStdinMode = "closed" | "pipe" | "tty";
-export type ShellSignalName = "SIGINT" | "SIGTERM" | "SIGKILL";
 export type ShellSessionState =
   | "running"
   | "exited_uncollected"
   | "collected"
   | "terminated"
   | "lost";
-
-export interface ShellSessionAuthSnapshot {
-  sessionId: string;
-  identityId: string;
-  surfaceId: string;
-  branchId: string;
-  executionGeneration: number;
-  command: string;
-  stdinMode: ShellStdinMode;
-}
 
 // ============================================================================
 // Runtime Interfaces & Error Types
@@ -1917,6 +1907,11 @@ export class ProcessManager {
   getSessionState(sessionId: string): ShellSessionState | undefined {
     if (this.lostSessions.has(sessionId)) return "lost";
     return this.sessions.get(sessionId)?.state;
+  }
+
+  hasRunningSessionForBranch(branchId: string): boolean {
+    return [...this.inFlightStarts].some(record => record.branchId === branchId && !record.exited && !record.revoked) ||
+      [...this.sessions.values()].some(record => record.branchId === branchId && record.state === "running");
   }
 
   listBranchSessions(branchId: string): ShellSessionSummary[] {

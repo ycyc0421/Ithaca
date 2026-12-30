@@ -562,7 +562,7 @@ export async function executeSlashCommand(
 
     case "revoke": {
       if (!rest) return { output: ansi.yellow("Usage: /revoke <scope>  (e.g. path:**/*.env or cap:bash or project:foo)") };
-      const res = harness.store.revokeScopes(identity.id, [rest], "Revoked via CLI");
+      const res = harness.revokeScopes([rest], "Revoked via CLI");
       return {
         output: `${ansi.yellow("✓ Revoked")} ${rest} · policyVersion -> v${res.identity.policyVersion} · cards revoked: ${res.revokedCardIds.length}`,
       };

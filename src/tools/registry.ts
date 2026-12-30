@@ -1,8 +1,8 @@
 import type { Tool } from "@earendil-works/pi-ai";
-import type { ForegroundWriteMode, WorkWorkspaceMode } from "../config/config.ts";
+import type { ForkPromptLocation, ForkPromptVariant, ForegroundWriteMode, WorkWorkspaceMode } from "../config/config.ts";
 import type { ToolDefinition, ToolRegistry } from "../contracts/interfaces.ts";
-import { codingTools } from "./coding.ts";
-import { forkDescription, forkTool } from "./fork.ts";
+import { createCodingTools, type CodingToolOptions } from "./coding.ts";
+import { createForkTool, forkDescription } from "./fork.ts";
 import { kernelTools } from "./kernel.ts";
 
 const kernelRoles = {
@@ -12,19 +12,39 @@ const kernelRoles = {
   audit: ["inspect_artifact", "read_card"],
 };
 
-type RegistryOptions = { foregroundWriteMode?: ForegroundWriteMode; workWorkspaceMode?: WorkWorkspaceMode };
+type RegistryOptions = CodingToolOptions & {
+  foregroundWriteMode?: ForegroundWriteMode;
+  workWorkspaceMode?: WorkWorkspaceMode;
+  forkPromptVariant?: ForkPromptVariant;
+  forkPromptLocation?: ForkPromptLocation;
+  disableOptionalFork?: boolean;
+};
 
 export class DefaultToolRegistry implements ToolRegistry {
   private readonly foregroundWriteMode: ForegroundWriteMode;
   private readonly workWorkspaceMode?: WorkWorkspaceMode;
-  private readonly definitions = new Map(
-    [...codingTools, forkTool, ...kernelTools].map(definition => [definition.tool.name, definition]),
-  );
+  private readonly definitions: Map<string, ToolDefinition>;
+  private readonly shellSurface: "s1" | "s2" | "s3";
+  private readonly disableOptionalFork: boolean;
+  private readonly forkPromptVariant: ForkPromptVariant;
+  private readonly forkPromptLocation: ForkPromptLocation;
 
   constructor(options: RegistryOptions = {}) {
     // Preserve capability-based projection for callers without a loaded config.
     this.workWorkspaceMode = options.workWorkspaceMode;
     this.foregroundWriteMode = options.foregroundWriteMode ?? "auto_fold";
+    this.shellSurface = options.shellSurface ?? "s1";
+    this.disableOptionalFork = options.disableOptionalFork ?? false;
+    this.forkPromptVariant = options.forkPromptVariant ?? "a_baseline";
+    this.forkPromptLocation = options.forkPromptLocation ?? "tool";
+    const fork = createForkTool({
+      workWorkspaceMode: this.workWorkspaceMode,
+      variant: this.forkPromptVariant,
+      location: this.forkPromptLocation,
+    });
+    this.definitions = new Map(
+      [...createCodingTools(options), fork, ...kernelTools].map(definition => [definition.tool.name, definition]),
+    );
   }
 
   getDefinition(toolName: string): ToolDefinition | null {
@@ -47,9 +67,14 @@ export class DefaultToolRegistry implements ToolRegistry {
       }
       // Keep the parent grants available for intersection when forking work.
       if (exposeMutationAndExec && kinds.has("fs.write")) names.push("write", "edit");
-      if (exposeBash) names.push("bash");
+      if (exposeBash) {
+        names.push("bash");
+        if (this.shellSurface === "s3") names.push("bash_session");
+      }
       const canFork = capabilities.some(cap => cap.kind === "branch.fork" && cap.maxDepth > 0);
-      if (canFork && (role === "work" || forkMode === "model_assisted")) names.push("fork");
+      const suppressOptionalFork = this.disableOptionalFork && role === "main" &&
+        this.foregroundWriteMode !== "fork_only" && exposeMutationAndExec;
+      if (!suppressOptionalFork && canFork && (role === "work" || forkMode === "model_assisted")) names.push("fork");
     } else {
       names = kernelRoles[role];
     }
@@ -57,7 +82,12 @@ export class DefaultToolRegistry implements ToolRegistry {
       const tool = this.definitions.get(name)!.tool;
       if (name === "fork") {
         const canActDirectly = names.includes("write") || names.includes("bash");
-        return { ...tool, description: forkDescription(canActDirectly, this.workWorkspaceMode) };
+        return { ...tool, description: forkDescription({
+          canActDirectly,
+          mode: this.workWorkspaceMode,
+          variant: this.forkPromptVariant,
+          location: this.forkPromptLocation,
+        }) };
       }
       return tool;
     });

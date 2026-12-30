@@ -47,6 +47,9 @@ import type {
   ReasoningEffort,
   ReceiptRecord,
   ScopeTag,
+  ShellSignalName,
+  ShellStdinMode,
+  ShellSurface,
   ShellSessionAuthSnapshot,
   SurfaceAudienceKind,
   SurfaceRecord,
@@ -57,6 +60,7 @@ import type {
   WorkspaceOverlayMap,
   WorktreeManifest,
 } from "./types.ts";
+import type { ProcessManager } from "../runtime/process-manager.ts";
 
 // ============================================================================
 // Typed Domain Errors (erasableSyntaxOnly: no constructor parameter properties)
@@ -366,6 +370,7 @@ export interface IthacaStore {
     fencing?: { runId: string; executionGeneration: number },
   ): BranchRecord;
   saveWorktreeManifest(branchId: string, manifest: WorktreeManifest): void;
+  setBranchWorkspaceRef(branchId: string, workspaceRef: string): BranchRecord;
   getWorktreeManifest(branchId: string): WorktreeManifest | null;
   listAbandonedWorktrees(identityId: string): BranchRecord[];
   clearWorktree(branchId: string): void;
@@ -663,10 +668,19 @@ export interface ToolRuntimeContext {
     "createArtifact" | "getArtifact" | "readArtifactContent" | "getMemoryCard" | "listMemoryCards" | "getAncestry"
   > & Partial<Pick<IthacaStore, "readArtifactBytes" | "getBranch" | "getSurface">>;
   signal?: AbortSignal;
+  processManager?: ProcessManager;
+  shellSurface?: ShellSurface;
+  defaultYieldMs?: number;
+  enableScratch?: boolean;
+  deadlineAt?: number | null;
+  shellWorkspaceRoot?: (branch: BranchRecord, workspace?: "branch" | "scratch") => string;
+  wrapCommand?: (branch: BranchRecord, command: string, workspaceRoot: string) => { file: string; argsPrefix: string[] } | undefined;
   readArtifact?: (id: string) => { content: string; secrecy: ScopeTag[] };
   onForkRequest?: (args: {
     goal: string;
     scopePaths?: string[];
+    deliverPaths?: string[];
+    context?: "inherit" | "fresh";
     mode?: "background" | "foreground";
   }) => Promise<{
     branchId: string;
@@ -675,6 +689,9 @@ export interface ToolRuntimeContext {
     workspaceMode?: WorkspaceMode;
     patchCount?: number;
     artifactId?: string;
+    proposalId?: string;
+    patchPaths?: string[];
+    stagedDiffArtifactId?: string;
     taintAdded?: ScopeTag[];
   }>;
 }
@@ -701,6 +718,7 @@ export interface ToolRegistry {
     workspaceMode?: WorkspaceMode;
     forkMode: IdentityConfig["forkMode"];
     depth: number;
+    disableOptionalFork?: boolean;
   }): Tool[];
   getDefinition(toolName: string): ToolDefinition | null;
 }
@@ -789,4 +807,6 @@ export interface IthacaHarness {
   project(branchId: string): ProjectedModelRequest;
   distill(branchId: string): Promise<ProposalRecord>;
   compact(branchId: string, opts?: { keepRecentEvents?: number; major?: boolean }): Promise<EventRecord>;
+  revokeScopes(scopes: string[], reason?: string): { identity: IdentityRecord; policyVersion: number; revokedCardIds: string[]; revokedSessionIds: string[] };
+  reapAllShellSessions(): Promise<string[]>;
 }

@@ -25,7 +25,8 @@ export function createDemoModelDriver(workspaceRoot: string | null): ScriptedMod
       (m.role === "user" && typeof m.content === "string" && m.content.includes("<fork_context>")));
     const queue = input.branch.overlay["queue.json"];
     const staged = result?.role === "toolResult" && result.toolName === "edit" && !result.isError &&
-      (input.branch.workspaceMode === "worktree_copy" || (queue?.stagedArtifactId && queue.stagedSha256 !== queue.baseSha256));
+      (input.branch.workspaceMode === "worktree_copy" || input.branch.workspaceMode === "git_worktree" ||
+        (queue?.stagedArtifactId && queue.stagedSha256 !== queue.baseSha256));
     const unavailable = "The demo needs a readable queue.json with \"concurrency\": 10. No patch was staged.";
     const last = input.projected.suffixOnly ? msgs.at(-1) : msgs.findLast(m =>
       !(m.role === "user" && typeof m.content === "string" && /^<(?:active_work|state_update)\b/.test(m.content)));
@@ -103,6 +104,16 @@ export function createDemoModelDriver(workspaceRoot: string | null): ScriptedMod
     }
 
     // 4. Foreground Main branch behavior
+    const rawTail = msgs.at(-1);
+    if (
+      rawTail?.role === "user" &&
+      typeof rawTail.content === "string" &&
+      rawTail.content.startsWith("<state_update") &&
+      rawTail.content.includes("background_completed")
+    ) {
+      const detail = rawTail.content.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+      return assistantText(`Started background work and received completion report: ${detail.slice(0, 220)}`);
+    }
     if (last?.role === "toolResult") {
       const resultText = last.content.map((c) => (c.type === "text" ? c.text : "")).join("");
       if (last.toolName === "fork") {

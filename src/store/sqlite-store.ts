@@ -666,6 +666,13 @@ export class SqliteIthacaStore implements IthacaStore {
     if (!result.changes) throw new RequestConflictError("Worktree is no longer active");
   }
 
+  setBranchWorkspaceRef(branchId: string, workspaceRef: string) {
+    const result = this.db.prepare("UPDATE branches SET workspace_ref = ?, updated_at = ? WHERE id = ? AND worktree_owner = ? AND lifecycle_status = 'active'")
+      .run(workspaceRef, Date.now(), branchId, this.owner);
+    if (!result.changes) throw new RequestConflictError("Branch workspace is no longer active");
+    return this.require("branches", branchId);
+  }
+
   getWorktreeManifest(branchId: string): WorktreeManifest | null {
     const row = this.db.prepare("SELECT worktree_manifest_json FROM branches WHERE id = ?").get(branchId);
     return row?.worktree_manifest_json ? JSON.parse(String(row.worktree_manifest_json)) : null;

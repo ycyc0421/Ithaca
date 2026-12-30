@@ -146,7 +146,7 @@ export async function runTuiApp(harness: DefaultIthacaHarness, state: CliSession
     quitting = true;
     unsubscribe();
     tui.stop();
-    harness.store.close();
+    void harness.reapAllShellSessions().finally(() => harness.store.close());
   };
 
   const ensureStreamWidget = (branchId: string) => {
@@ -447,5 +447,6 @@ export async function runPlainRepl(harness: DefaultIthacaHarness, state: CliSess
   rl.close();
   await harness.waitForBackgroundWork();
   unsubscribe();
+  await harness.reapAllShellSessions();
   harness.store.close();
 }

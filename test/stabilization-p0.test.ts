@@ -436,7 +436,7 @@ describe("Concurrent input and persistent identity", () => {
       assistantToolCalls([
         { name: "read", id: "r_secret", arguments: { path: join(ext, "secrets", "key.txt") } },
         { name: "read", id: "r_data", arguments: { path: join(ext, "data", "index.js") } },
-        { name: "fork", id: "f_scoped", arguments: { goal: "try external from scoped fork", scopePaths: ["src"], mode: "foreground" } },
+        { name: "fork", id: "f_scoped", arguments: { goal: "try external from scoped fork", scopePaths: ["src"] } },
       ]),
       assistantText("checked"),
     );

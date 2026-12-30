@@ -1,7 +1,9 @@
 #!/usr/bin/env node
 import { readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { BudgetExceededError } from "../contracts/interfaces.ts";
 import type { ForkMode, IdentityConfig, ModelRef, WorkspaceMode } from "../contracts/types.ts";
 import {
@@ -15,8 +17,11 @@ import {
   type WorkWorkspaceMode,
   type ForegroundWriteMode,
   type ProposalJoinMode,
+  type ForkPromptVariant,
+  type ForkPromptLocation,
 } from "../config/index.ts";
 import { createHarness, type DefaultIthacaHarness, type HarnessEvent } from "../harness/index.ts";
+import type { BwrapMode, ShellSurface, UnattendedExitPolicy } from "../contracts/types.ts";
 import { createPolicyEngine } from "../policy/index.ts";
 import { createProjector } from "../projector/index.ts";
 import { openSqliteStore } from "../store/index.ts";
@@ -42,6 +47,15 @@ interface CliFlags {
   foregroundMode?: WorkspaceMode;
   foregroundWrite?: ForegroundWriteMode;
   joinMode?: ProposalJoinMode;
+  shellSurface?: ShellSurface;
+  defaultYieldMs?: number;
+  enableScratch: boolean;
+  bwrapMode?: BwrapMode;
+  unattendedExitPolicy?: UnattendedExitPolicy;
+  deadlineMs?: number;
+  forkPromptVariant?: ForkPromptVariant;
+  forkPromptLocation?: ForkPromptLocation;
+  disableOptionalFork: boolean;
 }
 
 function option<const T extends string>(flag: string, value: string | undefined, allowed?: readonly T[]): T {
@@ -57,6 +71,8 @@ function parseArgs(argv: string[]): CliFlags {
     plain: false,
     initConfig: false,
     workspace: process.cwd(),
+    enableScratch: false,
+    disableOptionalFork: false,
   };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]!;
@@ -79,6 +95,15 @@ function parseArgs(argv: string[]): CliFlags {
     }
     else if (arg === "--foreground-write") flags.foregroundWrite = option(arg, argv[++i], ["fork_only", "auto_fold"]);
     else if (arg === "--join-mode") flags.joinMode = option(arg, argv[++i], ["auto_clean", "review"]);
+    else if (arg === "--shell-surface") flags.shellSurface = option(arg, argv[++i], ["s1", "s2", "s3"]);
+    else if (arg === "--default-yield-ms") flags.defaultYieldMs = Number(option(arg, argv[++i]));
+    else if (arg === "--enable-scratch") flags.enableScratch = true;
+    else if (arg === "--bwrap") flags.bwrapMode = option(arg, argv[++i], ["auto", "off"]);
+    else if (arg === "--unattended-exit-policy") flags.unattendedExitPolicy = option(arg, argv[++i], ["none", "advisory_audit", "verified_audit"]);
+    else if (arg === "--deadline-ms") flags.deadlineMs = Number(option(arg, argv[++i]));
+    else if (arg === "--fork-prompt") flags.forkPromptVariant = option(arg, argv[++i], ["a_baseline", "b_unrestricted", "c1_inherit", "c2_cost", "d_lightweight", "e_parallel"]);
+    else if (arg === "--fork-prompt-location") flags.forkPromptLocation = option(arg, argv[++i], ["tool", "system"]);
+    else if (arg === "--disable-optional-fork") flags.disableOptionalFork = true;
     else if (arg === "--fork-mode" && (argv[i + 1] === "model_assisted" || argv[i + 1] === "harness_driven")) {
       flags.forkMode = argv[++i] as ForkMode;
     } else if (arg === "--help" || arg === "-h") {
@@ -113,6 +138,15 @@ function parseArgs(argv: string[]): CliFlags {
           "  --foreground-write <mode> fork_only | auto_fold",
           "  --join-mode <mode>        auto_clean | review",
           "  --fork-mode <mode>        model_assisted (default) | harness_driven",
+          "  --shell-surface <s1|s2|s3>  Select the shell interaction schema",
+          "  --default-yield-ms <n>    Default shell observation window",
+          "  --enable-scratch          Enable branch-leased scratch workspaces",
+          "  --bwrap <auto|off>        Wrap isolated shell sessions with bubblewrap",
+          "  --unattended-exit-policy <policy>  none | advisory_audit | verified_audit",
+          "  --deadline-ms <n>         Set an absolute run deadline relative to now",
+          "  --fork-prompt <variant>   a_baseline | b_unrestricted | c1_inherit | c2_cost | d_lightweight | e_parallel",
+          "  --fork-prompt-location <tool|system>",
+          "  --disable-optional-fork   Hide optional fork from a capable foreground model",
         ].join("\n"),
       );
       process.exit(0);
@@ -120,6 +154,12 @@ function parseArgs(argv: string[]): CliFlags {
   }
   if (flags.task && flags.taskFile) throw new Error("Choose either --task or --task-file");
   if (flags.resultJson && !flags.task && !flags.taskFile) throw new Error("--result-json requires a task");
+  if (flags.defaultYieldMs !== undefined && (!Number.isSafeInteger(flags.defaultYieldMs) || flags.defaultYieldMs < 0)) {
+    throw new Error("--default-yield-ms must be a nonnegative integer");
+  }
+  if (flags.deadlineMs !== undefined && (!Number.isSafeInteger(flags.deadlineMs) || flags.deadlineMs <= 0)) {
+    throw new Error("--deadline-ms must be a positive integer");
+  }
   return flags;
 }
 
@@ -197,6 +237,7 @@ async function runTask(
     error = cause instanceof Error ? cause.message : String(cause);
   } finally {
     await harness.waitForBackgroundWork();
+    await harness.reapAllShellSessions();
     unsubscribe();
   }
   activity.openProposals = harness.store.listProposals(state.identityId, {
@@ -224,10 +265,45 @@ async function runTask(
   for (const receipt of receipts) console.log(receipt);
   for (const failure of activity.branchErrors) console.error(failure.branchId, failure.message);
   if (resultPath) {
+    const foreground = harness.store.getSurface(state.activeSurfaceId)?.foregroundBranchId;
+    const projected = foreground ? harness.project(foreground) : undefined;
+    const visibleTools = projected?.context.tools?.map(tool => tool.name) ?? [];
+    const redact = (value: string) => value.replace(/((?:api[_-]?key|token|password|secret)\s*[:=]\s*)[^\s,;]+/gi, "$1[REDACTED]");
+    const cliArgs: string[] = [];
+    let redactNext = false;
+    for (const arg of process.argv.slice(2)) {
+      if (redactNext) {
+        cliArgs.push("[REDACTED]");
+        redactNext = false;
+      } else {
+        cliArgs.push(redact(arg));
+        redactNext = /^(?:--api-key|--token|--password|--secret)$/.test(arg);
+      }
+    }
+    let gitSha: string | null = process.env.ITHACA_GIT_SHA?.trim() || null;
+    if (!gitSha) {
+      try {
+        const runtimeDir = dirname(fileURLToPath(import.meta.url));
+        gitSha = execFileSync("git", ["rev-parse", "HEAD"], { cwd: runtimeDir, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim() || null;
+      } catch {
+        gitSha = null;
+      }
+    }
     const result = {
       ok, terminalReason, error: effectiveError, finalReply: answer ?? null, model: model.provider + "/" + model.modelId, workspaceRoot: state.workspaceRoot,
       workWorkspaceMode: harness.workWorkspaceMode, foregroundWriteMode: state.config.foregroundWriteMode,
-      proposalJoinMode: harness.getProposalJoinMode(), durationMs: Date.now() - started, usage, activity, calls, toolTrace, forkTrace,
+      proposalJoinMode: harness.getProposalJoinMode(), durationMs: Date.now() - started, usage, activity, calls, toolTrace,
+      forkTrace: harness.getForkTrace(),
+      shellTrace: harness.getShellTrace(),
+      runMeta: {
+        gitSha, cliArgs, foregroundWorkspaceMode: state.config.foregroundWorkspaceMode,
+        workWorkspaceMode: harness.workWorkspaceMode, proposalJoinMode: harness.getProposalJoinMode(),
+        shellSurface: state.config.shellSurface, defaultYieldMs: state.config.defaultYieldMs, enableScratch: state.config.enableScratch,
+        bwrapMode: state.config.bwrapMode, unattendedExitPolicy: state.config.unattendedExitPolicy,
+        forkPromptVariant: state.config.forkPromptVariant, forkPromptLocation: state.config.forkPromptLocation,
+        disableOptionalFork: state.config.disableOptionalFork, forkVisible: visibleTools.includes("fork"),
+        redactedSystemPrompt: redact(projected?.context.systemPrompt ?? state.config.systemPrompt), visibleTools,
+      },
     };
     writeFileSync(resultPath, JSON.stringify(result, null, 2) + "\n");
   }
@@ -275,7 +351,16 @@ async function main(): Promise<void> {
     cliForkMode: flags.forkMode,
     cliWorkWorkspaceMode: flags.workMode,
     cliForegroundWorkspaceMode: flags.foregroundMode,
+    cliShellSurface: flags.shellSurface,
+    cliDefaultYieldMs: flags.defaultYieldMs,
+    cliEnableScratch: flags.enableScratch ? true : undefined,
+    cliBwrapMode: flags.bwrapMode,
+    cliUnattendedExitPolicy: flags.unattendedExitPolicy,
+    cliForkPromptVariant: flags.forkPromptVariant,
+    cliForkPromptLocation: flags.forkPromptLocation,
+    cliDisableOptionalFork: flags.disableOptionalFork ? true : undefined,
   });
+  if (flags.deadlineMs !== undefined) loadedConfig.budgetLimit.deadlineAt = Date.now() + flags.deadlineMs;
   const task = flags.taskFile ? readFileSync(flags.taskFile, "utf8") : flags.task;
   if (task !== undefined && !task.trim()) throw new Error("Task cannot be empty");
   if (flags.foregroundWrite) loadedConfig.foregroundWriteMode = flags.foregroundWrite;
@@ -347,7 +432,16 @@ async function main(): Promise<void> {
   const policy = createPolicyEngine();
   const projector = createProjector(policy);
   const workWorkspaceMode = (flags.demo || fallbackRoot) && !flags.workMode ? "virtual_overlay" : loadedConfig.workWorkspaceMode;
-  const tools = createToolRegistry({ foregroundWriteMode: loadedConfig.foregroundWriteMode, workWorkspaceMode });
+  const tools = createToolRegistry({
+    foregroundWriteMode: loadedConfig.foregroundWriteMode,
+    workWorkspaceMode,
+    shellSurface: loadedConfig.shellSurface,
+    defaultYieldMs: loadedConfig.defaultYieldMs,
+    enableScratch: loadedConfig.enableScratch,
+    forkPromptVariant: loadedConfig.forkPromptVariant,
+    forkPromptLocation: loadedConfig.forkPromptLocation,
+    disableOptionalFork: loadedConfig.disableOptionalFork,
+  });
   const harness = createHarness({
     identityId: identity.id,
     workspaceRoot: paths.workspaceRoot,
@@ -364,6 +458,13 @@ async function main(): Promise<void> {
     deskConfig: loadedConfig.loadedProjectConfig ? { ...loadedConfig.identityConfigBase, defaultModel } : undefined,
     runBudgetLimit: loadedConfig.budgetLimit,
     workWorkspaceMode,
+    shellSurface: loadedConfig.shellSurface,
+    defaultYieldMs: loadedConfig.defaultYieldMs,
+    enableScratch: loadedConfig.enableScratch,
+    bwrapMode: loadedConfig.bwrapMode,
+    unattendedExitPolicy: loadedConfig.unattendedExitPolicy,
+    forkPromptVariant: loadedConfig.forkPromptVariant,
+    forkPromptLocation: loadedConfig.forkPromptLocation,
     proposalJoinMode: (flags.demo || fallbackRoot) && !flags.joinMode ? "review" : loadedConfig.proposalJoinMode,
     autoProposeBackground: true,
     autoDistillBackground: loadedConfig.autoDistillBackground,
@@ -387,16 +488,21 @@ async function main(): Promise<void> {
     try {
       await runTask(harness, state, defaultModel, task, flags.resultJson);
     } finally {
+      await harness.reapAllShellSessions();
       store.close();
     }
     return;
   }
 
   const useTui = !flags.plain && process.stdin.isTTY && process.stdout.isTTY;
-  if (useTui) {
-    await runTuiApp(harness, state);
-  } else {
-    await runPlainRepl(harness, state);
+  try {
+    if (useTui) {
+      await runTuiApp(harness, state);
+    } else {
+      await runPlainRepl(harness, state);
+    }
+  } finally {
+    await harness.reapAllShellSessions();
   }
 }
 
