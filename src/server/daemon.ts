@@ -2,8 +2,11 @@ import { randomBytes } from "node:crypto";
 import { createServer, type Server } from "node:http";
 import { fileURLToPath } from "node:url";
 import { resolveModelSetup } from "../cli/model-setup.ts";
-import { ensureIthacaHome, FileCredentialStore, loadIthacaConfig, resolveIthacaPaths } from "../config/index.ts";
+import {
+  ensureIthacaHome, FileCredentialStore, loadIthacaConfig, plainModelInfo, resolveIthacaPaths,
+} from "../config/index.ts";
 import type { ModelDriver } from "../contracts/interfaces.ts";
+import type { ModelRef } from "../contracts/types.ts";
 import type { HarnessHooks } from "../harness/index.ts";
 import { openSqliteStore } from "../store/index.ts";
 import { DeskService } from "./desks.ts";
@@ -63,11 +66,18 @@ export async function startDaemon(options: DaemonOptions = {}) {
   try {
     release = claimDiscovery(paths.homeDir, info);
     store = openSqliteStore(paths.dbPath, { blobDir: paths.blobDir, durability: global.identityConfigBase.durability });
-    const defaultModel = setup?.defaultModel ?? store.getIdentity("id_self")?.config.defaultModel ??
+    const persisted = store.getIdentity("id_self")?.config.defaultModel;
+    const available = setup?.availableModels;
+    // Without a config.json model, reopen on the model last chosen in the GUI if it is still configured.
+    const remembered = !options.demo && !global.explicitModel && persisted &&
+      available?.some(m => m.provider === persisted.provider && m.modelId === persisted.modelId) ? persisted : undefined;
+    const defaultModel = remembered ?? setup?.defaultModel ?? persisted ??
       global.explicitModel ?? { provider: "custom", modelId: "injected" };
+    const describe = (ref: ModelRef) => model.describeModel?.(ref) ?? plainModelInfo(ref);
     const service = new DeskService({
       store, global, model, hooks: options.hooks, demo: !!options.demo,
-      defaultModel, availableModels: setup?.availableModels ?? [defaultModel],
+      defaultModel: { provider: defaultModel.provider, modelId: defaultModel.modelId },
+      availableModels: available ?? [describe(defaultModel)],
     });
     // ITHACA_UI_DIST lets a packaged desktop app point its compiled sidecar at the staged web UI.
     const dist = options.uiDistDir ?? process.env.ITHACA_UI_DIST ?? fileURLToPath(new URL("../../ui/dist/", import.meta.url));

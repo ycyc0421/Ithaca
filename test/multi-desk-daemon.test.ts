@@ -707,3 +707,129 @@ test("recovered worktree proposals retain their origin when joined from the Stud
   assert.equal(readFileSync(join(a, "change"), "utf8"), "staged");
   assert.equal(coordinator.store.getWorktreeManifest(worker.id), null);
 });
+
+test("PATCH /api/model enforces config-derived thinking levels, clamps on switch, and sends reasoningEffort over SSE", async () => {
+  const { createServer } = await import("node:http");
+  const capturedBodies: Array<{ model?: string; reasoning?: { effort?: string } }> = [];
+  const upstream = createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on("data", chunk => chunks.push(chunk));
+    req.on("end", () => {
+      capturedBodies.push(JSON.parse(Buffer.concat(chunks).toString("utf8")));
+      res.writeHead(200, { "Content-Type": "text/event-stream; charset=utf-8", "Cache-Control": "no-cache" });
+      const frames = [
+        { type: "response.created", response: { id: "resp_1" } },
+        { type: "response.output_item.added", output_index: 0, item: { type: "reasoning", id: "rs_1" } },
+        { type: "response.reasoning_summary_text.delta", output_index: 0, delta: "先核对配置" },
+        { type: "response.output_item.added", output_index: 1, item: { type: "message", id: "msg_1", role: "assistant" } },
+        { type: "response.output_text.delta", output_index: 1, delta: "墨迹晕开。" },
+        {
+          type: "response.completed",
+          response: { id: "resp_1", status: "completed", usage: { input_tokens: 10, output_tokens: 6, total_tokens: 16 } },
+        },
+      ];
+      for (const frame of frames) res.write("data: " + JSON.stringify(frame) + "\n\n");
+      res.end();
+    });
+  });
+  await new Promise<void>(resolve => upstream.listen(0, "127.0.0.1", () => resolve()));
+  cleanup.push(() => new Promise<void>(resolve => upstream.close(() => resolve())));
+  const upstreamPort = (upstream.address() as { port: number }).port;
+
+  const dirs = sandbox();
+  const configPath = join(dirs.homeDir, "config.json");
+  writeFileSync(
+    configPath,
+    JSON.stringify(
+      {
+        name: "Ithaca",
+        defaultModel: "magpie/chatgpt-api/gpt-6.3-astra",
+        reasoningEffort: "medium",
+        providers: {
+          magpie: {
+            api: "openai-responses",
+            baseUrl: `http://127.0.0.1:${upstreamPort}/v1`,
+            allowKeyless: true,
+            models: [
+              { id: "chatgpt-api/gpt-6.3-astra", reasoning: true, thinkingLevels: ["low", "medium", "high", "xhigh"] },
+              { id: "chatgpt-api/gpt-6.2-sol", reasoning: true, thinkingLevels: ["low", "medium", "high"] },
+              { id: "tiny", reasoning: false },
+            ],
+          },
+        },
+      },
+      null,
+      2,
+    ),
+  );
+
+  const { api, create, send, stream, study, a } = await fixture({ demo: false, model: undefined }, dirs);
+  const boot = await api<{
+    identity: { defaultModel: { provider: string; modelId: string }; reasoningEffort: string | null };
+    availableModels: Array<{ provider: string; modelId: string; reasoning: boolean; thinkingLevels: string[] }>;
+  }>("/bootstrap");
+  assert.deepEqual(boot.identity.defaultModel, { provider: "magpie", modelId: "chatgpt-api/gpt-6.3-astra" });
+  assert.equal(boot.identity.reasoningEffort, "medium");
+  assert.deepEqual(
+    boot.availableModels.find(m => m.modelId === "chatgpt-api/gpt-6.3-astra")?.thinkingLevels,
+    ["low", "medium", "high", "xhigh"],
+  );
+  assert.deepEqual(
+    boot.availableModels.find(m => m.modelId === "chatgpt-api/gpt-6.2-sol")?.thinkingLevels,
+    ["low", "medium", "high"],
+  );
+  assert.equal(boot.availableModels.find(m => m.modelId === "tiny")?.reasoning, false);
+
+  // Rejects unconfigured thinking levels and unknown models
+  await api("/model", { reasoningEffort: "max" }, 400, "PATCH");
+  await api("/model", { provider: "magpie", modelId: "nonexistent" }, 400, "PATCH");
+
+  // Switching to xhigh persists to config.json, emits desk_updated, and reaches upstream Responses API + SSE deltas
+  const studyEvents = await stream(study);
+  const xhigh = await api<{ reasoningEffort: string | null }>("/model", { reasoningEffort: "xhigh" }, 200, "PATCH");
+  assert.equal(xhigh.reasoningEffort, "xhigh");
+  await studyEvents.waitFor("desk_updated");
+  assert.equal(JSON.parse(readFileSync(configPath, "utf8")).reasoningEffort, "xhigh");
+
+  await send(study, "hello ink");
+  await studyEvents.waitFor("assistant_message");
+  assert.equal(capturedBodies.at(-1)?.model, "chatgpt-api/gpt-6.3-astra");
+  assert.equal(capturedBodies.at(-1)?.reasoning?.effort, "xhigh");
+  assert.equal(studyEvents.frames.some(f => f.event.type === "assistant_stream" && f.event.delta === "先核对配置"), true);
+  assert.equal(studyEvents.frames.some(f => f.event.type === "assistant_stream" && f.event.delta === "墨迹晕开。"), true);
+
+  // Switching to sol (max: high) clamps xhigh -> high across existing and newly opened desks
+  const clamped = await api<{ defaultModel: { provider: string; modelId: string }; reasoningEffort: string | null }>(
+    "/model",
+    { provider: "magpie", modelId: "chatgpt-api/gpt-6.2-sol" },
+    200,
+    "PATCH",
+  );
+  assert.equal(clamped.reasoningEffort, "high");
+  assert.equal(JSON.parse(readFileSync(configPath, "utf8")).reasoningEffort, "high");
+
+  const repoDesk = await create({ workspaceRoot: a });
+  const repoEvents = await stream(repoDesk.id);
+  await send(repoDesk.id, "check repo");
+  await repoEvents.waitFor("assistant_message");
+  assert.equal(capturedBodies.at(-1)?.model, "chatgpt-api/gpt-6.2-sol");
+  assert.equal(capturedBodies.at(-1)?.reasoning?.effort, "high");
+
+  // Switching to non-reasoning tiny clears reasoningEffort from config.json and upstream payload
+  const plain = await api<{ reasoningEffort: string | null }>(
+    "/model",
+    { provider: "magpie", modelId: "tiny" },
+    200,
+    "PATCH",
+  );
+  assert.equal(plain.reasoningEffort, null);
+  assert.equal("reasoningEffort" in JSON.parse(readFileSync(configPath, "utf8")), false);
+  await api("/model", { reasoningEffort: "low" }, 400, "PATCH");
+
+  const countBefore = capturedBodies.length;
+  await send(repoDesk.id, "plain call");
+  const deadline = Date.now() + 3000;
+  while (capturedBodies.length === countBefore && Date.now() < deadline) await delay(10);
+  assert.equal(capturedBodies.at(-1)?.model, "tiny");
+  assert.equal(capturedBodies.at(-1)?.reasoning, undefined);
+});

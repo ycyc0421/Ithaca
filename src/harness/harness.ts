@@ -446,10 +446,19 @@ export class DefaultIthacaHarness implements IthacaHarness {
     return { ...identity, config, defaultCapabilities };
   }
 
-  updateModelConfig(change: Partial<Pick<IdentityConfig, "defaultModel" | "forkMode">>) {
+  /**
+   * Switch model settings for every later call. A `reasoningEffort` key that is present but
+   * `undefined` clears the override back to the provider default.
+   */
+  updateModelConfig(change: Partial<Pick<IdentityConfig, "defaultModel" | "forkMode" | "reasoningEffort">>) {
     const global = this.store.getIdentity(this.identityId)!;
-    this.store.updateIdentityConfig(global.id, { ...global.config, ...change });
-    if (this.deskConfig) Object.assign(this.deskConfig, change);
+    const config = { ...global.config, ...change };
+    if ("reasoningEffort" in change && change.reasoningEffort === undefined) delete config.reasoningEffort;
+    this.store.updateIdentityConfig(global.id, config);
+    if (this.deskConfig) {
+      Object.assign(this.deskConfig, change);
+      if ("reasoningEffort" in change && change.reasoningEffort === undefined) delete this.deskConfig.reasoningEffort;
+    }
   }
 
   private requireWorkspaceRoot() {
@@ -1385,6 +1394,7 @@ export class DefaultIthacaHarness implements IthacaHarness {
       }
       const added = cards.flatMap(card => card?.secrecy ?? []).filter(scope => !branch.taint.includes(scope));
       if (added.length) input.branch = this.store.updateBranchTaint(branch.id, added);
+      input.reasoningEffort ??= this.requireIdentity().config.reasoningEffort;
       message = (await this.model.complete(input)).message;
     } finally {
       if (!reserved) this.adjustLocalReservations(branch, -estimate);

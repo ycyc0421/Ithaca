@@ -35,9 +35,14 @@ export function FoldBand({ fold }: { fold: FoldTimelineItem }) {
           <div className="fold-verbatim">
             {fold.items.map((it) =>
               it.kind === "user" ? (
-                <div key={it.eventId} className="turn turn-user is-folded">
-                  <div className="user-text">{it.text}</div>
-                  <time className="stamp">{clockTime(it.createdAt)}</time>
+                <div key={it.eventId} className="turn turn-user turn-user-wrap is-folded">
+                  <div className="turn-caption user-caption">
+                    <time className="stamp">{clockTime(it.createdAt)}</time>
+                    <span className="speaker">你</span>
+                  </div>
+                  <div className="turn-user-card">
+                    <div className="user-text">{it.text}</div>
+                  </div>
                 </div>
               ) : (
                 <div key={it.eventId} className="turn turn-ithaca is-folded">

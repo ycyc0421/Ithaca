@@ -90,6 +90,8 @@ export type BranchRole =
   | "audit";
 
 export type ForkMode = "model_assisted" | "harness_driven";
+/** Provider-neutral thinking depth; `off` (or absent) sends no reasoning request. */
+export type ReasoningEffort = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
 
 export interface ModelRef {
   provider: string;
@@ -108,9 +110,18 @@ export interface ModelOverrideConfig {
   forkMode?: ForkMode;
 }
 
+/** A switchable model plus its config-derived thinking capability (pi-ai `getSupportedThinkingLevels`). */
+export interface AvailableModelInfo extends ModelRef {
+  name?: string;
+  reasoning: boolean;
+  /** Exact levels the model accepts; `[]` when unknown (demo / injected drivers), `["off"]` when non-reasoning. */
+  thinkingLevels: ReasoningEffort[];
+}
+
 export interface IdentityConfig {
   forkMode: ForkMode;
   defaultModel: ModelRef;
+  reasoningEffort?: ReasoningEffort;
   roleModels?: Partial<Record<BranchRole, ModelRef>>;
   modelOverrides?: Record<string, ModelOverrideConfig>;
   compaction: CompactionThresholds;

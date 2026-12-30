@@ -37,6 +37,10 @@
   --selection: rgba(200, 90, 50, 0.18);
   --diff-add: rgba(95, 122, 82, 0.14);
   --diff-del: rgba(168, 67, 42, 0.12);
+  /* your notes: warm vellum cards; the composer: a slightly lighter writing pad */
+  --paper-user: #ece4d6;
+  --user-border: #ddd3c1;
+  --paper-card: #faf7f1;
 
   color-scheme: light;
 }
@@ -61,6 +65,9 @@
   --selection: rgba(220, 122, 82, 0.25);
   --diff-add: rgba(147, 173, 132, 0.14);
   --diff-del: rgba(217, 120, 92, 0.13);
+  --paper-user: #28241e;
+  --user-border: #3a342b;
+  --paper-card: #221f1b;
   color-scheme: dark;
 }
 
@@ -84,6 +91,9 @@
     --selection: rgba(220, 122, 82, 0.25);
     --diff-add: rgba(147, 173, 132, 0.14);
     --diff-del: rgba(217, 120, 92, 0.13);
+    --paper-user: #28241e;
+    --user-border: #3a342b;
+    --paper-card: #221f1b;
     color-scheme: dark;
   }
 }
@@ -101,6 +111,9 @@
   --rule: rgba(38, 42, 48, 0.12);
   --rule-strong: rgba(38, 42, 48, 0.22);
   --ribbon: #4a6a8a;
+  --paper-user: #e4eaf1;
+  --user-border: #cfd8e3;
+  --paper-card: #f8fafc;
 }
 
 :root[data-theme="night"] .app[data-audience="group"],
@@ -115,6 +128,9 @@
   --rule: rgba(221, 227, 234, 0.1);
   --rule-strong: rgba(221, 227, 234, 0.2);
   --ribbon: #7d9fc2;
+  --paper-user: #222932;
+  --user-border: #313b47;
+  --paper-card: #1d2228;
 }
 
 @media (prefers-color-scheme: dark) {
@@ -128,6 +144,9 @@
     --ink-muted: #8c96a2;
     --rule: rgba(221, 227, 234, 0.1);
     --ribbon: #7d9fc2;
+    --paper-user: #222932;
+    --user-border: #313b47;
+    --paper-card: #1d2228;
   }
 }
 

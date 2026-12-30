@@ -1,6 +1,8 @@
 import {
   createProvider,
+  clampThinkingLevel,
   envApiKeyAuth,
+  getSupportedThinkingLevels,
   mergeHeaders,
   type Api,
   type CredentialStore,
@@ -15,7 +17,46 @@ import { googleGenerativeAIApi } from "@earendil-works/pi-ai/api/google-generati
 import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completions.lazy";
 import { openAIResponsesApi } from "@earendil-works/pi-ai/api/openai-responses.lazy";
 import { builtinModels } from "@earendil-works/pi-ai/providers/all";
-import type { CustomModelEntry, CustomProviderApi, CustomProviderConfig } from "./config.ts";
+import type { AvailableModelInfo, ModelRef, ReasoningEffort } from "../contracts/types.ts";
+import { REASONING_EFFORTS, type CustomModelEntry, type CustomProviderApi, type CustomProviderConfig } from "./config.ts";
+
+/**
+ * `thinkingLevels: ["low", "medium", "high", "xhigh"]` enables exactly those levels: listed ones map
+ * to their own name (pi-ai only offers xhigh/max when mapped), the rest to `null` (hidden).
+ */
+export function thinkingLevelMapFor(entry: CustomModelEntry): Partial<Record<ReasoningEffort, string | null>> | undefined {
+  if (!entry.thinkingLevels && !entry.thinkingLevelMap) return undefined;
+  const map: Partial<Record<ReasoningEffort, string | null>> = {};
+  if (entry.thinkingLevels) {
+    for (const level of REASONING_EFFORTS) map[level] = entry.thinkingLevels.includes(level) ? level : null;
+  }
+  return { ...map, ...entry.thinkingLevelMap };
+}
+
+/** What the GUI may offer for a model: its name and the exact pi-ai thinking levels it supports. */
+export function describeModel(model: Model<Api>): AvailableModelInfo {
+  return {
+    provider: model.provider,
+    modelId: model.id,
+    ...(model.name && model.name !== model.id ? { name: model.name } : {}),
+    reasoning: Boolean(model.reasoning),
+    thinkingLevels: getSupportedThinkingLevels(model),
+  };
+}
+
+/** A model the driver cannot describe (demo, injected test drivers): no thinking controls. */
+export function plainModelInfo(ref: ModelRef): AvailableModelInfo {
+  return { provider: ref.provider, modelId: ref.modelId, reasoning: false, thinkingLevels: [] };
+}
+
+/**
+ * pi-ai `clampThinkingLevel` over a described model: `levels` is exactly what
+ * `getSupportedThinkingLevels` returned, so an equivalent level map reproduces the same choice.
+ */
+export function clampToLevels(levels: readonly ReasoningEffort[], effort: ReasoningEffort): ReasoningEffort {
+  const thinkingLevelMap = Object.fromEntries(REASONING_EFFORTS.map((level) => [level, levels.includes(level) ? level : null]));
+  return clampThinkingLevel({ reasoning: true, thinkingLevelMap } as unknown as Model<Api>, effort);
+}
 
 function apiStreamsFor(api: CustomProviderApi): ProviderStreams {
   switch (api) {
@@ -66,13 +107,15 @@ function toModel(
   entry: string | CustomModelEntry,
 ): Model<Api> {
   const obj: CustomModelEntry = typeof entry === "string" ? { id: entry } : entry;
+  const thinkingLevelMap = thinkingLevelMapFor(obj);
   return {
     id: obj.id,
     name: obj.name ?? obj.id,
     api,
     provider: providerId,
     baseUrl,
-    reasoning: obj.reasoning ?? false,
+    reasoning: obj.reasoning ?? (obj.thinkingLevels?.some((level) => level !== "off") ?? false),
+    ...(thinkingLevelMap ? { thinkingLevelMap } : {}),
     input: ["text"],
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
     contextWindow: obj.contextWindow ?? 128_000,

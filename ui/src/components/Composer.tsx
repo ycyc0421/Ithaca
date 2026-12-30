@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type KeyboardEvent } from "react";
+import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import type { WorkJobSummary } from "../api/types.ts";
 
 export interface SteerTarget {
@@ -85,6 +85,7 @@ export function Composer({
   onSteer,
   onAbort,
   autoFocusKey,
+  leading,
 }: {
   busy: boolean;
   disabled?: boolean;
@@ -93,6 +94,8 @@ export function Composer({
   onSteer: (branchId: string, text: string) => Promise<unknown>;
   onAbort: () => void;
   autoFocusKey: string;
+  /** Quiet controls at the start of the row (the model picker). */
+  leading?: ReactNode;
 }) {
   const [text, setText] = useState("");
   const [targetId, setTargetId] = useState<string | null>(null);
@@ -173,6 +176,7 @@ export function Composer({
         onCompositionEnd={() => (composing.current = false)}
       />
       <div className="composer-row">
+        {leading}
         <span className="composer-keys">
           Enter 送出 · Shift+Enter 换行{busy ? " · Esc 打断" : ""}
         </span>

@@ -1,6 +1,7 @@
 import { Fragment, memo, useEffect, useLayoutEffect, useRef } from "react";
 import type { LedgerRow } from "../state/ledger.ts";
 import { clockTime, dayDividerLabel, dayKey } from "../lib/format.ts";
+import { useSmoothStream } from "../hooks/useSmoothStream.ts";
 import { FoldBand } from "./FoldBand.tsx";
 import { Markdown } from "./Markdown.tsx";
 import { MemoryFootnotes } from "./MemoryFootnotes.tsx";
@@ -18,11 +19,16 @@ const UserTurn = memo(function UserTurn({
   onDiscard: (id: string) => void;
 }) {
   return (
-    <article className={`turn turn-user status-${row.status}`} data-row-key={row.rowKey}>
-      <div className="user-text">{row.text}</div>
-      <time className="stamp" dateTime={new Date(row.createdAt).toISOString()}>
-        {clockTime(row.createdAt)}
-      </time>
+    <article className={`turn turn-user turn-user-wrap status-${row.status}`} data-row-key={row.rowKey} aria-label="你说">
+      <div className="turn-caption user-caption">
+        <time className="stamp" dateTime={new Date(row.createdAt).toISOString()}>
+          {clockTime(row.createdAt)}
+        </time>
+        <span className="speaker">你</span>
+      </div>
+      <div className="turn-user-card">
+        <div className="user-text">{row.text}</div>
+      </div>
       {row.status === "failed" && row.clientMessageId && (
         <div className="turn-failed" role="alert">
           没能送到{row.error ? `（${row.error}）` : ""} ·{" "}
@@ -39,30 +45,57 @@ const UserTurn = memo(function UserTurn({
   );
 });
 
+/** The last few words Ithaca is thinking, as a faint trailing whisper. */
+function thinkingTail(thinking: string): string {
+  const flat = thinking.replace(/\s+/g, " ").trim();
+  if (!flat) return "";
+  return flat.length > 42 ? "…" + flat.slice(-42) : flat;
+}
+
 const AssistantTurn = memo(function AssistantTurn({
   row,
+  live,
   onForget,
 }: {
   row: AssistantRow;
+  /** A turn written while this page was open: it is paced onto the paper like ink. */
+  live: boolean;
   onForget: (cardId: string) => Promise<unknown>;
 }) {
+  const { text, revealing, settledLength } = useSmoothStream(row.text, { live, streaming: row.streaming });
+  const tail = row.streaming && !text ? thinkingTail(row.thinkingText) : "";
   return (
-    <article className={`turn turn-ithaca${row.streaming ? " is-streaming" : ""}${row.interrupted ? " is-interrupted" : ""}`} data-row-key={row.rowKey}>
-      {row.thinkingText && !row.text && row.streaming && <p className="thinking-whisper">在想……</p>}
-      {row.thinkingText && (row.text || !row.streaming) && (
+    <article
+      className={`turn turn-ithaca${row.streaming ? " is-streaming" : ""}${revealing ? " is-revealing" : ""}${row.interrupted ? " is-interrupted" : ""}`}
+      data-row-key={row.rowKey}
+      aria-busy={revealing || undefined}
+    >
+      <div className="turn-caption ithaca-eyebrow">
+        <span className="speaker">Ithaca</span>
+        {!row.streaming && (
+          <time className="stamp" dateTime={new Date(row.createdAt).toISOString()}>
+            {clockTime(row.createdAt)}
+          </time>
+        )}
+      </div>
+      {row.streaming && !text && (
+        <p className="thinking-whisper" role="status">
+          <span className="thinking-word">在想……</span>
+          {tail && <span className="thinking-tail">{tail}</span>}
+        </p>
+      )}
+      {row.thinkingText && (text || !row.streaming) && (
         <details className="thinking">
           <summary>想了一会儿</summary>
           <p>{row.thinkingText}</p>
         </details>
       )}
-      {row.text && (
+      {text && (
         <div className="prose">
-          <Markdown text={row.text} />
-          {row.streaming && <span className="caret" aria-hidden="true" />}
+          <Markdown text={text} revealing={revealing} settledLength={settledLength} />
         </div>
       )}
       {row.interrupted && <p className="interrupted-note">— 到这里被打断了</p>}
-      {!row.streaming && <time className="stamp">{clockTime(row.createdAt)}</time>}
       <MemoryFootnotes memories={row.recalledMemories} onForget={onForget} />
     </article>
   );
@@ -75,6 +108,7 @@ export function Timeline({
   onForget,
   onOpenReceipt,
   emptyHint,
+  loaded = true,
 }: {
   rows: LedgerRow[];
   onRetry: (id: string) => void;
@@ -82,9 +116,22 @@ export function Timeline({
   onForget: (cardId: string) => Promise<unknown>;
   onOpenReceipt: () => void;
   emptyHint: string;
+  /** False until the first cold snapshot lands; rows present at that moment are history. */
+  loaded?: boolean;
 }) {
   const rootRef = useRef<HTMLDivElement>(null);
   const stickToBottom = useRef(true);
+
+  // Which assistant turns are *live*? Ones that streamed while this page was open, or arrived
+  // after the first snapshot. History never replays its ink when a Desk is opened or switched.
+  const historical = useRef<Set<string> | null>(null);
+  const streamed = useRef(new Set<string>());
+  if (historical.current === null && loaded) {
+    historical.current = new Set(rows.filter((r) => r.kind === "assistant" && !r.streaming).map((r) => r.rowKey));
+  }
+  for (const r of rows) if (r.kind === "assistant" && r.streaming) streamed.current.add(r.rowKey);
+  const isLive = (rowKey: string) =>
+    streamed.current.has(rowKey) || (historical.current !== null && !historical.current.has(rowKey));
 
   // Follow the conversation while the reader is at the bottom of the page;
   // once they scroll up to reread, leave the page where they put it.
@@ -144,7 +191,7 @@ export function Timeline({
               </div>
             )}
             {row.kind === "user" && <UserTurn row={row} onRetry={onRetry} onDiscard={onDiscard} />}
-            {row.kind === "assistant" && <AssistantTurn row={row} onForget={onForget} />}
+            {row.kind === "assistant" && <AssistantTurn row={row} live={isLive(row.rowKey)} onForget={onForget} />}
             {row.kind === "fold" && <FoldBand fold={row.item} />}
             {row.kind === "receipt_note" && (
               <button type="button" className="receipt-note" onClick={onOpenReceipt}>

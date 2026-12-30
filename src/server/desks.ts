@@ -2,12 +2,14 @@ import { randomBytes } from "node:crypto";
 import { realpathSync, statSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import {
-  expandTilde, loadIthacaConfig, resolveIthacaPaths, type LoadedIthacaConfig,
+  clampToLevels, expandTilde, loadIthacaConfig, resolveIthacaPaths, writeGlobalModelChoice, type LoadedIthacaConfig,
 } from "../config/index.ts";
 import {
   IthacaError, PolicyDeniedError, RequestConflictError, type IthacaStore, type ModelDriver,
 } from "../contracts/interfaces.ts";
-import type { BranchRecord, JoinRequest, ModelRef, ProposalRecord, SurfaceRecord } from "../contracts/types.ts";
+import type {
+  AvailableModelInfo, BranchRecord, JoinRequest, ModelRef, ProposalRecord, ReasoningEffort, SurfaceRecord,
+} from "../contracts/types.ts";
 import { createHarness, type DefaultIthacaHarness, type HarnessEvent, type HarnessHooks } from "../harness/index.ts";
 import {
   branchSecrecy, canonicalAudienceId, createPolicyEngine, hasRevokedCardPath, matchesAudience, sharesInbox,
@@ -24,10 +26,19 @@ export interface DeskOptions {
   global: LoadedIthacaConfig;
   model: ModelDriver;
   defaultModel: ModelRef;
-  availableModels: ModelRef[];
+  availableModels: AvailableModelInfo[];
   demo: boolean;
   hooks?: HarnessHooks;
 }
+
+export interface ModelChoice {
+  provider?: string;
+  modelId?: string;
+  /** `null` clears back to the provider default; `undefined` leaves it alone. */
+  reasoningEffort?: ReasoningEffort | null;
+}
+
+const sameModel = (a: ModelRef) => (b: ModelRef) => a.provider === b.provider && a.modelId === b.modelId;
 
 interface NewDesk {
   title?: string;
@@ -61,13 +72,18 @@ export class DeskService {
   private readonly harnesses = new Map<string, DefaultIthacaHarness>();
   private readonly listeners = new Map<Listener, SurfaceRecord>();
   private readonly pending = new Set<Promise<void>>();
+  /** Set once the GUI switches models; later harnesses follow it over startup config. */
+  private modelChosen = false;
+  private reasoningChoice: { value: ReasoningEffort | undefined } | null = null;
 
   constructor(options: DeskOptions) {
-    this.options = options;
+    this.options = { ...options, availableModels: [...options.availableModels] };
     const { store, global, defaultModel } = options;
     this.store = store;
-    const config = { ...global.identityConfigBase, defaultModel };
     const id = this.identityId;
+    // config.json owns the thinking depth when it exists; otherwise keep the last GUI choice.
+    const persisted = global.loadedGlobalConfig ? undefined : store.getIdentity(id)?.config.reasoningEffort;
+    const config = { ...global.identityConfigBase, defaultModel, ...(persisted ? { reasoningEffort: persisted } : {}) };
     if (store.getIdentity(id)) {
       store.updateIdentityConfig(id, config, global.defaultCapabilities, global);
     } else {
@@ -121,7 +137,11 @@ export class DeskService {
       store: this.store, identityId: this.identityId, workspaceRoot: surface.workspaceRoot,
       policy: this.policy, projector: createProjector(this.policy), model, hooks,
       tools: createToolRegistry({ foregroundWriteMode: config.foregroundWriteMode }),
-      deskConfig: { ...config.identityConfigBase, defaultModel: demo ? defaultModel : config.explicitModel ?? defaultModel },
+      deskConfig: {
+        ...config.identityConfigBase,
+        defaultModel: demo || this.modelChosen ? defaultModel : config.explicitModel ?? defaultModel,
+        ...(this.reasoningChoice && { reasoningEffort: this.reasoningChoice.value }),
+      },
       deskCapabilities: config.defaultCapabilities, runBudgetLimit: config.budgetLimit,
       capabilitiesForWorkspace: root => this.config(root).defaultCapabilities,
       autoProposeBackground: true, autoDistillBackground: config.autoDistillBackground,
@@ -178,9 +198,68 @@ export class DeskService {
     const { defaultModel, forkMode } = config;
     const proposalJoinMode = this.harness(this.surface(this.defaultDeskId)).getProposalJoinMode();
     return {
-      identity: { id, name, defaultModel, forkMode, proposalJoinMode, policyVersion, revokedScopes },
+      identity: {
+        id, name, defaultModel, reasoningEffort: config.reasoningEffort ?? null, forkMode, proposalJoinMode,
+        policyVersion, revokedScopes,
+      },
       desks: this.list(), defaultDeskId: this.defaultDeskId, availableModels: this.options.availableModels,
     };
+  }
+
+  private modelInfo(ref: ModelRef): AvailableModelInfo | null {
+    return this.options.availableModels.find(sameModel(ref)) ?? this.options.model.describeModel?.(ref) ?? null;
+  }
+
+  /**
+   * Switch the Study's model and/or thinking depth for every desk. Thinking levels are validated
+   * against the model's configured pi-ai capability, never a fixed list.
+   */
+  setModel(choice: ModelChoice) {
+    const { config } = this.store.getIdentity(this.identityId)!;
+    const current = config.defaultModel;
+    const target: ModelRef = { provider: choice.provider ?? current.provider, modelId: choice.modelId ?? current.modelId };
+    const changed = !sameModel(current)(target);
+    let info = this.modelInfo(target);
+    if (!info) {
+      if (!this.options.demo) throw new IthacaError("INVALID_REQUEST", `Model not configured: ${target.provider}/${target.modelId}`);
+      info = { ...target, reasoning: false, thinkingLevels: [] };
+    }
+    const levels = info.thinkingLevels;
+    let effort: ReasoningEffort | undefined = config.reasoningEffort;
+    if (choice.reasoningEffort === null) {
+      effort = undefined;
+    } else if (choice.reasoningEffort !== undefined) {
+      if (!levels.includes(choice.reasoningEffort) && !(choice.reasoningEffort === "off" && levels.length <= 1)) {
+        throw new IthacaError("INVALID_REQUEST",
+          `${target.provider}/${target.modelId} does not support thinking level "${choice.reasoningEffort}"`);
+      }
+      effort = choice.reasoningEffort;
+    } else if (changed && effort && !levels.includes(effort)) {
+      // The new model cannot think at the old depth: take pi-ai's nearest level, or the default.
+      effort = levels.length > 1 ? clampToLevels(levels, effort) : undefined;
+    }
+    if (!this.options.availableModels.some(sameModel(target))) this.options.availableModels.push(info);
+    const previousEffort = config.reasoningEffort;
+    this.options.defaultModel = target;
+    this.modelChosen = true;
+    this.reasoningChoice = { value: effort };
+    const change = { defaultModel: target, reasoningEffort: effort };
+    const harnesses = [...this.harnesses.values()];
+    if (harnesses.length) for (const harness of harnesses) harness.updateModelConfig(change);
+    else {
+      const next = { ...config, defaultModel: target, reasoningEffort: effort };
+      if (effort === undefined) delete next.reasoningEffort;
+      this.store.updateIdentityConfig(this.identityId, next);
+    }
+    if (!this.options.demo) {
+      writeGlobalModelChoice(this.options.global.paths.configPath, {
+        ...(changed && { defaultModel: target }),
+        ...(effort !== previousEffort && { reasoningEffort: effort ?? null }),
+      });
+    }
+    // Model choice carries no desk content: tell every open page once so its picker follows.
+    for (const [listener, target] of this.listeners) listener({ type: "desk_updated", surfaceId: target.id });
+    return { defaultModel: target, reasoningEffort: effort ?? null, availableModels: this.options.availableModels };
   }
 
   list() {

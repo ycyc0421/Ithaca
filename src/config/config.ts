@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import type {
   BranchRole,
@@ -7,6 +7,7 @@ import type {
   ForkMode,
   IdentityConfig,
   ModelRef,
+  ReasoningEffort,
 } from "../contracts/types.ts";
 import type { IthacaPaths } from "./paths.ts";
 
@@ -14,6 +15,12 @@ export type CompactionPolicy = IdentityConfig["compaction"];
 export type ProposalJoinMode = "auto_clean" | "review";
 export type WorkWorkspaceMode = "worktree_copy" | "virtual_overlay" | "direct";
 export type ForegroundWriteMode = "fork_only" | "auto_fold";
+
+export const REASONING_EFFORTS: readonly ReasoningEffort[] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+export function isReasoningEffort(value: unknown): value is ReasoningEffort {
+  return typeof value === "string" && (REASONING_EFFORTS as readonly string[]).includes(value);
+}
 
 export type CustomProviderApi =
   | "openai-completions"
@@ -25,6 +32,10 @@ export interface CustomModelEntry {
   id: string;
   name?: string;
   reasoning?: boolean;
+  /** Exact thinking levels this model accepts; becomes a pi-ai `thinkingLevelMap` with the rest disabled. */
+  thinkingLevels?: ReasoningEffort[];
+  /** Raw pi-ai level map (provider value per level, `null` = unsupported); applied over `thinkingLevels`. */
+  thinkingLevelMap?: Partial<Record<ReasoningEffort, string | null>>;
   contextWindow?: number;
   maxTokens?: number;
 }
@@ -48,6 +59,7 @@ export interface IthacaUserConfig {
   name?: string;
   systemPrompt?: string;
   defaultModel?: string | ModelRef;
+  reasoningEffort?: ReasoningEffort;
   roleModels?: Partial<Record<BranchRole, string | ModelRef>>;
   forkMode?: ForkMode;
   foregroundWriteMode?: ForegroundWriteMode;
@@ -111,7 +123,8 @@ const VALID_APIS = new Set<CustomProviderApi>([
 ]);
 
 /** Keys forbidden in untrusted repo-local `<workspace>/.ithaca/config.json`. */
-const PROJECT_RESTRICTED_KEYS = new Set(["providers", "name", "systemPrompt", "memoryNotices"]);
+// reasoningEffort raises per-call spend, so like budgets it stays a personal (global) choice.
+const PROJECT_RESTRICTED_KEYS = new Set(["providers", "name", "systemPrompt", "memoryNotices", "reasoningEffort"]);
 
 export function parseModelRef(raw: string | ModelRef, sourceLabel = "model"): ModelRef {
   if (typeof raw === "string") {
@@ -200,6 +213,13 @@ function validateUserConfig(raw: Record<string, unknown>, filePath: string): Ith
       throw new Error(`Config field "forkMode" in ${filePath} must be "model_assisted" or "harness_driven".`);
     }
     out.forkMode = raw.forkMode;
+  }
+
+  if (raw.reasoningEffort !== undefined) {
+    if (!isReasoningEffort(raw.reasoningEffort)) {
+      throw new Error(`Config field "reasoningEffort" in ${filePath} must be one of: ${REASONING_EFFORTS.join(", ")}.`);
+    }
+    out.reasoningEffort = raw.reasoningEffort;
   }
 
   if (raw.foregroundWriteMode !== undefined) {
@@ -358,10 +378,30 @@ function validateUserConfig(raw: Record<string, unknown>, filePath: string): Ith
           if (item && typeof item === "object" && !Array.isArray(item)) {
             const m = item as Record<string, unknown>;
             if (typeof m.id === "string" && m.id.trim()) {
+              const where = `Provider "${providerId}.models[${idx}]" in ${filePath}`;
+              let thinkingLevels: ReasoningEffort[] | undefined;
+              if (m.thinkingLevels !== undefined) {
+                if (!Array.isArray(m.thinkingLevels) || !m.thinkingLevels.every(isReasoningEffort)) {
+                  throw new Error(`${where}.thinkingLevels must be an array of: ${REASONING_EFFORTS.join(", ")}.`);
+                }
+                thinkingLevels = [...new Set(m.thinkingLevels)];
+              }
+              let thinkingLevelMap: Partial<Record<ReasoningEffort, string | null>> | undefined;
+              if (m.thinkingLevelMap !== undefined) {
+                const raw = m.thinkingLevelMap;
+                if (!raw || typeof raw !== "object" || Array.isArray(raw) || !Object.entries(raw).every(
+                  ([level, value]) => isReasoningEffort(level) && (value === null || typeof value === "string"),
+                )) {
+                  throw new Error(`${where}.thinkingLevelMap must map thinking levels to a string or null.`);
+                }
+                thinkingLevelMap = raw as Partial<Record<ReasoningEffort, string | null>>;
+              }
               return {
                 id: m.id.trim(),
                 ...(typeof m.name === "string" ? { name: m.name } : {}),
                 ...(typeof m.reasoning === "boolean" ? { reasoning: m.reasoning } : {}),
+                ...(thinkingLevels ? { thinkingLevels } : {}),
+                ...(thinkingLevelMap ? { thinkingLevelMap } : {}),
                 ...(typeof m.contextWindow === "number" ? { contextWindow: m.contextWindow } : {}),
                 ...(typeof m.maxTokens === "number" ? { maxTokens: m.maxTokens } : {}),
               };
@@ -510,6 +550,7 @@ export function loadIthacaConfig(opts: {
     budgetLimit,
     identityConfigBase: {
       forkMode,
+      ...(globalCfg.reasoningEffort ? { reasoningEffort: globalCfg.reasoningEffort } : {}),
       ...(Object.keys(roleModels).length > 0 ? { roleModels } : {}),
       compaction,
       zone0MemoryBudgetTokens:
@@ -555,4 +596,41 @@ export function initConfigFile(configPath: string): { created: boolean; path: st
   mkdirSync(dirname(configPath), { recursive: true, mode: 0o700 });
   writeFileSync(configPath, JSON.stringify(STARTER_CONFIG, null, 2) + "\n", "utf8");
   return { created: true, path: configPath };
+}
+
+/**
+ * Persist a GUI model switch into an existing `~/.ithaca/config.json` so the next `ithaca app` / TUI
+ * starts on the same model. Other keys keep their order and the file keeps its indentation; the
+ * write is atomic (temp file + rename). Returns false when there is no config file to update.
+ */
+export function writeGlobalModelChoice(
+  configPath: string,
+  choice: { defaultModel?: ModelRef; reasoningEffort?: ReasoningEffort | null },
+): boolean {
+  if (!existsSync(configPath)) return false;
+  const target = realpathSync(configPath);
+  const text = readFileSync(target, "utf8");
+  const parsed: unknown = text.trim() ? JSON.parse(text) : {};
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error(`Config file ${configPath} must be a JSON object.`);
+  }
+  const raw = parsed as Record<string, unknown>;
+  const next: Record<string, unknown> = {};
+  const model = choice.defaultModel;
+  const modelValue = model && (raw.defaultModel && typeof raw.defaultModel === "object"
+    ? { provider: model.provider, modelId: model.modelId } : `${model.provider}/${model.modelId}`);
+  const effort = choice.reasoningEffort;
+  for (const [key, value] of Object.entries(raw)) {
+    if (key === "reasoningEffort" && effort !== undefined) continue;
+    next[key] = key === "defaultModel" && modelValue ? modelValue : value;
+    // Keep the thinking depth next to the model it tunes.
+    if (key === "defaultModel" && effort) next.reasoningEffort = effort;
+  }
+  if (modelValue && !("defaultModel" in next)) next.defaultModel = modelValue;
+  if (effort && !("reasoningEffort" in next)) next.reasoningEffort = effort;
+  const indent = /^([ \t]+)"/m.exec(text)?.[1] ?? "  ";
+  const tmp = `${target}.${process.pid}.${Date.now()}.tmp`;
+  writeFileSync(tmp, JSON.stringify(next, null, indent) + "\n", { mode: statSync(target).mode & 0o777 });
+  renameSync(tmp, target);
+  return true;
 }
