@@ -16,7 +16,11 @@
     "typecheck": "tsc --noEmit",
     "test:node": "node --test \"test/**/*.test.ts\"",
     "test:bun": "bun test test/",
-    "test": "pnpm run typecheck && pnpm run test:node && pnpm run test:bun"
+    "test": "pnpm run typecheck && pnpm run test:node && pnpm run test:bun",
+    "ui:dev": "pnpm --dir ui run dev",
+    "ui:build": "pnpm --dir ui run build",
+    "ui:typecheck": "pnpm --dir ui run typecheck",
+    "ui:test": "pnpm --dir ui run test"
   },
   "dependencies": {
     "@earendil-works/pi-ai": "^1.12.0",
