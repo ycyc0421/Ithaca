@@ -37,7 +37,7 @@ export class ProposalReviewOverlay implements Component, Focusable {
           item.kind === "conclusion" ||
           item.kind === "evidence" ||
           (item.kind === "memory_card" && item.cardDraft?.scope !== "personal");
-        this.choices.set(item.itemId, defaultAccept ? "accept" : "reject");
+        this.choices.set(item.itemId, defaultAccept ? "accept" : "skip");
       }
     }
   }
@@ -68,7 +68,7 @@ export class ProposalReviewOverlay implements Component, Focusable {
     }
     const current = items[this.cursor]!;
     if (data === " " && current.decision === "pending") {
-      const cur = this.choices.get(current.itemId) ?? "reject";
+      const cur = this.choices.get(current.itemId) ?? "skip";
       const next: Choice = cur === "accept" ? "reject" : cur === "reject" ? "skip" : "accept";
       this.choices.set(current.itemId, next);
       this.callbacks.requestRender();
@@ -152,7 +152,7 @@ export class ProposalReviewOverlay implements Component, Focusable {
       if (item.decision !== "pending") {
         badge = ansi.gray(`[${item.decision}]`);
       } else {
-        const c = this.choices.get(item.itemId) ?? "reject";
+        const c = this.choices.get(item.itemId) ?? "skip";
         badge = c === "accept" ? ansi.green("[x]") : c === "reject" ? ansi.red("[ ]") : ansi.gray("[-]");
       }
       const endorseTag = this.endorsed.has(item.itemId) ? ansi.green(" ★endorsed") : "";

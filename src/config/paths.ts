@@ -31,7 +31,8 @@ export function expandTilde(inputPath: string, home = homedir()): string {
 
 export function resolveIthacaPaths(opts: {
   homeOverride?: string;
-  workspaceRoot: string;
+  /** Global-only callers have no project and use homeDir as the path base. */
+  workspaceRoot?: string;
   dbPathOverride?: string;
   demo?: boolean;
   env?: NodeJS.ProcessEnv;
@@ -45,7 +46,7 @@ export function resolveIthacaPaths(opts: {
     ? resolve(expandTilde(opts.dbPathOverride, userHome))
     : join(dataDir, opts.demo ? "demo.sqlite" : "ithaca.sqlite");
   const blobDir = join(dataDir, "blobs");
-  const workspaceRoot = resolve(expandTilde(opts.workspaceRoot, userHome));
+  const workspaceRoot = opts.workspaceRoot === undefined ? homeDir : resolve(expandTilde(opts.workspaceRoot, userHome));
 
   return {
     homeDir,

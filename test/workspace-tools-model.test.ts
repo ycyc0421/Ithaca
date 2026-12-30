@@ -237,6 +237,7 @@ function runtime(mode: WorkspaceMode = "virtual_overlay"): ToolRuntimeContext {
     store: memoryStore().store,
     surface: {
       id: "private", identityId: "id_1", audienceKind: "private", allowedScopes: ["private"],
+      title: null, workspaceRoot: null,
       foregroundBranchId: "br_1", createdAt: 0, updatedAt: 0,
     },
     identity: {

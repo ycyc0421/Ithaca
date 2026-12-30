@@ -1,6 +1,8 @@
 export const SCHEMA_VERSION = 1;
 
 // Shared by fresh databases and the in-place upgrade of existing v1 stores.
+export const SURFACE_COLUMNS = { title: "TEXT", workspace_root: "TEXT" };
+
 export const WORKTREE_COLUMNS = {
   worktree_owner: "TEXT",
   worktree_manifest_json: "TEXT CHECK (worktree_manifest_json IS NULL OR json_valid(worktree_manifest_json))",
@@ -69,6 +71,7 @@ CREATE TABLE IF NOT EXISTS surfaces (
   audience_kind TEXT NOT NULL CHECK (audience_kind IN ('private', 'group', 'shared_screen')),
   allowed_scopes_json TEXT NOT NULL CHECK (json_valid(allowed_scopes_json)),
   foreground_branch_id TEXT, -- updated inside bootstrap / split tx; FK enforced on branches -> surfaces
+  ${Object.entries(SURFACE_COLUMNS).map(([column, type]) => column + " " + type).join(",\n  ")},
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
 ) STRICT;

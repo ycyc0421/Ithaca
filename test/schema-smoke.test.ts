@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, realpathSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
@@ -7,6 +7,7 @@ import { DatabaseSync } from "node:sqlite";
 import { openSqliteStore } from "../src/store/sqlite-store.ts";
 import { buildInitPragmas, SCHEMA_DDL, SCHEMA_VERSION } from "../src/store/schema.ts";
 import { canonicalJson, newId, sha256Hex } from "../src/contracts/ids.ts";
+import { loadIthacaConfig, resolveIthacaPaths } from "../src/config/index.ts";
 
 describe("Step 0 contract & 11-table STRICT schema smoke", () => {
   it("applies cleanly on node:sqlite in both Node 24 and Bun 1.4", () => {
@@ -43,6 +44,48 @@ describe("Step 0 contract & 11-table STRICT schema smoke", () => {
     const fkErrors = db.prepare("PRAGMA foreign_key_check").all();
     assert.equal(fkErrors.length, 0);
     db.close();
+  });
+
+  it("upgrades a legacy surface from its branch once and preserves explicit null metadata", () => {
+    const dir = mkdtempSync(join(tmpdir(), "ithaca-surface-"));
+    const alias = join(dir, "alias");
+    symlinkSync(dir, alias, "dir");
+    const canonical = realpathSync(dir);
+    const paths = resolveIthacaPaths({ workspaceRoot: dir, env: { ITHACA_HOME: join(dir, "home") } });
+    const config = loadIthacaConfig({ paths, env: {} });
+    const file = join(dir, "v1.sqlite");
+    let store = openSqliteStore(file);
+    try {
+      const { privateSurface, mainBranch } = store.bootstrapIdentity({
+        name: config.name, systemPrompt: config.systemPrompt, defaultCapabilities: config.defaultCapabilities,
+        budgetLimit: config.budgetLimit, workspaceRoot: alias,
+        config: { ...config.identityConfigBase, defaultModel: { provider: "test", modelId: "demo" } },
+      });
+      const card = store.createMemoryCard({
+        identityId: privateSurface.identityId, workspaceKey: alias, audienceId: "audience:private",
+        title: "Legacy", body: "Project", scope: "project", status: "active",
+        evidenceKind: "tool_observation", evidenceRefs: [], secrecy: ["audience:private"],
+      });
+      store.close();
+      const db = new DatabaseSync(file);
+      db.exec("ALTER TABLE surfaces DROP COLUMN title; ALTER TABLE surfaces DROP COLUMN workspace_root;");
+      db.close();
+      store = openSqliteStore(file);
+      assert.equal(store.getSurface(privateSurface.id)?.workspaceRoot, canonical);
+      assert.equal(store.getBranch(mainBranch.id)?.workspaceRef, canonical);
+      assert.equal(store.getMemoryCard(card.id)?.workspaceKey, canonical);
+      const renamed = store.updateSurfaceMeta(privateSurface.id, { title: "Recovered" });
+      assert.equal(renamed.workspaceRoot, canonical);
+      store.updateSurfaceMeta(privateSurface.id, { workspaceRoot: null });
+      store.close();
+      store = openSqliteStore(file);
+      assert.equal(store.getSurface(privateSurface.id)?.workspaceRoot, null);
+      assert.equal(store.getSurface(privateSurface.id)?.title, "Recovered");
+      assert.equal(store.updateSurfaceMeta(privateSurface.id, { title: null }).title, null);
+    } finally {
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it("rejects a newer schema before migrations inspect or change incompatible tables", () => {

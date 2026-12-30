@@ -142,6 +142,8 @@ export interface BootstrapIdentityInput {
 
 export interface CreateSurfaceInput {
   id: string;
+  title?: string | null;
+  workspaceRoot?: string | null;
   identityId: string;
   audienceKind: SurfaceAudienceKind;
   allowedScopes: ScopeTag[];
@@ -325,7 +327,10 @@ export interface IthacaStore {
     mainBranch: BranchRecord;
   };
   getIdentity(identityId: string): IdentityRecord | null;
-  updateIdentityConfig(identityId: string, config: IdentityConfig, capabilities?: Capability[]): IdentityRecord;
+  updateIdentityConfig(
+    identityId: string, config: IdentityConfig, capabilities?: Capability[],
+    global?: Pick<BootstrapIdentityInput, "name" | "systemPrompt" | "budgetLimit">,
+  ): IdentityRecord;
   revokeScopes(
     identityId: string,
     scopes: ScopeTag[],
@@ -337,6 +342,7 @@ export interface IthacaStore {
     foregroundBranch: BranchRecord;
   };
   getSurface(surfaceId: string): SurfaceRecord | null;
+  updateSurfaceMeta(surfaceId: string, meta: Partial<Pick<SurfaceRecord, "title" | "workspaceRoot">>): SurfaceRecord;
   listSurfaces(identityId: string): SurfaceRecord[];
 
   // Branch & Run Lease Management
@@ -369,6 +375,7 @@ export interface IthacaStore {
   getAnchor(anchorId: string): AnchorRecord | null;
   appendEvent(input: AppendEventInput): EventRecord;
   getEvent(eventId: string): EventRecord | null;
+  eventByKey(identityId: string, key: string): EventRecord | null;
   getAncestry(headEventId: string): EventRecord[];
   isAncestor(ancestorEventId: string, descendantEventId: string): boolean;
 
@@ -633,7 +640,7 @@ export interface ToolRuntimeContext {
   store: Pick<
     IthacaStore,
     "createArtifact" | "getArtifact" | "readArtifactContent" | "getMemoryCard" | "listMemoryCards" | "getAncestry"
-  > & Partial<Pick<IthacaStore, "readArtifactBytes">>;
+  > & Partial<Pick<IthacaStore, "readArtifactBytes" | "getBranch" | "getSurface">>;
   signal?: AbortSignal;
   onForkRequest?: (args: {
     goal: string;

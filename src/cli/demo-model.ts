@@ -8,9 +8,9 @@ import { assistantText, assistantToolCalls, ScriptedModelDriver } from "../model
  * Ithaca's §01 walkthrough (E40–E55), VirtualOverlayFS staged patches, Suffix-Only
  * distill/compact, interactive /review overlay, and /surface T10 isolation!
  */
-export function createDemoModelDriver(workspaceRoot: string): ScriptedModelDriver {
-  const samplePath = join(workspaceRoot, "queue.json");
-  if (!existsSync(samplePath)) {
+export function createDemoModelDriver(workspaceRoot: string | null): ScriptedModelDriver {
+  const samplePath = workspaceRoot && join(workspaceRoot, "queue.json");
+  if (samplePath && !existsSync(samplePath)) {
     writeFileSync(
       samplePath,
       JSON.stringify({ name: "vexel-test-queue", concurrency: 10, memoryLimitGiB: 8 }, null, 2) + "\n",
@@ -20,6 +20,13 @@ export function createDemoModelDriver(workspaceRoot: string): ScriptedModelDrive
 
   return new ScriptedModelDriver(async (input: ModelCallInput) => {
     const msgs = input.projected.context.messages;
+    // A fork may inherit tool results from earlier turns on the parent.
+    const result = msgs.findLast(m => m.role === "toolResult" ||
+      (m.role === "user" && typeof m.content === "string" && m.content.startsWith("<fork_context>")));
+    const queue = input.branch.overlay["queue.json"];
+    const staged = result?.role === "toolResult" && result.toolName === "edit" && !result.isError &&
+      (input.branch.workspaceMode === "worktree_copy" || (queue?.stagedArtifactId && queue.stagedSha256 !== queue.baseSha256));
+    const unavailable = "The demo needs a readable queue.json with \"concurrency\": 10. No patch was staged.";
     const last = msgs.at(-1);
     const lastText =
       last && typeof last.content === "string"
@@ -30,6 +37,9 @@ export function createDemoModelDriver(workspaceRoot: string): ScriptedModelDrive
 
     // 1. Suffix-Only distill
     if (input.projected.suffixOnly && lastText.includes("proposedCards")) {
+      if (!staged) {
+        return assistantText(JSON.stringify({ conclusion: unavailable, evidence: [], proposedCards: [] }));
+      }
       const head = input.branch.headEventId ?? "ev_demo";
       return assistantText(
         JSON.stringify({
@@ -61,13 +71,15 @@ export function createDemoModelDriver(workspaceRoot: string): ScriptedModelDrive
     }
 
     // 3. Background work branch tool execution flow
+    if (!input.projected.context.tools?.length) {
+      return assistantText("[Demo Mode] " + lastText.slice(0, 120));
+    }
     if (input.branch.role === "work") {
-      const hasEdited = msgs.some((m) => m.role === "toolResult" && m.toolName === "edit");
-      const hasRead = msgs.some((m) => m.role === "toolResult" && m.toolName === "read");
-      if (!hasRead) {
+      if (result?.role !== "toolResult") {
         return assistantToolCalls([{ name: "read", arguments: { path: "queue.json" } }]);
       }
-      if (!hasEdited) {
+      if (result.isError) return assistantText(unavailable);
+      if (result.toolName === "read") {
         return assistantToolCalls([
           {
             name: "edit",
@@ -79,8 +91,9 @@ export function createDemoModelDriver(workspaceRoot: string): ScriptedModelDrive
           },
         ]);
       }
+      if (!staged) return assistantText(unavailable);
       return assistantText(
-        "Completed isolated benchmark in `virtual_overlay`: read `queue.json` (concurrency=10) and staged a candidate patch to `concurrency=4`. Real disk is untouched until you approve in `/review`.",
+        "Read `queue.json` (concurrency=10) and staged a candidate patch to `concurrency=4` in the isolated workspace.",
       );
     }
 
@@ -143,7 +156,7 @@ export function createDemoModelDriver(workspaceRoot: string): ScriptedModelDrive
     }
 
     return assistantText(
-      `[Demo Mode · surface=${input.branch.surfaceId}] Received: "${userText.slice(0, 120)}".\n\nTry:\n- Ask about **queue.json** (triggers background \`fork\` + staged patch + auto \`distill\`)\n- Run \`/review\` to open the interactive Proposal checklist\n- Run \`/inspect\` to see the exact clean LLM context & tool list\n- Run \`/surface group:lab\` to verify T10 privacy isolation`,
+      `[Demo Mode · surface=${input.branch.surfaceId}] Received: "${userText.slice(0, 120)}".\n\nTry:\n- Ask about **queue.json** in a workspace with the demo queue\n- Run \`/review\` to open the interactive Proposal checklist\n- Run \`/inspect\` to see the exact clean LLM context & tool list\n- Run \`/surface group:lab\` to verify T10 privacy isolation`,
     );
   });
 }

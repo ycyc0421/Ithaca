@@ -1,7 +1,9 @@
 import { isUtf8 } from "node:buffer";
 import type { JsonObject } from "@earendil-works/pi-ai";
 import type { ToolRuntimeContext } from "../contracts/interfaces.ts";
-import { matchesAudience } from "../policy/audience.ts";
+import { eventForSurface, matchesAudience, matchesWorkspace, sharesInbox } from "../policy/audience.ts";
+import { isPathRevoked } from "../policy/capabilities.ts";
+import { hasRevokedCardPath } from "../policy/passive-recall.ts";
 import { defineTool, lines, nonempty, parameters, positive, sliceLines, strings } from "./definition.ts";
 
 function visible(ctx: ToolRuntimeContext, identityId: string, secrecy: string[]): boolean {
@@ -16,7 +18,12 @@ const inspectArtifact = defineTool<{ artifactId: string; offset?: number; limit?
   parameters: parameters({ artifactId: nonempty, ...lines }, ["artifactId"]),
 }, true, ({ artifactId, offset, limit }, ctx) => {
   const artifact = ctx.store.getArtifact(artifactId);
-  if (!artifact || !visible(ctx, artifact.identityId, artifact.secrecy)) {
+  if (!artifact || !visible(ctx, artifact.identityId, artifact.secrecy) || isPathRevoked(artifact.path, ctx.identity.revokedScopes)) {
+    throw new Error(`Artifact unavailable: ${artifactId}`);
+  }
+  const branch = artifact.branchId === ctx.branch.id ? ctx.branch : ctx.store.getBranch?.(artifact.branchId);
+  const origin = branch?.surfaceId === ctx.surface.id ? ctx.surface : branch && ctx.store.getSurface?.(branch.surfaceId);
+  if (!origin || !sharesInbox(ctx.surface, origin)) {
     throw new Error(`Artifact unavailable: ${artifactId}`);
   }
   const bytes = ctx.store.readArtifactBytes ? ctx.store.readArtifactBytes(artifactId) : null;
@@ -57,6 +64,8 @@ const readCard = defineTool<{ cardId: string }>({
     card.status === "revoked" ||
     (!allowCandidate && card.status === "candidate") ||
     !matchesAudience(card.audienceId, ctx.surface) ||
+    !matchesWorkspace(card, ctx.surface.workspaceRoot ?? undefined) ||
+    hasRevokedCardPath(card, ctx.identity.revokedScopes) ||
     !visible(ctx, card.identityId, card.secrecy)
   ) {
     throw new Error(`Card unavailable: ${cardId}`);
@@ -74,7 +83,7 @@ const searchHistory = defineTool<{ query: string; limit?: number }>({
   const needle = query.toLowerCase();
   for (const event of head ? ctx.store.getAncestry(head).toReversed() : []) {
     if (!visible(ctx, event.identityId, event.secrecy)) continue;
-    const text = JSON.stringify(event.payload);
+    const text = JSON.stringify(eventForSurface(ctx.surface, event).payload);
     const index = text.toLowerCase().indexOf(needle);
     if (index < 0) continue;
     matches.push({ eventId: event.id, kind: event.kind, snippet: text.slice(Math.max(0, index - 100), index + 200) });

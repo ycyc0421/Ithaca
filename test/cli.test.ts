@@ -97,7 +97,7 @@ function createCliFixture() {
 
 describe("Local CLI / Pi-TUI Engine", () => {
   it("runs demo conversation -> auto background fork + distill -> /review + /inspect + /surface T10 + /mode", async () => {
-    const { dir, harness, state } = createCliFixture();
+    const { dir, harness, state, store } = createCliFixture();
     const seenEvents: string[] = [];
     harness.onEvent((ev) => seenEvents.push(ev.type));
 
@@ -126,7 +126,7 @@ describe("Local CLI / Pi-TUI Engine", () => {
     const reviewPlain = await executeSlashCommand("/review", harness, state, { interactiveTui: false });
     assert.match(reviewPlain.output ?? "", /queue\.json/);
 
-    // 5. Accept conclusion & card, reject patch via ProposalReviewOverlay keyboard flow!
+    // 5. Accept conclusion and card while leaving the patch undecided.
     let committedSelections: unknown = null;
     const overlay = new ProposalReviewOverlay(proposal, {
       requestRender: () => {},
@@ -140,7 +140,6 @@ describe("Local CLI / Pi-TUI Engine", () => {
     const rendered = overlay.render(90).join("\n");
     assert.match(rendered, /Review Proposal/);
     assert.match(rendered, /Enter join/);
-    // Default pre-selections accept conclusion + evidence + project card, reject patch!
     overlay.handleInput("\r");
     assert.ok(Array.isArray(committedSelections));
     harness.join({
@@ -148,7 +147,7 @@ describe("Local CLI / Pi-TUI Engine", () => {
       requestId: "cli-test-join-1",
       selections: committedSelections,
     });
-    // Disk STILL untouched because patch defaulted to rejected!
+    assert.equal(store.getProposal(proposal.id)?.items.find(item => item.kind === "patch")?.decision, "pending");
     assert.match(readFileSync(join(dir, "queue.json"), "utf8"), /"concurrency": 10/);
 
     // 6. /inspect shows exact projected LLM context & tool list; /cards shows accepted project card

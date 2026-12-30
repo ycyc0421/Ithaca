@@ -49,12 +49,13 @@ function snapshot(): BranchProjectionInput {
     },
     surface: {
       id: "private", identityId: "id", audienceKind: "private", foregroundBranchId: "main",
+      title: null, workspaceRoot: "/project",
       allowedScopes: ["public", privateTag, project], ...dates,
     },
     branch: {
       id: "main", role: "main", identityId: "id", surfaceId: "private", parentBranchId: null,
       originAnchorId: null, goal: null, headEventId: null, headVersion: 0, activeCheckpointEventId: null,
-      capabilities, workspaceMode: "direct", workspaceRef: null, overlay: {}, secrecyCeiling: [privateTag, project],
+      capabilities, workspaceMode: "direct", workspaceRef: "/project", overlay: {}, secrecyCeiling: [privateTag, project],
       taint: [], depth: 0, lifecycleStatus: "active", runStatus: "idle", activeRunId: null,
       attemptNo: 0, executionGeneration: 0, ...budgets, ...dates,
     },
@@ -76,6 +77,7 @@ function event(id: string, fields: Partial<EventRecord> = {}): EventRecord {
 function card(id: string, fields: Partial<MemoryCardRecord> = {}): MemoryCardRecord {
   return {
     id, identityId: "id", lineageId: id, versionNo: 1, supersedesCardId: null, scope: "project",
+    workspaceKey: "/project",
     audienceId: "public", title: id, body: "body " + id, pinned: false, status: "active",
     evidenceKind: "tool_observation", evidenceRefs: ["ev"], derivedFrom: [], validUnder: {},
     tags: [], secrecy: [], originProposalId: null, originReceiptId: null, createdAt: 1, ...fields,

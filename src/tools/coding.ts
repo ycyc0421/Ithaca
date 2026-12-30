@@ -3,6 +3,7 @@ import type {
   ToolExecutionResult, ToolRuntimeContext, WorkspaceWriteResult,
 } from "../contracts/interfaces.ts";
 import { allowsCommand, allowsPath, intersectCapability } from "../policy/capabilities.ts";
+import { branchSecrecy } from "../policy/audience.ts";
 import { defineTool, lines, nonempty, parameters, positive, sliceLines } from "./definition.ts";
 
 function buildReadPathFilter(ctx: ToolRuntimeContext): (relativePath: string) => boolean {
@@ -31,7 +32,7 @@ function output(ctx: ToolRuntimeContext, text: string, isError: boolean, path?: 
 
   const artifact = ctx.store.createArtifact({
     identityId: ctx.identity.id, branchId: ctx.branch.id, kind: "tool_output",
-    path, content: text, secrecy: ctx.branch.taint, evidenceKind: "tool_observation",
+    path, content: text, secrecy: branchSecrecy(ctx.branch), evidenceKind: "tool_observation",
   });
   const size = Math.min(512, Math.max(1, Math.floor(max / 2)));
   // Keep both cuts on UTF-8 boundaries.

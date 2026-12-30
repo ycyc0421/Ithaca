@@ -9,7 +9,8 @@ import type {
   TrapDecision,
   WorkspaceMode,
 } from "../contracts/types.ts";
-import { matchesAudience } from "./audience.ts";
+import { isPrivateAudience, matchesAudience } from "./audience.ts";
+import { hasRevokedCardPath } from "./passive-recall.ts";
 import { allowsCommand, allowsPath, intersectCapability, WORKSPACE_WRITE_DENY } from "./capabilities.ts";
 
 const kernelTools: Partial<Record<BranchRole, string[]>> = {
@@ -208,11 +209,11 @@ export class DefaultPolicyEngine implements PolicyEngine {
         tag === "audience:private" || tag.startsWith("audience:dm:") || tag.startsWith("private:");
       const isPrivateForUnsandboxed =
         card.scope === "personal" ||
-        card.audienceId === "private" ||
-        card.audienceId === "audience:private" ||
+        isPrivateAudience(card.audienceId) ||
         card.secrecy.some(isPrivateTag) ||
         card.tags.some(isPrivateTag);
       if (!matchesAudience(card.audienceId, input.surface) ||
+          hasRevokedCardPath(card, input.revokedScopes) ||
           !this.canFlow(card.secrecy, clearance, input.revokedScopes) ||
           (input.unsandboxedExec && isPrivateForUnsandboxed)) {
         omittedByAudienceCount++;

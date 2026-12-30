@@ -19,6 +19,7 @@ import type {
 } from "../contracts/types.ts";
 import { eligibleCard, escapeMemory, isCardIfcAllowed, selectPassiveRecallCards, type RecallView } from "../policy/passive-recall.ts";
 import { buildTurnManifest, resolveCompactBoundary } from "../harness/compaction.ts";
+import { matchesWorkspace } from "../policy/audience.ts";
 
 function user(content: string, timestamp = 0): UserMessage {
   return { role: "user", content, timestamp };
@@ -283,6 +284,8 @@ function replayFrozen(
 ) {
   const { ancestryEvents, toolInvocationsByAssistantEvent } = input;
   const messages: Message[] = [];
+  const timelineFolds: NonNullable<ProjectedModelRequest["timelineFolds"]> = [];
+  const foldPositions = new Set<number>();
   const replayedIds = new Set<string>();
   let omittedOpenToolGroupsCount = 0;
   let cursor = 0;
@@ -297,6 +300,11 @@ function replayFrozen(
   for (const { author, payload, boundary, folds } of chain) {
     if (!payload.view) {
       const { summary, rescuedConstraints, openQuestions, keyDecisions, userIntentVerbatim } = payload;
+      foldPositions.add(messages.length);
+      timelineFolds.push({
+        foldId: author.id, createdAt: author.createdAt, summary,
+        fromEventId: ancestryEvents[0]!.id, toEventId: payload.coveredThroughEventId,
+      });
       messages.push(user(dataBlock("compaction_checkpoint", {
         summary, rescuedConstraints, openQuestions,
         ...(keyDecisions?.length ? { keyDecisions } : {}),
@@ -308,12 +316,14 @@ function replayFrozen(
     for (const { from, to, fold } of folds) {
       keep(from);
       const ref = escapeMemory(fold.fromEventId + ".." + fold.toEventId);
+      foldPositions.add(messages.length);
+      timelineFolds.push({ ...fold, foldId: author.id + ":" + fold.fromEventId, createdAt: author.createdAt });
       messages.push(user(`<context_fold ref="${ref}">\n${escapeData(fold.summary)}\n</context_fold>`, author.createdAt));
       cursor = to + 1;
     }
     keep(boundary + 1);
   }
-  return { messages, replayedIds, omittedOpenToolGroupsCount, cursor };
+  return { messages, replayedIds, omittedOpenToolGroupsCount, cursor, timelineFolds, foldPositions };
 }
 
 function forTargetModel(messages: Message[], target: BranchProjectionInput["targetModel"]): Message[] {
@@ -413,7 +423,7 @@ export class DefaultProjector implements Projector {
     const view: RecallView = {
       policy: this.policy, identityId: identity.id, surface, clearance: effectiveClearance,
       revokedScopes: identity.revokedScopes, nowMs: input.nowMs ?? 0,
-      workspaceKey: input.workspaceKey ?? branch.workspaceRef ?? undefined,
+      workspaceKey: "workspaceKey" in input ? input.workspaceKey : surface.workspaceRoot ?? undefined,
       workspaceBaseline: input.workspaceBaseline ?? (fork?.payload as ForkContextPayload | undefined)?.workspaceBaseline,
       unsandboxedExec: role === "work" && branch.capabilities.some(cap => cap.kind === "exec.bash"),
     };
@@ -422,7 +432,7 @@ export class DefaultProjector implements Projector {
     for (const card of [...(input.removedCards ?? []), ...input.cards]) {
       if (card.status === "revoked" || card.status === "superseded") {
         removed.add(card.id);
-        if (isCardIfcAllowed(card, view) && (card.workspaceKey == null || card.workspaceKey === view.workspaceKey)) {
+        if (isCardIfcAllowed(card, view) && matchesWorkspace(card, view.workspaceKey)) {
           removedById.set(card.id, card);
         }
       }
@@ -521,7 +531,8 @@ export class DefaultProjector implements Projector {
     const systemPrompt = staticPrompt(identity.systemPrompt, role);
     if (role === "main" && input.activeBackgroundBranches.length) {
       const work = input.activeBackgroundBranches
-        .filter(item => item.runStatus === "running" || item.runStatus === "suspended")
+        .filter(item => (item.runStatus === "running" || item.runStatus === "suspended") &&
+          canFlow(item.secrecy ?? branch.secrecyCeiling))
         .map(({ branchId, goal, runStatus }) => ({ branchId, goal, runStatus }));
       if (work.length) {
         messages.push(user(dataBlock("active_work", work) +
@@ -553,6 +564,13 @@ export class DefaultProjector implements Projector {
     }
     return {
       context: { systemPrompt, tools, messages: projected },
+      timelineFolds: frozen.timelineFolds,
+      messageZones: projected.map((_, index) => {
+        const position = index - Number(!!memory.header);
+        if (position < 0) return "zone0" as const;
+        if (position >= frozen.messages.length) return "zone2_tail" as const;
+        return frozen.foldPositions.has(position) ? "zone1_fold" as const : "zone1_verbatim" as const;
+      }),
       prefixDigest: sha256Hex(canonicalJson({ systemPrompt, tools, memoryHeader: memory.header })),
       activeCardIds: [...activeCardIds],
       recalledCardIds,
