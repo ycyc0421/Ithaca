@@ -365,8 +365,8 @@ export interface FsBrowseResponse {
  * Events relayed by the daemon. Unknown `type`s may arrive from a newer daemon;
  * consumers always keep a `default:` branch and ignore them.
  */
-export type DeskEvent =
-  | { type: "user_message"; eventId?: string; clientMessageId?: string | null; text: string; branchId?: string; originDeskId?: string }
+export type DeskEvent = { surfaceId?: string; originDeskId?: string } & (
+  | { type: "user_message"; eventId?: string; clientMessageId?: string | null; text: string; branchId?: string; createdAt?: number }
   | {
       type: "assistant_stream";
       branchId: string;
@@ -376,20 +376,33 @@ export type DeskEvent =
       isForeground: boolean;
     }
   | { type: "assistant_message"; branchId: string; eventId: string; text: string; isForeground: boolean }
+  | {
+      type: "model_usage";
+      branchId: string;
+      role: string;
+      prefixDigest: string;
+      inputTokens: number;
+      outputTokens: number;
+      cacheReadTokens: number;
+      cacheWriteTokens: number;
+      costUsd?: number;
+    }
   | { type: "turn_interrupted"; branchId: string; reason: string }
-  | { type: "foreground_split"; surfaceId?: string; workerBranchId: string; newForegroundBranchId: string }
+  | { type: "foreground_split"; workerBranchId: string; newForegroundBranchId: string }
   | { type: "branch_forked"; branchId: string; parentBranchId: string | null; role: string; goal: string | null }
   | { type: "branch_status"; branchId: string; role: string; runStatus: string; goal: string | null }
   | { type: "tool_started"; branchId: string; toolName: string; invocationId: string }
-  | { type: "tool_completed"; branchId: string; toolName: string; invocationId: string; isError: boolean }
-  | { type: "proposal_created"; surfaceId?: string; proposalId: string; branchId: string; summary: string; itemCount: number; autoJoin: boolean; originDeskId?: string }
-  | { type: "proposal_held"; surfaceId?: string; proposalId: string; reason: string; originDeskId?: string }
-  | { type: "receipt_applied"; surfaceId?: string; receiptId: string; proposalId: string; automatic: boolean; acceptedCount: number; rejectedCount: number; originDeskId?: string }
-  | { type: "memory_updated"; action: "remembered" | "updated" | "forgotten"; surfaceId?: string; cardId: string; title: string; originDeskId?: string }
+  | { type: "tool_completed"; branchId: string; toolName: string; invocationId: string; isError: boolean; artifactRefs?: string[] }
+  | { type: "proposal_created"; proposalId: string; branchId: string; summary: string; itemCount: number; autoJoin: boolean }
+  | { type: "proposal_held"; proposalId: string; reason: string }
+  | { type: "receipt_applied"; receiptId: string; proposalId: string; automatic: boolean; acceptedCount: number; rejectedCount: number }
+  | { type: "memory_updated"; action: "remembered" | "updated" | "forgotten"; cardId: string; title: string }
   | { type: "compaction_started"; branchId: string; tokenEstimate: number; softLimitTokens: number; mode: string }
+  | { type: "compaction_discarded"; branchId: string; reason: string }
   | { type: "checkpoint_committed"; branchId: string; eventId: string; epochNo: number; summary: string; keptEvents: number }
   | { type: "branch_error"; branchId: string; message: string }
-  | { type: "desk_updated"; desk?: DeskSummary; originDeskId?: string };
+  | { type: "desk_updated"; desk?: DeskSummary }
+);
 
 export interface DeskEnvelope {
   seq: number;

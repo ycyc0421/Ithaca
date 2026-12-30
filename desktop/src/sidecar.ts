@@ -1,12 +1,14 @@
 import { spawn, type ChildProcess } from "node:child_process";
+import { once } from "node:events";
 import { readFileSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 
 export interface DaemonInfo {
   pid: number;
   port: number;
   token: string;
+  dbPath?: string;
 }
 
 export interface DeskSummary {
@@ -23,7 +25,7 @@ export function readDaemonInfo(homeDir: string): DaemonInfo | null {
     const info = JSON.parse(readFileSync(join(homeDir, "run", "daemon.json"), "utf8"));
     if (info.host === "127.0.0.1" && Number.isInteger(info.port) && info.port > 0 && info.port <= 65535 &&
         Number.isInteger(info.pid) && info.pid > 0 && typeof info.token === "string" && info.token) {
-      return { pid: info.pid, port: info.port, token: info.token };
+      return { pid: info.pid, port: info.port, token: info.token, dbPath: info.dbPath };
     }
   } catch {
     // Missing or malformed discovery record.
@@ -32,9 +34,17 @@ export function readDaemonInfo(homeDir: string): DaemonInfo | null {
 }
 
 /** The discovery record only counts when its daemon answers an authenticated `/api/health` with the same pid. */
-export async function healthyDaemon(homeDir: string): Promise<DaemonInfo | null> {
+export async function healthyDaemon(homeDir: string, expectedDbPath?: string): Promise<DaemonInfo | null> {
   const info = readDaemonInfo(homeDir);
   if (!info) return null;
+  try {
+    process.kill(info.pid, 0);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ESRCH") return null;
+  }
+  if (expectedDbPath && (typeof info.dbPath !== "string" || resolve(info.dbPath) !== resolve(expectedDbPath))) {
+    throw new Error("A daemon for a different database owns this home. Stop it or use a different --home.");
+  }
   try {
     const response = await fetch(`http://127.0.0.1:${info.port}/api/health`, {
       headers: { Authorization: "Bearer " + info.token }, signal: AbortSignal.timeout(1000), redirect: "error",
@@ -86,12 +96,15 @@ export class Sidecar {
   owned = false;
   onUnexpectedExit: (() => void) | null = null;
   private child: ChildProcess | null = null;
+  private starting: Promise<DaemonInfo> | null = null;
   private stopping = false;
   private readonly command: () => SidecarCommand;
+  private readonly dbPath?: string;
 
-  constructor(homeDir: string, command: () => SidecarCommand) {
+  constructor(homeDir: string, command: () => SidecarCommand, dbPath?: string) {
     this.homeDir = homeDir;
     this.command = command;
+    this.dbPath = dbPath;
   }
 
   get origin() {
@@ -99,43 +112,65 @@ export class Sidecar {
   }
 
   async start(timeoutMs = 20_000): Promise<DaemonInfo> {
-    const existing = await healthyDaemon(this.homeDir);
-    if (existing) {
-      this.owned = false;
-      return (this.info = existing);
+    if (this.starting) return this.starting;
+    if (this.owned && this.info) return this.info;
+    this.owned = false;
+    this.stopping = false;
+    this.info = null;
+    this.starting = this.connect(timeoutMs);
+    try {
+      return await this.starting;
+    } finally {
+      this.starting = null;
     }
+  }
+
+  private async connect(timeoutMs: number): Promise<DaemonInfo> {
+    const existing = await healthyDaemon(this.homeDir, this.dbPath);
+    if (this.stopping) throw new Error("Sidecar startup cancelled");
+    if (existing) return (this.info = existing);
     const { command, args, env } = this.command();
     const child = spawn(command, args, { env, stdio: ["ignore", "inherit", "pipe"], windowsHide: true });
+    this.child = child;
     let stderr = "";
     child.stderr?.setEncoding("utf8");
     child.stderr?.on("data", (chunk: string) => {
       process.stderr.write(chunk);
       stderr = (stderr + chunk).slice(-2000);
     });
-    const spawned = new Promise<Error | null>(resolve => {
-      child.once("spawn", () => resolve(null));
-      child.once("error", resolve);
-    });
-    const failure = await spawned;
-    if (failure) throw new Error(`Could not start ${command}: ${failure.message}`);
-    this.child = child;
     child.once("exit", () => {
-      if (this.child === child) this.child = null;
-      if (this.owned && !this.stopping) this.onUnexpectedExit?.();
+      if (this.child !== child) return;
+      this.child = null;
+      if (!this.owned) return;
+      this.owned = false;
+      this.info = null;
+      if (!this.stopping) this.onUnexpectedExit?.();
     });
-    const deadline = Date.now() + timeoutMs;
-    while (Date.now() < deadline) {
-      await delay(120);
-      const info = await healthyDaemon(this.homeDir);
-      if (info) {
-        // Another launcher may have won the race; then that daemon is not ours.
-        this.owned = info.pid === child.pid;
-        return (this.info = info);
+    try {
+      await once(child, "spawn");
+      const deadline = Date.now() + timeoutMs;
+      while (!this.stopping && Date.now() < deadline) {
+        await delay(Math.min(120, deadline - Date.now()));
+        if (this.stopping) break;
+        const info = await healthyDaemon(this.homeDir, this.dbPath);
+        if (this.stopping) break;
+        if (info && info.pid !== child.pid) {
+          // Keep the other launcher's daemon and reap our losing process.
+          await this.terminateChild(1000);
+          if (this.stopping) break;
+          return (this.info = info);
+        }
+        if (this.child !== child) break;
+        if (info) {
+          this.owned = true;
+          return (this.info = info);
+        }
       }
-      if (child.exitCode !== null || child.signalCode !== null) break;
+      if (this.stopping) throw new Error("Sidecar startup cancelled");
+      throw new Error("ithaca serve did not become healthy" + (stderr.trim() ? ":\n" + stderr.trim() : ""));
+    } finally {
+      if (!this.owned) await this.terminateChild(1000);
     }
-    if (child.exitCode === null) child.kill();
-    throw new Error("ithaca serve did not become healthy" + (stderr.trim() ? ":\n" + stderr.trim() : ""));
   }
 
   async api<T>(method: string, path: string, body?: unknown): Promise<T> {
@@ -178,13 +213,24 @@ export class Sidecar {
   }
 
   async stop(timeoutMs = 4000): Promise<void> {
-    const child = this.child;
-    if (!this.owned || !child || child.exitCode !== null || child.signalCode !== null) return;
     this.stopping = true;
-    const exited = new Promise<void>(resolve => child.once("exit", () => resolve()));
+    this.owned = false;
+    this.info = null;
+    await this.terminateChild(timeoutMs);
+    await this.starting?.catch(() => undefined);
+  }
+
+  private async terminateChild(timeoutMs: number): Promise<void> {
+    const child = this.child;
+    this.child = null;
+    if (!child?.pid || child.exitCode !== null || child.signalCode !== null) return;
+    const exited = once(child, "exit");
     child.kill("SIGTERM");
     const timer = setTimeout(() => child.kill("SIGKILL"), timeoutMs);
-    await exited;
-    clearTimeout(timer);
+    try {
+      await exited;
+    } finally {
+      clearTimeout(timer);
+    }
   }
 }

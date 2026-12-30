@@ -528,7 +528,9 @@ test("loopback discovery, Host and Origin validation, scoped cookies, SPA routes
   const redirect = await bootstrap("/desk/private");
   assert.equal(redirect.status, 302);
   assert.equal(redirect.headers.get("x-frame-options"), "DENY");
-  assert.equal(redirect.headers.get("content-security-policy"), "frame-ancestors 'none'");
+  const policy = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; " +
+    "font-src 'self' data:; connect-src 'self'; object-src 'none'; frame-ancestors 'none'";
+  assert.equal(redirect.headers.get("content-security-policy"), policy);
   assert.equal(redirect.headers.get("location"), "/desk/private");
   const cookie = redirect.headers.get("set-cookie")!;
   assert.match(cookie, /^ithaca_session=.+; HttpOnly; SameSite=Strict; Path=\/$/);
@@ -557,10 +559,15 @@ test("loopback discovery, Host and Origin validation, scoped cookies, SPA routes
   assert.equal(browse.entries[0]?.name, "repoA");
   assert.equal(browse.entries[0]?.isGitRepo, true);
   assert.match(await (await fetch(url + "/")).text(), /pnpm run ui:build/);
-  writeFileSync(join(uiDistDir, "index.html"), "<p>Study</p>");
+  const index = readFileSync(new URL("../ui/index.html", import.meta.url), "utf8");
+  writeFileSync(join(uiDistDir, "index.html"), index);
   writeFileSync(join(uiDistDir, "main.js"), "export {}");
   symlinkSync(discovery, join(uiDistDir, "outside"));
-  assert.equal(await (await fetch(url + "/desk/private")).text(), "<p>Study</p>");
+  const page = await fetch(url + "/desk/private");
+  assert.equal(page.headers.get("content-security-policy"), policy);
+  assert.equal(await page.text(), index);
+  assert.doesNotMatch(index, /<script\b(?![^>]*\bsrc="\/(?!\/))[^>]*>/i);
+  assert.match(index, /<script src="\/theme\.js"><\/script>/);
   assert.equal((await fetch(url + "/outside")).status, 403);
   assert.equal((await fetch(url + "/..%2Fhome/run/daemon.json")).status, 403);
   assert.match((await fetch(url + "/main.js")).headers.get("content-type")!, /javascript/);

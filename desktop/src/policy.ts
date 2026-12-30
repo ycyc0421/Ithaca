@@ -1,4 +1,5 @@
-import { isAbsolute, resolve } from "node:path";
+import { resolve } from "node:path";
+import { expandTilde } from "../../src/config/paths.ts";
 
 /**
  * Pure decisions for the desktop shell (no Electron imports), so every rule
@@ -51,6 +52,20 @@ export function isThemeMode(value: unknown): value is ThemeMode {
 
 export function isAudienceKind(value: unknown): value is AudienceKind {
   return value === "private" || value === "group" || value === "shared_screen";
+}
+
+export function deskAudience(deskId: string): AudienceKind {
+  if (deskId.startsWith("group:")) return "group";
+  if (deskId === "shared_screen" || deskId.startsWith("shared_screen:")) return "shared_screen";
+  return "private";
+}
+
+/** A host-only session cookie also covers other loopback ports. Check the full origin before sending it. */
+export function allowDeskRequest(raw: string, resourceType: string, appOrigin: string): boolean {
+  const url = URL.parse(raw);
+  if (!url) return false;
+  if (url.protocol === "data:") return resourceType === "image" || resourceType === "font";
+  return url.protocol === "devtools:" || url.origin === appOrigin;
 }
 
 export type Navigation =
@@ -127,10 +142,10 @@ export interface TrayDesk {
 /** Recent Desks for the tray menu; private titles are withheld while an audience Desk is on screen. */
 export function trayEntries(desks: readonly TrayDesk[], muted: boolean, limit = 6) {
   const visible = desks.filter(d => !muted || d.audienceKind !== "private");
-  const recent = [...visible].sort((a, b) => b.updatedAt - a.updatedAt).slice(0, limit);
+  visible.sort((a, b) => b.updatedAt - a.updatedAt);
   const letters = visible.reduce((sum, d) => sum + (d.openProposalCount ?? 0), 0);
-  const letterDesk = recent.find(d => (d.openProposalCount ?? 0) > 0)?.id ?? null;
-  return { recent, letters, letterDesk };
+  const letterDesk = visible.find(d => (d.openProposalCount ?? 0) > 0)?.id ?? null;
+  return { recent: visible.slice(0, limit), letters, letterDesk };
 }
 
 export interface DesktopArgs {
@@ -143,10 +158,10 @@ export interface DesktopArgs {
  * Parses Ithaca's own flags (`--home`, `--demo`, `--workspace`, or one positional folder), ignoring Chromium
  * switches. Chromium may move the app path behind the switches, so callers pass it in `ignore`.
  */
-export function parseDesktopArgs(argv: readonly string[], cwd: string, ignore: readonly string[] = []): DesktopArgs {
+export function parseDesktopArgs(argv: readonly string[], cwd: string, ignore: readonly string[] = [], homeDir?: string): DesktopArgs {
   const out: DesktopArgs = { demo: false };
-  const abs = (path: string) => (isAbsolute(path) ? path : resolve(cwd, path));
-  const skip = new Set(ignore.map(path => resolve(path)));
+  const abs = (path: string) => resolve(cwd, expandTilde(path, homeDir));
+  const skip = new Set(ignore.map(abs));
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]!;
     const [flag, inline] = arg.startsWith("--") ? [arg.split("=", 1)[0]!, arg.includes("=") ? arg.slice(arg.indexOf("=") + 1) : undefined] : [arg, undefined];

@@ -58,10 +58,14 @@ export function App() {
     };
   }, []);
 
+  const deskListRequest = useRef(0);
   const refreshDesks = useCallback(() => {
+    const request = ++deskListRequest.current;
     api
       .listDesks()
-      .then((r) => setDesks(r.desks))
+      .then((r) => {
+        if (request === deskListRequest.current) setDesks(r.desks);
+      })
       .catch(() => undefined);
   }, []);
 
@@ -136,6 +140,8 @@ function DeskView({
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [drawerPage, setDrawerPage] = useState<DrawerPage>("work");
   const [dropNote, setDropNote] = useState<string | null>(null);
+  const dropTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const dropRequest = useRef(0);
   const presence = useRef<PresenceBus | null>(null);
   const unseen = useRef(0);
   const desksRef = useRef(desks);
@@ -158,6 +164,15 @@ function DeskView({
   const model = useDesk(deskId, { onSignal, onDesksChanged });
   const desk = model.desk ?? desks.find((d) => d.id === deskId) ?? null;
   const audience = desk?.audienceKind ?? "private";
+
+  useEffect(() => {
+    if (shelfOpen) onDesksChanged();
+  }, [shelfOpen, onDesksChanged]);
+
+  useEffect(() => {
+    window.addEventListener("focus", onDesksChanged);
+    return () => window.removeEventListener("focus", onDesksChanged);
+  }, [onDesksChanged]);
 
   // Presence beacon: lets other windows hush private notifications while
   // a group / shared_screen desk is on screen.
@@ -202,21 +217,40 @@ function DeskView({
   }, [readingMode, audience]);
 
   // Desktop: drop a local folder onto the Study to open (or create) its Desk.
+  const resetDrop = () => {
+    dropRequest.current++;
+    if (dropTimer.current !== null) clearTimeout(dropTimer.current);
+    dropTimer.current = null;
+  };
+  useEffect(() => resetDrop, []);
+
+  const dropError = (message = "只能放上一个文件夹") => {
+    resetDrop();
+    setDropNote(message);
+    dropTimer.current = setTimeout(() => {
+      dropTimer.current = null;
+      setDropNote(null);
+    }, 3600);
+  };
   const dropping = useFolderDrop(desktop.isDesktop, (path) => {
+    resetDrop();
+    const request = dropRequest.current;
     setDropNote("正在摊开…");
     api
       .createDesk({ workspaceRoot: path, reuseExistingForWorkspace: true })
       .then(({ desk: d }) => {
+        if (request !== dropRequest.current) return;
         setDropNote(null);
         onDeskCreated(d);
         onDesksChanged();
         if (d.id !== deskId) openDeskWindow(d.id);
       })
       .catch((err: Error) => {
-        setDropNote(`摊不开：${err.message || "只能放上一个文件夹"}`);
-        setTimeout(() => setDropNote(null), 3600);
+        if (request !== dropRequest.current) return;
+        if (err instanceof ApiError && err.code === "INVALID_PATH") dropError();
+        else dropError(`摊不开：${err.message}`);
       });
-  });
+  }, dropError);
 
   const openDrawer = useCallback((page?: DrawerPage) => {
     if (page) setDrawerPage(page);
@@ -275,20 +309,22 @@ function DeskView({
           <span>{dropNote ?? "放下文件夹，摊开一张书桌"}</span>
         </div>
       )}
-      <AudienceRibbon desk={desk} />
-      <TitleBar
-        desk={desk}
-        homePath={homePath}
-        activeCount={model.activeJobs.length}
-        letterCount={model.openProposals.length}
-        theme={theme}
-        onTheme={cycle}
-        onOpenShelf={() => setShelfOpen(true)}
-        onRename={model.rename}
-        onPopOut={() => openDeskWindow(deskId)}
-        onTurnPage={model.turnPage}
-        onOpenDrawer={openDrawer}
-      />
+      <div className="study-header">
+        <TitleBar
+          desk={desk}
+          homePath={homePath}
+          activeCount={model.activeJobs.length}
+          letterCount={model.openProposals.length}
+          theme={theme}
+          onTheme={cycle}
+          onOpenShelf={() => setShelfOpen(true)}
+          onRename={model.rename}
+          onPopOut={() => openDeskWindow(deskId)}
+          onTurnPage={model.turnPage}
+          onOpenDrawer={openDrawer}
+        />
+        <AudienceRibbon desk={desk} />
+      </div>
 
       <main className="page">
         {model.loadError && !model.loaded ? (

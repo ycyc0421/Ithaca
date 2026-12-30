@@ -6,6 +6,11 @@ import { IthacaError } from "../contracts/interfaces.ts";
 import { api, readBody } from "./api.ts";
 import type { DeskService } from "./desks.ts";
 
+const contentSecurityPolicy = [
+  "default-src 'self'", "script-src 'self'", "style-src 'self' 'unsafe-inline'", "img-src 'self' data:",
+  "font-src 'self' data:", "connect-src 'self'", "object-src 'none'", "frame-ancestors 'none'",
+].join("; ");
+
 const types: Record<string, string> = {
   ".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8", ".js": "text/javascript; charset=utf-8",
   ".json": "application/json", ".svg": "image/svg+xml", ".woff2": "font/woff2",
@@ -108,7 +113,7 @@ export function httpHandler(service: DeskService, port: number, token: string, d
 
   async function route(req: IncomingMessage, res: ServerResponse) {
     res.setHeader("X-Frame-Options", "DENY");
-    res.setHeader("Content-Security-Policy", "frame-ancestors 'none'");
+    res.setHeader("Content-Security-Policy", contentSecurityPolicy);
     if (stopping) return res.end();
     res.setHeader("Cache-Control", "no-store");
     res.setHeader("Referrer-Policy", "no-referrer");

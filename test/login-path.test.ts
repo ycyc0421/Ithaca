@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, it } from "node:test";
 import {
-  LOGIN_PATH_END, LOGIN_PATH_START, mergePathEntries, parseLoginPath, prewarmLoginPath,
+  LOGIN_PATH_END, LOGIN_PATH_START, mergePathEntries, parseLoginPath, prewarmLoginPath, probeLoginShellPath,
 } from "../src/server/login-path.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "ithaca-login-path-"));
@@ -48,6 +48,23 @@ describe("login-shell PATH prewarm", () => {
     const result = await prewarmLoginPath({ env, shell, timeoutMs: 5000 });
     assert.deepEqual(result, { added: ["/opt/ithaca-test/bin"] });
     assert.equal(env.PATH, "/usr/bin:/bin:/opt/ithaca-test/bin");
+  });
+
+  it("starts at home and waits for a complete PATH after stray end markers", { skip: !posix }, async () => {
+    const shell = fakeShell("probe-sh", `
+      echo 'banner:${LOGIN_PATH_END}'
+      sleep 0.05
+      PATH="$PWD:/folder with spaces:/usr/bin"
+      exec /bin/sh -c "$2"
+    `);
+    const path = await probeLoginShellPath(shell, { PATH: "/usr/bin:/bin", PWD: dir }, 5000);
+    assert.equal(path, homedir() + ":/folder with spaces:/usr/bin");
+  });
+
+  it("joins Fish's PATH list with colons while preserving spaces", { skip: !existsSync("/usr/bin/fish") }, async () => {
+    const shell = fakeShell("fish", 'exec /usr/bin/fish --no-config -c "$2"');
+    const PATH = "/opt/some folder/bin:/usr/bin:/bin";
+    assert.equal(await probeLoginShellPath(shell, { HOME: dir, PATH }, 5000), PATH);
   });
 
   it("never throws or blocks past the timeout when the shell hangs or fails", { skip: !posix }, async () => {

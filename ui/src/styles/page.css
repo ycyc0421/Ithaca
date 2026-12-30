@@ -17,12 +17,14 @@
   }
 }
 
-/* --- audience ribbon ------------------------------------------------------ */
-
-.audience-ribbon {
+/* Keep the ribbon below the window controls even if the title bar grows. */
+.study-header {
   position: sticky;
   top: 0;
   z-index: 30;
+}
+
+.audience-ribbon {
   height: 22px;
   display: flex;
   align-items: center;
@@ -37,8 +39,9 @@
 /* --- title bar ------------------------------------------------------------ */
 
 .titlebar {
-  position: sticky;
+  position: relative;
   top: 0;
+  min-height: 44px;
   z-index: 20;
   display: flex;
   align-items: center;
@@ -50,10 +53,6 @@
   border-bottom: 1px solid transparent;
   font-size: 0.88rem;
   -webkit-app-region: drag;
-}
-
-.audience-ribbon + .titlebar {
-  top: 22px;
 }
 
 .titlebar button,
@@ -69,7 +68,6 @@
 /* Native desktop window: paper runs to the top edge; leave room for the
    traffic lights (macOS) or the window-controls overlay (Windows / Linux). */
 :root[data-desktop] .titlebar {
-  min-height: 44px;
   padding-left: max(var(--page-pad), calc(var(--window-inset-left, 0px) + 12px));
   padding-right: max(var(--page-pad), calc(var(--window-inset-right, 0px) + 12px));
   user-select: none;
@@ -77,7 +75,6 @@
 
 :root[data-desktop] .audience-ribbon {
   -webkit-app-region: drag;
-  padding: 0 var(--window-inset-right, 0px) 0 var(--window-inset-left, 0px);
 }
 
 .titlebar-left,

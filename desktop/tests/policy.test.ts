@@ -1,14 +1,28 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
-  chromeColors, chromeInsets, chromeMode, classifyUrl, parseDesktopArgs, parseNotifyPayload, privateMuted, shouldNotify,
-  trayEntries, type WindowPresence,
+  allowDeskRequest, chromeColors, chromeInsets, chromeMode, classifyUrl, deskAudience, parseDesktopArgs,
+  parseNotifyPayload, privateMuted, shouldNotify, trayEntries, type WindowPresence,
 } from "../src/policy.ts";
 import { trayBitmap } from "../src/icon.ts";
 
 const app = "http://127.0.0.1:4280";
 
 describe("navigation security policy", () => {
+  it("limits Desk resources to the exact daemon origin, local images/fonts and DevTools", () => {
+    for (const resource of ["image", "script", "font", "xhr", "webSocket", "mainFrame", "subFrame"]) {
+      assert.ok(allowDeskRequest(app + "/asset", resource, app));
+      for (const url of ["http://127.0.0.1:4281/", "http://localhost:4280/", "https://example.com", "file:///a", "bad"]) {
+        assert.equal(allowDeskRequest(url, resource, app), false, url);
+      }
+    }
+    assert.ok(allowDeskRequest("data:image/png;base64,AA==", "image", app));
+    assert.ok(allowDeskRequest("data:font/woff2;base64,AA==", "font", app));
+    assert.ok(allowDeskRequest("devtools://devtools/bundled/inspector.html", "other", app));
+    assert.equal(allowDeskRequest("data:text/html,hello", "subFrame", app), false);
+    assert.equal(allowDeskRequest(app, "xhr", ""), false);
+  });
+
   it("routes same-origin /desk/<id> to a native Desk window", () => {
     assert.deepEqual(classifyUrl(app + "/desk/private%3Adesk_a", app), { kind: "desk", deskId: "private:desk_a" });
     assert.deepEqual(classifyUrl(app + "/desk/group%3Alab/", app), { kind: "desk", deskId: "group:lab" });
@@ -44,6 +58,23 @@ describe("notification privacy", () => {
   const win = (audienceKind: WindowPresence["audienceKind"], visible: boolean, focused = false, deskId = "d" + audienceKind): WindowPresence =>
     ({ deskId, audienceKind, visible, focused });
   const privateNote = { title: "回信", body: "私事", deskId: "private:desk_a", isPrivate: true };
+
+  it("mutes audience Desks from their first visible frame, before renderer IPC", () => {
+    for (const id of ["group:lab", "shared_screen", "shared_screen:talk"]) {
+      assert.ok(privateMuted([win(deskAudience(id), true)]));
+    }
+    assert.equal(deskAudience("private:desk_a"), "private");
+  });
+
+  it("links to the most recent visible letter even beyond six recent Desks", () => {
+    const desks = Array.from({ length: 8 }, (_, i) => ({
+      id: String(i), title: "desk", audienceKind: "group" as const, updatedAt: i, openProposalCount: i < 2 ? 1 : 0,
+    }));
+    const menu = trayEntries(desks, true);
+    assert.deepEqual(menu.recent.map(d => d.id), ["7", "6", "5", "4", "3", "2"]);
+    assert.equal(menu.letterDesk, "1");
+    assert.equal(menu.letters, 2);
+  });
 
   it("suppresses private notifications while any group or shared_screen Desk is on screen", () => {
     assert.equal(shouldNotify(privateNote, [win("private", true), win("group", true)]), false);
@@ -123,6 +154,14 @@ describe("frameless chrome", () => {
 });
 
 describe("desktop argv", () => {
+  it("expands tilde before resolving either a home or workspace against the launch directory", () => {
+    assert.deepEqual(parseDesktopArgs(["--home=~/.study", "~/project"], "/cwd", [], "/users/ada"), {
+      demo: false, homeDir: "/users/ada/.study", workspace: "/users/ada/project",
+    });
+    assert.equal(parseDesktopArgs(["--workspace", "~"], "/cwd", [], "/users/ada").workspace, "/users/ada");
+    assert.equal(parseDesktopArgs(["~other"], "/cwd", [], "/users/ada").workspace, "/cwd/~other");
+  });
+
   it("parses Ithaca flags and one positional folder, ignoring Chromium switches", () => {
     assert.deepEqual(parseDesktopArgs(["--class=ithaca", "--home=/h", "--demo", "--workspace=/w"], "/cwd"), {
       demo: true, homeDir: "/h", workspace: "/w",

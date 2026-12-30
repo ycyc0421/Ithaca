@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
-import { delimiter as pathDelimiter } from "node:path";
+import { homedir } from "node:os";
+import { basename, delimiter as pathDelimiter } from "node:path";
 
 /**
  * GUI-launched daemons (Dock, .desktop launchers, Electron) inherit a minimal
@@ -68,10 +69,14 @@ export function probeLoginShellPath(shell: string, env: NodeJS.ProcessEnv, timeo
       }
     };
     const timer = setTimeout(() => finish(null), timeoutMs);
+    timer.unref();
     try {
-      // `"$PATH"` joins with ':' in POSIX shells and fish ≥ 3 alike.
-      child = spawn(shell, ["-ilc", `printf '%s' "${LOGIN_PATH_START}:$PATH:${LOGIN_PATH_END}"`], {
-        env: { ...env, ITHACA_SKIP_LOGIN_PATH: "1", TERM: "dumb" },
+      const path = basename(shell) === "fish" ? "(string join : $PATH)" : '"$PATH"';
+      const command = `printf '${LOGIN_PATH_START}:%s:${LOGIN_PATH_END}' ${path}`;
+      // Login hooks such as direnv must start outside the launcher's workspace.
+      const cwd = homedir();
+      child = spawn(shell, ["-ilc", command], {
+        cwd, env: { ...env, PWD: cwd, ITHACA_SKIP_LOGIN_PATH: "1", TERM: "dumb" },
         stdio: ["ignore", "pipe", "ignore"],
         detached: process.platform !== "win32",
         windowsHide: true,
@@ -83,8 +88,9 @@ export function probeLoginShellPath(shell: string, env: NodeJS.ProcessEnv, timeo
     child.stdout?.setEncoding("utf8");
     child.stdout?.on("data", (chunk: string) => {
       stdout += chunk;
-      if (stdout.length > 256 * 1024) finish(null);
-      else if (stdout.includes(":" + LOGIN_PATH_END)) finish(parseLoginPath(stdout));
+      if (stdout.length > 256 * 1024) return finish(null);
+      const path = parseLoginPath(stdout);
+      if (path !== null) finish(path);
     });
     child.once("error", () => finish(null));
     child.once("close", () => finish(parseLoginPath(stdout)));

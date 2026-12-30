@@ -46,11 +46,11 @@ export const desktop = {
     return bridge()?.insets ?? { left: 0, right: 0 };
   },
   async pickDirectory(defaultPath?: string | null): Promise<string | null> {
-    return (await bridge()?.pickDirectory(defaultPath ?? undefined)) ?? null;
+    return (await bridge()?.pickDirectory(defaultPath ?? undefined).catch(() => null)) ?? null;
   },
   openDeskWindow(deskId: string, href: string): void {
     const b = bridge();
-    if (b) void b.openDeskWindow(deskId);
+    if (b) void b.openDeskWindow(deskId).catch(() => undefined);
     else window.open(href, "_blank", "noopener");
   },
   getPathForFile(file: File): string | null {

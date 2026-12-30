@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, it } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { healthyDaemon, readDaemonInfo, sessionCookie, Sidecar, sidecarCommand } from "../src/sidecar.ts";
 
@@ -17,6 +18,29 @@ function serveCommand(homeDir: string) {
     args: [entry, "serve", "--home", homeDir, "--demo", "--port", "0"],
     env: { ...process.env, ITHACA_HOME: homeDir, ITHACA_SKIP_LOGIN_PATH: "1" },
   };
+}
+
+// A deliberately unready child that requires escalation when asked to exit.
+function stalledCommand(homeDir: string, winner?: string) {
+  mkdirSync(join(homeDir, "run"), { recursive: true });
+  const script = `
+    const fs = require("node:fs");
+    const [pidFile, record, winner] = process.argv.slice(1);
+    process.on("SIGTERM", () => {});
+    fs.writeFileSync(pidFile, String(process.pid));
+    if (winner) fs.copyFileSync(winner, record);
+    setTimeout(() => process.exit(1), 15000);
+  `;
+  return {
+    command: process.execPath,
+    args: ["-e", script, join(homeDir, "pid"), join(homeDir, "run", "daemon.json"), winner ?? ""],
+    env: { ...process.env, ITHACA_HOME: homeDir },
+  };
+}
+
+function assertChildExited(home: string) {
+  const pid = Number(readFileSync(join(home, "pid"), "utf8"));
+  assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
 }
 
 describe("sidecar helpers", () => {
@@ -66,6 +90,37 @@ describe("sidecar helpers", () => {
 });
 
 describe("sidecar supervision against a real daemon", () => {
+  it("can quit during startup, reap an unready child, and restart after a healthy exit", async () => {
+    const home = join(root, "cancel");
+    let stall = true;
+    const sidecar = new Sidecar(home, () => stall ? stalledCommand(home) : serveCommand(home));
+    let crashes = 0;
+    sidecar.onUnexpectedExit = () => { crashes++; };
+    try {
+      const cancelled = assert.rejects(sidecar.start(), /cancelled/);
+      for (let i = 0; i < 200 && !existsSync(join(home, "pid")); i++) await delay(20);
+      await sidecar.stop(50);
+      await cancelled;
+      assertChildExited(home);
+      assert.equal(crashes, 0);
+
+      stall = false;
+      const daemon = await sidecar.start();
+      process.kill(daemon.pid, "SIGTERM");
+      for (let i = 0; i < 200 && !crashes; i++) await delay(20);
+      assert.equal(crashes, 1);
+      assert.equal(sidecar.owned, false);
+      assert.equal(sidecar.info, null);
+
+      stall = true;
+      await assert.rejects(sidecar.start(700), /did not become healthy/);
+      assertChildExited(home);
+      assert.equal(crashes, 1, "a failed retry must not trigger another reconnect");
+    } finally {
+      await sidecar.stop(50);
+    }
+  });
+
   it("spawns, authenticates silently, resolves Desks, and stops only the daemon it owns", async () => {
     const home = join(root, "owned");
     const workspace = join(root, "project");
@@ -107,6 +162,7 @@ describe("sidecar supervision against a real daemon", () => {
         info = await healthyDaemon(home);
       }
       assert.ok(info, "external daemon came up");
+      await assert.rejects(healthyDaemon(home, join(home, "data", "ithaca.sqlite")), /different database/);
       const sidecar = new Sidecar(home, () => {
         throw new Error("must not spawn when a healthy daemon exists");
       });
@@ -115,6 +171,17 @@ describe("sidecar supervision against a real daemon", () => {
       assert.equal(sidecar.info?.pid, external.pid);
       await sidecar.stop();
       assert.ok(await healthyDaemon(home), "external daemon still running after the app quits");
+
+      const race = join(root, "race");
+      const loser = new Sidecar(race, () => stalledCommand(race, join(home, "run", "daemon.json")));
+      try {
+        assert.equal((await loser.start()).pid, external.pid);
+        assert.equal(loser.owned, false);
+        assertChildExited(race);
+      } finally {
+        await loser.stop(50);
+      }
+      assert.ok(await healthyDaemon(home), "the losing launcher must leave the winner running");
     } finally {
       const exited = new Promise(resolve => external.once("exit", resolve));
       external.kill("SIGTERM");
