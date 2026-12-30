@@ -11,11 +11,12 @@ import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import {
   assistantText, assistantToolCalls, createToolRegistry, createWorkspaceView, openSqliteStore,
-  ScriptedModelDriver, type MemoryCardRecord,
+  type MemoryCardRecord,
 } from "../src/index.ts";
 import { startDaemon, type DaemonOptions } from "../src/server/daemon.ts";
 import { readDiscovery } from "../src/server/discovery.ts";
 import type { DeskSummary } from "../src/server/views.ts";
+import { CompactionFixtureDriver } from "./compaction-fixtures.ts";
 
 const cleanup: Array<() => void | Promise<void>> = [];
 afterEach(async () => {
@@ -34,7 +35,7 @@ type Daemon = Awaited<ReturnType<typeof startDaemon>>;
 type Snapshot = ReturnType<Daemon["service"]["snapshot"]>;
 
 async function fixture(options: DaemonOptions = {}, dirs = sandbox()) {
-  const model = new ScriptedModelDriver(() => assistantText("ack"));
+  const model = new CompactionFixtureDriver(() => assistantText("ack"));
   const settings = { homeDir: dirs.homeDir, uiDistDir: dirs.uiDistDir, port: 0, demo: true, model, ...options };
   const daemon = await startDaemon(settings);
   cleanup.push(() => daemon.close());
@@ -172,11 +173,11 @@ test("a suspended A stays on its own foreground while B chats, with per-repo gra
   assert.equal((await create({ workspaceRoot: dirs.a })).id, a.id);
   assert.notEqual((await create({ workspaceRoot: dirs.a, reuseExistingForWorkspace: false })).id, a.id);
   assert.equal((await snapshot(a.id)).context.softLimitTokens, 25000);
-  assert.equal((await snapshot(b.id)).context.softLimitTokens, 32000);
+  assert.equal((await snapshot(b.id)).context.softLimitTokens, 112_000);
   const identity = service.store.getIdentity("id_self")!;
   assert.doesNotMatch(JSON.stringify(identity.defaultCapabilities), /private.txt/);
   assert.doesNotMatch(identity.systemPrompt, /repo prompt/);
-  assert.equal(identity.budgetLimit.maxTurns, 200);
+  assert.equal(identity.budgetLimit.maxTurns, 300);
   assert.match(JSON.stringify(service.store.getBranch(a.foregroundBranchId!)?.capabilities), /private.txt/);
   assert.doesNotMatch(JSON.stringify(service.store.getBranch(b.foregroundBranchId!)?.capabilities), /private.txt/);
   writeFileSync(join(dirs.a, "a.txt"), "only A");
@@ -304,17 +305,21 @@ test("Study preferences cross private desks, project facts stay local, and publi
   const project = { scope: "project", key: "readme.rules", title: "README 的功能说明",
     quote: "README 不要强调尚未实现的功能", cues: ["README", "功能说明"] };
   async function remember(id: string, candidate: typeof pref) {
+    if (!(await snapshot(id)).timeline.length) await send(id, "Record preferences", id + ":prepare");
     await send(id, candidate.quote, id + candidate.key);
-    model.enqueue(assistantText(JSON.stringify({
-      summary: "Saved instructions", activeConstraints: [], openQuestions: [], memoryCandidates: [candidate],
-      folds: [{ fromTurn: 1, toTurn: 1, summary: "Discussion of preferences" }],
-    })));
+    model.enqueue(input => {
+      const lastTurn = input.projected.compactionManifest!.turns.length;
+      return assistantText(JSON.stringify({
+        summary: "Saved instructions", activeConstraints: [], openQuestions: [], memoryCandidates: [candidate],
+        folds: [{ fromTurn: lastTurn, toTurn: lastTurn, summary: "Discussion of preferences" }],
+      }));
+    });
     const page = await api<{ checkpointEventId: string; epochNo: number }>("/desks/" + id + "/turn-page", {});
     assert.ok(page.checkpointEventId);
   }
   await remember(study, pref);
   const studyState = await snapshot(study);
-  const fold = studyState.timeline[0]!;
+  const fold = studyState.timeline.find(item => item.kind === "fold")!;
   assert.equal(fold.kind, "fold");
   assert.equal(fold.turnCount, 1);
   assert.deepEqual(fold.items.map(item => item.text), [pref.quote, "ack"]);

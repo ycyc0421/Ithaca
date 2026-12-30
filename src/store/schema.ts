@@ -90,7 +90,7 @@ CREATE TABLE IF NOT EXISTS branches (
   active_checkpoint_event_id TEXT, -- references events(id) where kind='checkpoint'
   capabilities_json TEXT NOT NULL CHECK (json_valid(capabilities_json)),
   workspace_mode TEXT NOT NULL DEFAULT 'virtual_overlay'
-    CHECK (workspace_mode IN ('virtual_overlay', 'worktree_copy', 'direct')),
+    CHECK (workspace_mode IN ('virtual_overlay', 'worktree_copy', 'git_worktree', 'direct')),
   workspace_ref TEXT,
   worktree_owner ${WORKTREE_COLUMNS.worktree_owner},
   worktree_manifest_json ${WORKTREE_COLUMNS.worktree_manifest_json},

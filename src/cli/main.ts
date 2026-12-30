@@ -2,7 +2,8 @@
 import { readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { join, resolve } from "node:path";
-import type { ForkMode, IdentityConfig, ModelRef } from "../contracts/types.ts";
+import { BudgetExceededError } from "../contracts/interfaces.ts";
+import type { ForkMode, IdentityConfig, ModelRef, WorkspaceMode } from "../contracts/types.ts";
 import {
   ensureIthacaHome,
   FileCredentialStore,
@@ -10,6 +11,7 @@ import {
   loadIthacaConfig,
   resolveIthacaPaths,
   type LoadedIthacaConfig,
+  type ReasoningEffort,
   type WorkWorkspaceMode,
   type ForegroundWriteMode,
   type ProposalJoinMode,
@@ -31,11 +33,13 @@ interface CliFlags {
   workspace: string;
   dbPath?: string;
   model?: string;
+  reasoningEffort?: ReasoningEffort;
   forkMode?: ForkMode;
   task?: string;
   taskFile?: string;
   resultJson?: string;
   workMode?: WorkWorkspaceMode;
+  foregroundMode?: WorkspaceMode;
   foregroundWrite?: ForegroundWriteMode;
   joinMode?: ProposalJoinMode;
 }
@@ -63,10 +67,16 @@ function parseArgs(argv: string[]): CliFlags {
     else if (arg === "--workspace" && argv[i + 1]) flags.workspace = resolve(argv[++i]!);
     else if (arg === "--db" && argv[i + 1]) flags.dbPath = argv[++i]!;
     else if (arg === "--model" && argv[i + 1]) flags.model = argv[++i]!;
+    else if (arg === "--reasoning-effort") {
+      flags.reasoningEffort = option(arg, argv[++i], ["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
+    }
     else if (arg === "--task") flags.task = option(arg, argv[++i]);
     else if (arg === "--task-file") flags.taskFile = option(arg, argv[++i]);
     else if (arg === "--result-json") flags.resultJson = option(arg, argv[++i]);
-    else if (arg === "--work-mode") flags.workMode = option(arg, argv[++i], ["worktree_copy", "virtual_overlay", "direct"]);
+    else if (arg === "--work-mode") flags.workMode = option(arg, argv[++i], ["worktree_copy", "git_worktree", "virtual_overlay", "direct"]);
+    else if (arg === "--foreground-mode" || arg === "--foreground-workspace-mode") {
+      flags.foregroundMode = option(arg, argv[++i], ["worktree_copy", "git_worktree", "virtual_overlay", "direct"]);
+    }
     else if (arg === "--foreground-write") flags.foregroundWrite = option(arg, argv[++i], ["fork_only", "auto_fold"]);
     else if (arg === "--join-mode") flags.joinMode = option(arg, argv[++i], ["auto_clean", "review"]);
     else if (arg === "--fork-mode" && (argv[i + 1] === "model_assisted" || argv[i + 1] === "harness_driven")) {
@@ -94,10 +104,12 @@ function parseArgs(argv: string[]): CliFlags {
           "  --workspace <dir>         Workspace root directory (default: cwd)",
           "  --db <file>               Override SQLite database path",
           "  --model <provider/id>     Explicit model, e.g. openai/gpt-4o or anthropic/claude-sonnet-4-5",
+          "  --reasoning-effort <lvl>  off | minimal | low | medium | high | xhigh | max",
           "  --task <text>             Run one message and wait for background work",
           "  --task-file <path>        Read one complete UTF-8 task from a file",
           "  --result-json <path>      Write task usage and activity to JSON",
-          "  --work-mode <mode>        worktree_copy | virtual_overlay | direct",
+          "  --work-mode <mode>        worktree_copy | git_worktree | virtual_overlay | direct",
+          "  --foreground-mode <mode>  Foreground workspace mode (independent of --work-mode)",
           "  --foreground-write <mode> fork_only | auto_fold",
           "  --join-mode <mode>        auto_clean | review",
           "  --fork-mode <mode>        model_assisted (default) | harness_driven",
@@ -120,16 +132,46 @@ async function runTask(
 ) {
   const started = Date.now();
   const calls: Extract<HarnessEvent, { type: "model_usage" }>[] = [];
+  const toolTrace: { branchId: string; toolName: string; durationMs: number; isError: boolean }[] = [];
+  const forkTrace: { branchId: string; role: string; goal: string | null }[] = [];
+  const runningTools = new Map<string, { started: number; entry: typeof toolTrace[number] }>();
   const activity = {
+    interruptions: 0,
     forks: 0, splits: 0, compactions: 0, proposalsCreated: 0, receiptsApplied: 0, openProposals: 0,
     branchErrors: [] as { branchId: string; message: string }[],
   };
-  let answer = "";
+  let answer: string | undefined;
   const receipts: string[] = [];
   const unsubscribe = harness.onEvent(event => {
     switch (event.type) {
       case "model_usage": calls.push(event); break;
-      case "branch_forked": activity.forks++; break;
+      case "branch_forked":
+        activity.forks++;
+        forkTrace.push({ branchId: event.branchId, role: event.role, goal: event.goal });
+        break;
+      case "tool_started": {
+        const entry = { branchId: event.branchId, toolName: event.toolName, durationMs: 0, isError: true };
+        toolTrace.push(entry);
+        runningTools.set(event.invocationId, { started: performance.now(), entry });
+        break;
+      }
+      case "tool_completed": {
+        const tool = runningTools.get(event.invocationId);
+        if (tool) {
+          tool.entry.durationMs = Math.round(performance.now() - tool.started);
+          tool.entry.isError = event.isError;
+          runningTools.delete(event.invocationId);
+        }
+        break;
+      }
+      case "turn_interrupted":
+        activity.interruptions++;
+        for (const [id, tool] of runningTools) {
+          if (tool.entry.branchId !== event.branchId) continue;
+          tool.entry.durationMs = Math.round(performance.now() - tool.started);
+          runningTools.delete(id);
+        }
+        break;
       case "foreground_split": activity.splits++; break;
       case "compaction_started": activity.compactions++; break;
       case "proposal_created": activity.proposalsCreated++; break;
@@ -145,11 +187,13 @@ async function runTask(
   });
   let error: string | undefined;
   let completed = false;
+  let budgetExceeded = false;
   try {
     harness.recover();
-    const turn = await harness.submitUserMessage({ surfaceId: state.activeSurfaceId, text });
+    const turn = await harness.submitUserMessage({ surfaceId: state.activeSurfaceId, text, channel: "task" });
     completed = turn.assistantEvent !== null;
   } catch (cause) {
+    budgetExceeded = cause instanceof BudgetExceededError;
     error = cause instanceof Error ? cause.message : String(cause);
   } finally {
     await harness.waitForBackgroundWork();
@@ -160,27 +204,30 @@ async function runTask(
   }).length;
   const usage = {
     inputUncachedTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, totalInputTokens: 0,
-    outputTokens: 0, costUsd: null as number | null, modelCalls: calls.length,
+    outputTokens: 0, reasoningTokens: 0, costUsd: null as number | null, modelCalls: calls.length,
   };
   for (const call of calls) {
     usage.inputUncachedTokens += call.inputTokens;
     usage.cacheReadTokens += call.cacheReadTokens;
     usage.cacheWriteTokens += call.cacheWriteTokens;
     usage.outputTokens += call.outputTokens;
+    usage.reasoningTokens += call.reasoningTokens ?? 0;
     if (call.costUsd != null) usage.costUsd = (usage.costUsd ?? 0) + call.costUsd;
   }
   usage.totalInputTokens = usage.inputUncachedTokens + usage.cacheReadTokens + usage.cacheWriteTokens;
   const firstBranchError = activity.branchErrors[0];
   const effectiveError = error ?? (firstBranchError ? `${firstBranchError.branchId}: ${firstBranchError.message}` : undefined);
-  const ok = effectiveError === undefined && (completed || activity.receiptsApplied > 0);
+  const ok = effectiveError === undefined && completed;
+  const terminalReason = ok ? "completed" : budgetExceeded ? "budget_exceeded"
+    : !effectiveError && activity.interruptions > 0 ? "interrupted" : "error";
   if (answer) console.log(answer);
   for (const receipt of receipts) console.log(receipt);
   for (const failure of activity.branchErrors) console.error(failure.branchId, failure.message);
   if (resultPath) {
     const result = {
-      ok, error: effectiveError, model: model.provider + "/" + model.modelId, workspaceRoot: state.workspaceRoot,
+      ok, terminalReason, error: effectiveError, finalReply: answer ?? null, model: model.provider + "/" + model.modelId, workspaceRoot: state.workspaceRoot,
       workWorkspaceMode: harness.workWorkspaceMode, foregroundWriteMode: state.config.foregroundWriteMode,
-      proposalJoinMode: harness.getProposalJoinMode(), durationMs: Date.now() - started, usage, activity, calls,
+      proposalJoinMode: harness.getProposalJoinMode(), durationMs: Date.now() - started, usage, activity, calls, toolTrace, forkTrace,
     };
     writeFileSync(resultPath, JSON.stringify(result, null, 2) + "\n");
   }
@@ -224,12 +271,14 @@ async function main(): Promise<void> {
   const loadedConfig = loadIthacaConfig({
     paths,
     cliModel: flags.model,
+    cliReasoningEffort: flags.reasoningEffort,
     cliForkMode: flags.forkMode,
+    cliWorkWorkspaceMode: flags.workMode,
+    cliForegroundWorkspaceMode: flags.foregroundMode,
   });
   const task = flags.taskFile ? readFileSync(flags.taskFile, "utf8") : flags.task;
   if (task !== undefined && !task.trim()) throw new Error("Task cannot be empty");
   if (flags.foregroundWrite) loadedConfig.foregroundWriteMode = flags.foregroundWrite;
-  if (flags.workMode) loadedConfig.workWorkspaceMode = flags.workMode;
   if (flags.joinMode) loadedConfig.proposalJoinMode = flags.joinMode;
   const authStore = new FileCredentialStore(paths.authPath);
 
@@ -255,6 +304,7 @@ async function main(): Promise<void> {
 
   const global = loadIthacaConfig({
     paths, globalOnly: true, cliModel: flags.model, cliForkMode: flags.forkMode,
+    cliReasoningEffort: flags.reasoningEffort,
   });
   const fullIdentityConfig: IdentityConfig = {
     ...global.identityConfigBase,
@@ -276,27 +326,32 @@ async function main(): Promise<void> {
       config: fullIdentityConfig,
       defaultCapabilities: global.defaultCapabilities,
       budgetLimit: global.budgetLimit,
+      workspaceMode: loadedConfig.foregroundWorkspaceMode,
       workspaceRoot: paths.workspaceRoot,
     });
     identity = boot.identity;
     activeSurfaceId = boot.privateSurface.id;
   } else {
     // Sync active model, roleModels, compaction, and forkMode from config/flags on restart while keeping history & cards!
-    identity = store.updateIdentityConfig(identity.id, fullIdentityConfig, global.defaultCapabilities, global);
     const existing = store.listSurfaces(identity.id).find(surface =>
       surface.audienceKind === "private" && surface.workspaceRoot === paths.workspaceRoot);
     activeSurfaceId = existing?.id ?? store.createSurface({
       id: "private:desk_" + randomBytes(4).toString("hex"), identityId,
       audienceKind: "private", allowedScopes: ["public", "audience:private"], workspaceRoot: paths.workspaceRoot,
+      workspaceMode: loadedConfig.foregroundWorkspaceMode,
     }).surface.id;
+    identity = store.updateIdentityConfig(identity.id, fullIdentityConfig, global.defaultCapabilities, global,
+      undefined, loadedConfig.foregroundWorkspaceMode, activeSurfaceId);
   }
 
   const policy = createPolicyEngine();
   const projector = createProjector(policy);
-  const tools = createToolRegistry({ foregroundWriteMode: loadedConfig.foregroundWriteMode });
+  const workWorkspaceMode = (flags.demo || fallbackRoot) && !flags.workMode ? "virtual_overlay" : loadedConfig.workWorkspaceMode;
+  const tools = createToolRegistry({ foregroundWriteMode: loadedConfig.foregroundWriteMode, workWorkspaceMode });
   const harness = createHarness({
     identityId: identity.id,
     workspaceRoot: paths.workspaceRoot,
+    homeDir: paths.homeDir,
     store,
     policy,
     projector,
@@ -308,11 +363,12 @@ async function main(): Promise<void> {
     }).defaultCapabilities,
     deskConfig: loadedConfig.loadedProjectConfig ? { ...loadedConfig.identityConfigBase, defaultModel } : undefined,
     runBudgetLimit: loadedConfig.budgetLimit,
-    workWorkspaceMode: (flags.demo || fallbackRoot) && !flags.workMode ? "virtual_overlay" : loadedConfig.workWorkspaceMode,
+    workWorkspaceMode,
     proposalJoinMode: (flags.demo || fallbackRoot) && !flags.joinMode ? "review" : loadedConfig.proposalJoinMode,
     autoProposeBackground: true,
     autoDistillBackground: loadedConfig.autoDistillBackground,
     autoCompactBackground: loadedConfig.autoCompactBackground,
+    autoCompactOnIdle: task === undefined,
   });
 
   const state = {

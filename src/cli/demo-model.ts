@@ -22,12 +22,13 @@ export function createDemoModelDriver(workspaceRoot: string | null): ScriptedMod
     const msgs = input.projected.context.messages;
     // A fork may inherit tool results from earlier turns on the parent.
     const result = msgs.findLast(m => m.role === "toolResult" ||
-      (m.role === "user" && typeof m.content === "string" && m.content.startsWith("<fork_context>")));
+      (m.role === "user" && typeof m.content === "string" && m.content.includes("<fork_context>")));
     const queue = input.branch.overlay["queue.json"];
     const staged = result?.role === "toolResult" && result.toolName === "edit" && !result.isError &&
       (input.branch.workspaceMode === "worktree_copy" || (queue?.stagedArtifactId && queue.stagedSha256 !== queue.baseSha256));
     const unavailable = "The demo needs a readable queue.json with \"concurrency\": 10. No patch was staged.";
-    const last = msgs.at(-1);
+    const last = input.projected.suffixOnly ? msgs.at(-1) : msgs.findLast(m =>
+      !(m.role === "user" && typeof m.content === "string" && /^<(?:active_work|state_update)\b/.test(m.content)));
     const lastText =
       last && typeof last.content === "string"
         ? last.content
@@ -62,6 +63,10 @@ export function createDemoModelDriver(workspaceRoot: string | null): ScriptedMod
       return assistantText(
         JSON.stringify({
           summary: "Continued architectural discussion on Fork vs free rollback; work stayed isolated in background branches.",
+          folds: input.projected.compactionManifest?.turns.flatMap((turn, index) =>
+            turn.fromEventId === input.projected.compactionManifest?.eventIds[0] && index === 0 ? [] : [{
+              fromTurn: index + 1, toTurn: index + 1, summary: "Reviewed earlier discussion and tool observations.",
+            }]),
           userIntentVerbatim: ["If rollback is free, why fork?"],
           activeConstraints: ["Keep foreground clean", "Do not modify defaults without explicit review"],
           keyDecisions: ["Isolate background edits in virtual_overlay until explicit /review join"],
@@ -98,33 +103,21 @@ export function createDemoModelDriver(workspaceRoot: string | null): ScriptedMod
     }
 
     // 4. Foreground Main branch behavior
-    // Ignore trailing ephemeral active_work notice when inspecting the latest turn event.
-    let effectiveLast = last;
-    for (let i = msgs.length - 1; i >= 0; i--) {
-      const m = msgs[i];
-      if (!m) continue;
-      if (m.role === "user" && typeof m.content === "string" && m.content.includes("<active_work>")) {
-        continue;
-      }
-      effectiveLast = m;
-      break;
-    }
-
-    if (effectiveLast?.role === "toolResult") {
-      const resultText = effectiveLast.content.map((c) => (c.type === "text" ? c.text : "")).join("");
-      if (effectiveLast.toolName === "fork") {
+    if (last?.role === "toolResult") {
+      const resultText = last.content.map((c) => (c.type === "text" ? c.text : "")).join("");
+      if (last.toolName === "fork") {
         return assistantText(
           `Started background work (${resultText}). Foreground is free—we can keep talking, or run \`/jobs\` & \`/review\` once it finishes.`,
         );
       }
-      return assistantText(`Tool \`${effectiveLast.toolName}\` result:\n\n\`\`\`\n${resultText}\n\`\`\``);
+      return assistantText(`Tool \`${last.toolName}\` result:\n\n\`\`\`\n${resultText}\n\`\`\``);
     }
 
     const userText =
-      effectiveLast && typeof effectiveLast.content === "string"
-        ? effectiveLast.content
-        : effectiveLast
-          ? JSON.stringify(effectiveLast.content)
+      last && typeof last.content === "string"
+        ? last.content
+        : last
+          ? JSON.stringify(last.content)
           : "";
     const lower = userText.toLowerCase();
 
@@ -132,7 +125,7 @@ export function createDemoModelDriver(workspaceRoot: string | null): ScriptedMod
       const tools = input.projected.context.tools?.map((t) => t.name) ?? [];
       if (tools.includes("fork")) {
         return assistantToolCalls([
-          { name: "fork", arguments: { goal: "Inspect queue.json and benchmark 4-way concurrency" } },
+          { name: "fork", arguments: { goal: "Inspect queue.json and benchmark 4-way concurrency", mode: "background" } },
         ]);
       }
       return assistantToolCalls([{ name: "read", arguments: { path: "queue.json" } }]);

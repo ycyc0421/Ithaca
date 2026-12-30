@@ -2,6 +2,7 @@ import { mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSyn
 import { isAbsolute, join, resolve } from "node:path";
 import { DatabaseSync, type SQLOutputValue, type StatementSync } from "node:sqlite";
 import { threadId } from "node:worker_threads";
+import { DEFAULT_SYSTEM_PROMPT, LEGACY_DEFAULT_SYSTEM_PROMPTS } from "../config/config.ts";
 import { forbiddenMemoryDomain, sharesAutoFactTopic } from "../policy/auto-memory.ts";
 import {
   branchSecrecy, canonicalAudienceId, eventForSurface, isPrivateAudience, revocationForSurface,
@@ -40,6 +41,7 @@ import type {
   BranchProjectionInput,
   BranchRecord,
   BranchRunStatus,
+  BudgetLimits,
   BudgetUsage,
   Capability,
   CarryEventPayload,
@@ -61,6 +63,7 @@ import type {
   ScopeTag,
   SurfaceRecord,
   ToolInvocationRecord,
+  WorkspaceMode,
   WorkspaceOverlayMap,
   WorktreeManifest,
 } from "../contracts/types.ts";
@@ -204,6 +207,7 @@ function eventText(payload: EventPayload): string {
       .join("\n");
     return text || JSON.stringify(payload.message.content);
   }
+  if ("detail" in payload) return payload.detail;
   if ("note" in payload) return payload.note;
   if ("summary" in payload) return payload.summary;
   if ("goal" in payload) return payload.goal;
@@ -226,6 +230,7 @@ export class SqliteIthacaStore implements IthacaStore {
     this.blobDir = opts.blobDir;
     try {
       this.db.exec(buildInitPragmas(opts.durability));
+      this.db.exec("PRAGMA foreign_keys = OFF; PRAGMA legacy_alter_table = ON;");
       this.withImmediateTx(() => {
         if (this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_meta'").get()) {
           const version = this.db.prepare("SELECT value FROM schema_meta WHERE key = 'version'").get();
@@ -245,9 +250,14 @@ export class SqliteIthacaStore implements IthacaStore {
             }
           }
         }
+        this.migrateBranchWorkspaceModes();
         this.db.exec(SCHEMA_DDL);
         this.run("INSERT OR IGNORE INTO schema_meta(key, value) VALUES ('version', ?)", String(SCHEMA_VERSION));
+        if (this.db.prepare("PRAGMA foreign_key_check").all().length) {
+          throw new IthacaError("SCHEMA_MIGRATION", "Foreign key violations in migrated database");
+        }
       });
+      this.db.exec("PRAGMA legacy_alter_table = OFF; PRAGMA foreign_keys = ON;");
       // Keep large manifests out of normal branch reads, projections and inspection.
       this.branchColumns = this.db.prepare("PRAGMA table_info(branches)").all()
         .map(column => String(column.name))
@@ -263,6 +273,25 @@ export class SqliteIthacaStore implements IthacaStore {
   close() {
     this.db.close();
     localOwners.delete(this.owner);
+  }
+
+  private migrateBranchWorkspaceModes() {
+    const row = this.db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'branches'").get();
+    if (!row || typeof row.sql !== "string" || row.sql.includes("'git_worktree'")) return;
+    const ddl = row.sql.replace(
+      /CHECK\s*\(\s*workspace_mode\s+IN\s*\([^)]*\)\s*\)/i,
+      "CHECK (workspace_mode IN ('virtual_overlay', 'worktree_copy', 'git_worktree', 'direct'))",
+    );
+    if (ddl === row.sql) {
+      throw new IthacaError("SCHEMA_MIGRATION", "Unrecognized branches workspace constraint");
+    }
+    const indexes = this.db.prepare("SELECT sql FROM sqlite_master WHERE tbl_name = 'branches' AND type IN ('index', 'trigger') AND sql IS NOT NULL").all();
+    const columns = this.db.prepare("PRAGMA table_info(branches)").all()
+      .map(column => '"' + String(column.name).replaceAll('"', '""') + '"').join(", ");
+    this.db.exec(ddl.replace(/^CREATE TABLE\s+(?:IF NOT EXISTS\s+)?["\x60\[]?branches["\x60\]]?/i, "CREATE TABLE branches_v24"));
+    this.db.exec("INSERT INTO branches_v24 (" + columns + ") SELECT " + columns + " FROM branches");
+    this.db.exec("DROP TABLE branches; ALTER TABLE branches_v24 RENAME TO branches;");
+    for (const index of indexes) this.db.exec(String(index.sql));
   }
 
   private backfillWorkspaceRoots() {
@@ -424,6 +453,7 @@ export class SqliteIthacaStore implements IthacaStore {
         audienceKind: "private",
         allowedScopes: ["public", "audience:private"],
         workspaceRoot: input.workspaceRoot,
+        workspaceMode: input.workspaceMode,
       });
       return { identity: this.require("identities", id), privateSurface: surface, mainBranch: foregroundBranch };
     });
@@ -431,11 +461,19 @@ export class SqliteIthacaStore implements IthacaStore {
 
   updateIdentityConfig(
     id: string, config: IdentityConfig, capabilities?: Capability[],
-    global?: Pick<BootstrapIdentityInput, "name" | "systemPrompt" | "budgetLimit">,
+    global?: Pick<BootstrapIdentityInput, "name" | "systemPrompt" | "budgetLimit"> | string,
+    budgetLimit?: BudgetLimits, mainWorkspaceMode?: WorkspaceMode,
+    mainSurfaceId?: string,
   ) {
     return this.withImmediateTx(() => {
       const previous = this.require("identities", id);
-      const defaults = global ?? previous;
+      const defaults = typeof global === "string" ? {
+        name: previous.name,
+        systemPrompt: global === DEFAULT_SYSTEM_PROMPT &&
+          (LEGACY_DEFAULT_SYSTEM_PROMPTS as readonly string[]).includes(previous.systemPrompt)
+          ? DEFAULT_SYSTEM_PROMPT : previous.systemPrompt,
+        budgetLimit: budgetLimit ?? previous.budgetLimit,
+      } : global ?? previous;
       const limits = JSON.stringify(defaults.budgetLimit);
       this.run(
         `UPDATE identities SET config_json = ?, name = ?, system_prompt = ?, budget_limit_json = ?,
@@ -455,6 +493,10 @@ export class SqliteIthacaStore implements IthacaStore {
             SELECT foreground_branch_id FROM surfaces WHERE identity_id = ? AND audience_kind = 'private'
           ) AND capabilities_json = ? AND capabilities_json <> ?`,
           json, Date.now(), id, id, JSON.stringify(previous.defaultCapabilities), json);
+      }
+      if (mainWorkspaceMode) {
+        this.run("UPDATE branches SET workspace_mode = ?, updated_at = ? WHERE identity_id = ? AND role = 'main' AND (? IS NULL OR surface_id = ?)",
+          mainWorkspaceMode, Date.now(), id, mainSurfaceId, mainSurfaceId);
       }
       return this.require("identities", id);
     });
@@ -1094,22 +1136,29 @@ export class SqliteIthacaStore implements IthacaStore {
     return this.withImmediateTx(() => {
       const { identityId, surfaceId } = input;
       const anchor = assertOwner(identityId, this.require("anchors", input.anchorId));
-      if (anchor.surfaceId !== surfaceId) {
+      if (anchor.surfaceId !== surfaceId && (!input.declassifiedStart || input.capabilities.length > 0)) {
         throw new RequestConflictError(`Anchor ${anchor.id} belongs to surface ${anchor.surfaceId}`);
       }
       const surface = assertOwner(identityId, this.require("surfaces", surfaceId));
       const parent = this.branchFor(identityId, anchor.branchId);
+      let overlay: WorkspaceOverlayMap = {};
+      if (!input.declassifiedStart) {
+        overlay = input.worldSource === "parent_live" ? parent.overlay : this.inheritedOverlay(anchor);
+      }
       const child = this.insertBranch({
         ...input,
         parentBranchId: parent.id,
         originAnchorId: anchor.id,
         depth: parent.depth + 1,
-        workspaceRef: input.workspaceRef === undefined ? parent.workspaceRef : input.workspaceRef,
-        overlay: input.declassifiedStart ? {} : this.inheritedOverlay(anchor),
-        headEventId: input.declassifiedStart ? null : anchor.eventId,
-        activeCheckpointEventId: input.declassifiedStart ? null : anchor.checkpointEventId,
+        workspaceRef: input.workspaceRef === undefined && !input.declassifiedStart ? parent.workspaceRef : input.workspaceRef,
+        overlay,
+        taint: input.declassifiedStart ? input.taint : union(parent.taint, input.taint),
+        secrecyCeiling: input.declassifiedStart ? input.secrecyCeiling
+          : input.secrecyCeiling.filter(tag => parent.secrecyCeiling.includes(tag)),
+        headEventId: input.declassifiedStart || input.contextMode === "fresh" ? null : anchor.eventId,
+        activeCheckpointEventId: input.declassifiedStart || input.contextMode === "fresh" ? null : anchor.checkpointEventId,
       });
-      if (input.workspaceMode === "worktree_copy" && input.workspaceRef) {
+      if ((input.workspaceMode === "worktree_copy" || input.workspaceMode === "git_worktree") && input.workspaceRef) {
         this.run("UPDATE branches SET worktree_owner = ? WHERE id = ?", this.owner, child.id);
       }
       if (input.forkContext) {
@@ -1119,7 +1168,7 @@ export class SqliteIthacaStore implements IthacaStore {
           branchId: child.id,
           kind: "fork_context",
           payload: input.forkContext,
-          secrecy: input.taint,
+          secrecy: child.taint,
           audience: surface.allowedScopes,
           evidenceKind: "execution_receipt",
         });
@@ -1244,11 +1293,11 @@ export class SqliteIthacaStore implements IthacaStore {
       }
       let newUserEvent: EventRecord | null = null;
       if (input.newUserMessage) {
-        const { text, actorId, idempotencyKey, workspaceKey } = input.newUserMessage;
+        const { text, channel, actorId, idempotencyKey, workspaceKey } = input.newUserMessage;
         newUserEvent = this.append({
           ...target,
           kind: "user",
-          payload: { text, actorId, workspaceKey },
+          payload: { text, channel, actorId, workspaceKey },
           idempotencyKey,
           secrecy: allowedScopes,
           evidenceKind: "user_statement",
@@ -1487,7 +1536,9 @@ export class SqliteIthacaStore implements IthacaStore {
         ...target,
         kind: "status",
         evidenceKind: "execution_receipt",
-        payload: {
+        payload: typeof payload.detail === "string" ? {
+          status: String(payload.status ?? "fault_result"), detail: payload.detail,
+        } : {
           branchId: branch.id,
           goal: branch.goal,
           status: String(payload.status ?? "fault_result"),
@@ -1528,7 +1579,7 @@ export class SqliteIthacaStore implements IthacaStore {
       const byteLength = Buffer.byteLength(content);
       const sha256 = sha256Hex(content);
       let blobPath: string | null = null;
-      if (typeof content !== "string" || content.includes("\0") || byteLength > (config.artifactInlineMaxBytes ?? 32768)) {
+      if (typeof content !== "string" || content.includes("\0") || byteLength > (config.artifactInlineMaxBytes ?? 65_536)) {
         const dir = resolve(this.blobDir ?? config.blobDir);
         mkdirSync(dir, { recursive: true });
         blobPath = join(dir, `${sha256}.blob`);
@@ -1895,8 +1946,7 @@ export class SqliteIthacaStore implements IthacaStore {
     // This also runs on recovery, in the same transaction as the receipt.
     const workspaceKey = intent.targetWorkspaceRoot;
     const source = this.branchFor(identityId, proposal.branchId);
-    if (source.role === "work" && workspaceKey &&
-        (summaries.length || appliedPatchPaths.length)) {
+    if (source.role === "work" && workspaceKey && appliedPatchPaths.length > 0) {
       const body = [...summaries, ...appliedPatchPaths].join(" · ").replace(/\s+/g, " ").trim();
       if (body && !forbiddenMemoryDomain(body) && !/用户偏好|user prefers|user preference/i.test(body)) {
         this.upsertFact({
@@ -2097,10 +2147,10 @@ export class SqliteIthacaStore implements IthacaStore {
     });
   }
 
-  reserveBudget(branchId: string, estimatedTokens: number) {
+  reserveBudget(branchId: string, estimatedTokens: number, housekeeping = false) {
     this.withImmediateTx(() => {
       this.validateUsage(estimatedTokens);
-      this.adjustBudget(this.require("branches", branchId), estimatedTokens);
+      this.adjustBudget(this.require("branches", branchId), estimatedTokens, undefined, housekeeping);
     });
   }
 
@@ -2118,7 +2168,7 @@ export class SqliteIthacaStore implements IthacaStore {
     if (!Number.isSafeInteger(amount) || amount < 0) throw new BudgetExceededError("Invalid budget amount");
   }
 
-  private adjustBudget(branch: BranchRecord, delta: number, actual?: BudgetUsage) {
+  private adjustBudget(branch: BranchRecord, delta: number, actual?: BudgetUsage, housekeeping = false) {
     const chain: (BranchRecord | IdentityRecord)[] = [branch];
     let parentId = branch.parentBranchId;
     while (parentId) {
@@ -2133,7 +2183,7 @@ export class SqliteIthacaStore implements IthacaStore {
       if (
         !actual &&
         (used.inputTokens + used.outputTokens + reserved + delta > limit.maxTokens ||
-          used.turns >= limit.maxTurns ||
+          (!housekeeping && used.turns >= limit.maxTurns) ||
           (limit.deadlineAt != null && limit.deadlineAt <= now))
       ) {
         throw new BudgetExceededError(`Budget exceeded for ${row.id}`);

@@ -59,7 +59,7 @@ export class ScriptedModelDriver implements ModelDriver {
     const capturedPayload = structuredClone({ ...projected.context, toolChoice: projected.toolChoice });
     input.onPayload?.(capturedPayload);
     const step = this.queues.get(`branch:${branch.id}`)?.shift()
-      ?? this.queues.get(`role:${branch.role}`)?.shift()
+      ?? this.queues.get(`role:${input.role ?? branch.role}`)?.shift()
       ?? this.queues.get("default")?.shift()
       ?? this.matcher;
     if (!step) throw new Error(`No scripted response for ${branch.role} branch ${branch.id}`);

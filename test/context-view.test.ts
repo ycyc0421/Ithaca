@@ -92,10 +92,10 @@ test("surgical folds retain T17 dissent, T18 hypothetical and an entire parallel
   append("debug trace B");
   append("T18: Imagine I moved to Oslo. That’s a hypothetical, not my address.");
   const before = project().context.messages;
-  const checkpoint = await compact([fold(2, 2, "Fixed </context_fold> & tested"), fold(4, 4)]);
+  const checkpoint = await compact([fold(3, 3, "Fixed </context_fold> & tested"), fold(5, 5)]);
   assert.deepEqual(model.capturedCalls.at(-1)!.projected.context.messages.slice(0, -1), before);
-  assert.deepEqual(suffix().match(/\[T\d+\]/g), ["[T1]", "[T2]", "[T3]", "[T4]", "[T5]"]);
-  assert.match(suffix(), /\[T3\] user \d+ tokens "Inspect both files/);
+  assert.deepEqual(suffix().match(/^\[T\d+\]/gm), ["[T1]", "[T2]", "[T3]", "[T4]", "[T5]", "[T6]"]);
+  assert.match(suffix(), /\[T4\] user \d+ tokens "Inspect both files/);
   assert.deepEqual(payload(checkpoint).view?.folds[0], {
     fromEventId: noise.user.id, toEventId: noise.answer.id, summary: "Fixed </context_fold> & tested",
   });
@@ -108,6 +108,27 @@ test("surgical folds retain T17 dissent, T18 hypothetical and an entire parallel
   assert.doesNotMatch(JSON.stringify(after), /debug trace|Overall progress/);
 });
 
+test("normal compaction requires folds and protects the original task by event ID across major epochs", async () => {
+  const { append, compact, project, store, identity, branchId, surfaceId, model } = setup();
+  store.appendEvent({
+    identityId: identity.id, branchId, surfaceId, kind: "status", payload: { status: "ready", detail: "Ready" },
+    secrecy: [], audience: ["public"], evidenceKind: "execution_receipt",
+  });
+  const initial = append("Original user task. ".repeat(1000));
+  append("Completed tool observations");
+  store.updateIdentityConfig(identity.id, { ...identity.config, reasoningEffort: "high" });
+  await assert.rejects(compact(), /folds are required/);
+  await assert.rejects(compact([fold(1, 3)]), /original initial user task/);
+  assert.equal(store.getBranch(branchId)!.activeCheckpointEventId, null);
+  const checkpoint = await compact([fold(3, 4)]);
+  assert.equal(model.capturedCalls.at(-1)!.reasoningEffort, "high");
+  assert.equal(payload(checkpoint).view?.folds[0]?.fromEventId, initial.answer.id);
+  assert.ok(project().context.messages.some(message => message.content === (initial.user.payload as { text: string }).text));
+  append("Additional observations");
+  await assert.rejects(compact([fold(2, 5)], true), /original initial user task/);
+  assert.equal(store.getBranch(branchId)!.activeCheckpointEventId, checkpoint.id);
+});
+
 test("20 minor epochs append only delta IDs and preserve every earlier message byte", async () => {
   const { append, compact, project, suffix } = setup();
   let previous: string | null = null;
@@ -115,22 +136,23 @@ test("20 minor epochs append only delta IDs and preserve every earlier message b
     const frozen = project().context.messages;
     append("trace " + epoch);
     append("keep " + epoch);
-    const checkpoint = await compact([fold(1, 1, "Progress " + epoch)]);
+    const checkpoint = await compact([fold(epoch === 1 ? 2 : 1, epoch === 1 ? 2 : 1, "Progress " + epoch)]);
     const data = payload(checkpoint);
     assert.equal(data.view?.baseCheckpointEventId, previous);
     assert.equal(data.view?.folds.length, 1);
     assert.equal(data.derivedFromEventIds.length, 4);
-    assert.deepEqual(suffix().match(/\[T\d+\]/g), ["[T1]", "[T2]"]);
+    assert.deepEqual(suffix().match(/^\[T\d+\]/gm), epoch === 1 ? ["[T1]", "[T2]", "[T3]"] : ["[T1]", "[T2]"]);
     const messages = project().context.messages;
     assert.equal(JSON.stringify(messages.slice(0, frozen.length)), JSON.stringify(frozen));
-    assert.equal(messages.length, epoch * 3);
+    assert.equal(messages.length, epoch * 3 + 1);
     previous = checkpoint.id;
   }
   append("last");
-  const major = await compact([fold(1, 41, "Consolidated")], true);
+  const major = await compact([fold(2, 42, "Consolidated")], true);
   assert.equal(payload(major).view?.baseCheckpointEventId, null);
-  assert.match(suffix(), /\[T41\]/);
-  assert.equal(project().context.messages.length, 1);
+  assert.match(suffix(), /\[T42\]/);
+  assert.equal(project().context.messages.length, 2);
+  assert.equal(project().context.messages[0]?.content, "trace 1");
 });
 
 test("an inaccessible parallel result excludes the whole tool group from the compact manifest", async () => {
@@ -155,7 +177,7 @@ test("an inaccessible parallel result excludes the whole tool group from the com
 test("passive recall stays on the latest live user and preserves the frozen keep and compact prefix", async () => {
   const { append, compact, project, store, identity, surfaceId, model } = setup();
   append("Run regression tests");
-  await compact([]);
+  await compact([fold(2, 2)]);
   const frozen = project().context.messages;
   const card = store.upsertAutoFactCard({
     identityId: identity.id, canonicalKey: "regression", audienceId: surfaceId, scope: "project",
@@ -176,25 +198,25 @@ test("passive recall stays on the latest live user and preserves the frozen keep
 test("soft-limit hysteresis waits for delta growth, refolds a >40% frozen view and honors hard limits", async () => {
   const { append, compact, project, branchId, limits, harness, model, suffix, store } = setup();
   append("initial");
-  const first = await compact([fold(1, 1)]);
+  const first = await compact([fold(2, 2)]);
   append("one small turn");
   const small = project();
   assert.ok(small.frozenTokens! < small.tokenEstimate * 0.4);
   limits(small.tokenEstimate);
   assert.equal(harness.maybeScheduleBackgroundCompaction(branchId), null);
   append("more detail ".repeat(120));
-  model.enqueue(response([]));
+  model.enqueue(response([fold(2, 2, "Saved details ".repeat(90))]));
   await harness.maybeScheduleBackgroundCompaction(branchId);
   const active = () => store.getEvent(store.getBranch(branchId)!.activeCheckpointEventId!)!;
   assert.equal(payload(active()).view?.baseCheckpointEventId, first.id);
   append("another small turn");
   assert.ok(project().frozenTokens! > small.tokenEstimate * 0.4);
-  model.enqueue(response([fold(1, 4, "Consolidated")]));
+  model.enqueue(response([fold(2, 5, "Consolidated")]));
   await harness.maybeScheduleBackgroundCompaction(branchId);
   assert.equal(payload(active()).view?.baseCheckpointEventId, null);
-  assert.match(suffix(), /\[T1\].*initial[\s\S]*\[T4\].*another small turn/);
-  assert.equal(project().context.messages.length, 1);
-  append("small again");
+  assert.match(suffix(), /\[T1\].*initial[\s\S]*\[T5\].*another small turn/);
+  assert.equal(project().context.messages.length, 2);
+  append("small again ".repeat(30));
   limits(small.tokenEstimate - 20, 1);
   model.enqueue(response([fold(1, 1)]));
   await harness.maybeScheduleBackgroundCompaction(branchId);
@@ -204,7 +226,7 @@ test("soft-limit hysteresis waits for delta growth, refolds a >40% frozen view a
 test("scope revocation rolls back a major and tainted minor to the last clean inherited epoch", async () => {
   const { append, compact, project, branchId, harness, store, identity, surfaceId } = setup();
   append("public first");
-  await compact([fold(1, 1, "clean first")]);
+  await compact([fold(2, 2, "clean first")]);
   append("public second");
   await compact([fold(1, 1, "clean second")]);
   const clean = project().context.messages;
@@ -212,7 +234,7 @@ test("scope revocation rolls back a major and tainted minor to the last clean in
   const third = await compact([fold(1, 1, "SECRET minor")]);
   assert.deepEqual(payload(third).taintCeiling, ["public", "audience:private"]);
   append("public after");
-  const major = await compact([fold(1, 4, "SECRET major")], true);
+  const major = await compact([fold(2, 5, "SECRET major")], true);
   assert.equal(payload(major).view?.baseCheckpointEventId, null);
   assert.match(JSON.stringify(project().context), /SECRET major/);
   const anchor = harness.anchor(branchId);
@@ -222,16 +244,16 @@ test("scope revocation rolls back a major and tainted minor to the last clean in
   for (const id of [branchId, fork.id, newForegroundBranch.id]) {
     const projected = harness.project(id);
     assert.equal(projected.checkpointBypassedForTaint, true);
-    assert.deepEqual(projected.context.messages.slice(0, 2), clean);
+    assert.deepEqual(projected.context.messages.slice(0, clean.length), clean);
     assert.match(JSON.stringify(projected.context), /public after/);
-    assert.doesNotMatch(JSON.stringify(projected.context), /SECRET|public first|public second/);
+    assert.doesNotMatch(JSON.stringify(projected.context), /SECRET|public second/);
   }
 });
 
 test("card eligibility is rechecked on each author, including an unavailable minor base", async () => {
   const { append, compact, project, branchId, projector, store, identity, surfaceId } = setup();
   append("old");
-  await compact([fold(1, 1, "safe fold")]);
+  await compact([fold(2, 2, "safe fold")]);
   const card = store.createMemoryCard({
     identityId: identity.id, scope: "project", audienceId: surfaceId, title: "PRIVATE", body: "PRIVATE body",
     pinned: true, status: "active", evidenceKind: "user_confirmation", evidenceRefs: [], secrecy: [],
@@ -256,9 +278,17 @@ test("card eligibility is rechecked on each author, including an unavailable min
   assert.equal(project().checkpointBypassedForTaint, true);
   assert.doesNotMatch(JSON.stringify(project().context), /PRIVATE/);
   append("recovery");
-  const recovered = await compact([fold(1, 4, "safe recovery")]);
+  const recovered = await compact([fold(2, 5, "safe recovery")]);
   assert.equal(payload(recovered).view?.baseCheckpointEventId, null);
   assert.equal(project().checkpointBypassedForTaint, false);
+});
+
+test("oversized projections reject folds that grow the context", async () => {
+  const { append, compact, project, limits, branchId, store } = setup();
+  append("one tiny request");
+  limits(project().tokenEstimate);
+  await assert.rejects(compact([fold(2, 2, "long summary ".repeat(100))]), /did not reduce context/);
+  assert.equal(store.getBranch(branchId)!.activeCheckpointEventId, null);
 });
 
 test("numeric folds reject invalid ranges and hidden IDs atomically, including mixed tool responses", async () => {
@@ -267,30 +297,39 @@ test("numeric folds reject invalid ranges and hidden IDs atomically, including m
   const hidden = append("HIDDEN", ["other"]);
   append("visible again");
   for (const folds of [
-    null, {}, [null], [fold(0, 1)], [fold(2, 1)], [fold(1, 1.5)], [fold(1, 3)], [fold(1, 2), fold(2, 2)],
+    null, {}, [], [null], [fold(0, 1)], [fold(2, 1)], [fold(1, 1.5)], [fold(1, 3)], [fold(1, 2), fold(2, 2)],
     [fold(2, 2), fold(1, 1)], [fold(1, 1, " ")], [fold(1, 1, "placeholder")],
     [{ ...fold(1, 1), fromEventId: hidden.user.id }], [{ ...fold(1, 1), fromTurn: "1" }],
   ]) {
     await assert.rejects(compact(folds), /Invalid compaction checkpoint/);
     assert.doesNotMatch(JSON.stringify(model.capturedCalls.at(-1)!.projected.context), /HIDDEN/);
     assert.ok(!suffix().includes(hidden.user.id));
-    assert.deepEqual(suffix().match(/\[T\d+\]/g), ["[T1]", "[T2]"]);
+    assert.deepEqual(suffix().match(/^\[T\d+\]/gm), ["[T1]", "[T2]", "[T3]"]);
   }
   const mixed = assistantToolCalls([{ name: "read", arguments: { path: "a" } }]);
   mixed.content.unshift(...response([]).content);
   model.enqueue(mixed);
   await assert.rejects(harness.compact(branchId, { keepRecentEvents: 0 }), /unexpected tool call/i);
   assert.equal(store.getBranch(branchId)!.activeCheckpointEventId, null);
-  const valid = await compact([fold(2, 2)]);
+  const valid = await compact([fold(3, 3)]);
   assert.ok(!payload(valid).derivedFromEventIds.includes(hidden.user.id));
   assert.equal(project().checkpointBypassedForTaint, false);
   assert.doesNotMatch(JSON.stringify(project().context), /HIDDEN|visible again/);
 });
 
-test("a minor can extend an unchanged legacy checkpoint and a later omitted folds field resets to legacy", async () => {
-  const { append, compact, project } = setup();
+test("a minor can extend an unchanged legacy checkpoint and a later omitted folds field is rejected", async () => {
+  const { append, compact, project, store, identity, branchId } = setup();
   append("original");
-  const legacy = await compact();
+  const branch = store.getBranch(branchId)!;
+  const legacy = store.commitCheckpoint({
+    branchId, expectedPolicyVersion: identity.policyVersion, secrecy: [], audience: branch.secrecyCeiling,
+    payload: {
+      epochNo: 1, inputHeadEventId: branch.headEventId!, coveredThroughEventId: branch.headEventId!,
+      summary: "Legacy checkpoint", rescuedConstraints: [], openQuestions: [],
+      derivedFromEventIds: store.getAncestry(branch.headEventId!).map(event => event.id),
+      derivedFromCardIds: [], taintCeiling: [], policyVersion: identity.policyVersion,
+    },
+  }).checkpointEvent;
   const before = project().context.messages;
   assert.match(String(before[0]?.content), /<compaction_checkpoint>/);
   append("delta");
@@ -298,8 +337,9 @@ test("a minor can extend an unchanged legacy checkpoint and a later omitted fold
   assert.equal(payload(minor).view?.baseCheckpointEventId, legacy.id);
   assert.deepEqual(project().context.messages[0], before[0]);
   append("final");
-  await compact();
-  assert.deepEqual(project().context.messages.map(message => String(message.content).includes("<compaction_checkpoint>")), [true]);
+  const prior = store.getBranch(branchId)!.activeCheckpointEventId;
+  await assert.rejects(compact(), /folds are required/);
+  assert.equal(store.getBranch(branchId)!.activeCheckpointEventId, prior);
 });
 
 test("review regressions: path:/cap: revocations immediately invalidate prior ContextView folds (P0) while preserving post-revocation epochs", async () => {
@@ -310,7 +350,7 @@ test("review regressions: path:/cap: revocations immediately invalidate prior Co
     assistantText("Loaded secret.env configuration."),
   );
   await harness.submitUserMessage({ surfaceId, text: "Check secret.env" });
-  await compact([fold(1, 1, "PROD_API_KEY=SUPER_SECRET_999 summarized")]);
+  await compact([fold(2, 2, "PROD_API_KEY=SUPER_SECRET_999 summarized")]);
   assert.match(JSON.stringify(project().context), /SUPER_SECRET_999 summarized/);
 
   store.revokeScopes(identity.id, ["path:**/*.env"]);
@@ -320,7 +360,7 @@ test("review regressions: path:/cap: revocations immediately invalidate prior Co
 
   // A new clean ContextView authored AFTER path:**/*.env revocation survives a later unrelated IFC scope revocation.
   append("clean post-revocation turn");
-  const cleanPostRevoke = await compact([fold(3, 3, "Clean post-revocation fold")]);
+  const cleanPostRevoke = await compact([fold(4, 4, "Clean post-revocation fold")]);
   assert.equal(payload(cleanPostRevoke).view?.baseCheckpointEventId, null);
   assert.equal(project().checkpointBypassedForTaint, false);
   store.revokeScopes(identity.id, ["project:unrelated"]);
@@ -368,7 +408,7 @@ test("review regressions: retracted high-secrecy card taint propagates to checkp
   store.retractMemoryCard(identity.id, secretCard.id);
   appendOnSecret("next public turn", ["public"]);
 
-  model.enqueue(response([fold(1, 2, "Summary after retraction prompt saw CLASSIFIED_TOKEN_777")]));
+  model.enqueue(response([fold(2, 3, "Summary after retraction prompt saw CLASSIFIED_TOKEN_777")]));
   const ckpt = await harness.compact(secretBranch.id, { keepRecentEvents: 0 });
   assert.ok(payload(ckpt).taintCeiling.includes("private:secretX"));
 
@@ -386,8 +426,8 @@ test("review regressions: non-zero keepRecentTokens avoids Major stall/hard-limi
   const model = new ScriptedModelDriver((call) => {
     if (call.projected.compactionManifest) {
       compactCalls++;
-      // Return folds: [] so all turns remain verbatim (>40% of softLimitTokens).
-      return response([]);
+      // Fold a single noisy turn while leaving a substantial frozen prefix.
+      return response([fold(2, 2)]);
     }
     return assistantText("Short reply.");
   });

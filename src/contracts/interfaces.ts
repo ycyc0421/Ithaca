@@ -2,6 +2,7 @@ import type {
   Api,
   AssistantMessage,
   Context,
+  ImageContent,
   JsonObject,
   Model,
   Tool,
@@ -10,7 +11,6 @@ import type {
   Usage,
 } from "@earendil-works/pi-ai";
 import type {
-  ReasoningEffort,
   AvailableModelInfo,
   AnchorRecord,
   AnchorRecoverability,
@@ -30,6 +30,7 @@ import type {
   EvidenceKind,
   EvidenceRequirement,
   ForkContextPayload,
+  ForkContextMode,
   IdentityConfig,
   IdentityRecord,
   InboxDeliveryKind,
@@ -43,8 +44,10 @@ import type {
   ProposalItem,
   ProposalPatchDraft,
   ProposalRecord,
+  ReasoningEffort,
   ReceiptRecord,
   ScopeTag,
+  ShellSessionAuthSnapshot,
   SurfaceAudienceKind,
   SurfaceRecord,
   ToolInvocationRecord,
@@ -139,6 +142,7 @@ export interface BootstrapIdentityInput {
   config: IdentityConfig;
   defaultCapabilities: Capability[];
   budgetLimit: BudgetLimits;
+  workspaceMode?: WorkspaceMode;
   workspaceRoot?: string | null;
 }
 
@@ -200,6 +204,7 @@ export interface CompleteToolInvocationInput {
 }
 
 export interface CreateBranchFromAnchorInput {
+  contextMode?: ForkContextMode;
   id?: string;
   identityId: string;
   surfaceId: string;
@@ -214,6 +219,7 @@ export interface CreateBranchFromAnchorInput {
   budgetLimit: BudgetLimits;
   /** If true, fork does NOT inherit anchor.eventId as parentEventId (declassified handoff) */
   declassifiedStart?: boolean;
+  worldSource?: "anchor" | "parent_live";
   forkContext?: ForkContextPayload;
 }
 
@@ -224,6 +230,7 @@ export interface SplitForegroundInput {
   expectedHeadVersion?: number;
   keepEventIds: string[];
   newUserMessage?: {
+    channel?: "interactive" | "task";
     workspaceKey?: string;
     text: string;
     actorId?: string;
@@ -331,7 +338,9 @@ export interface IthacaStore {
   getIdentity(identityId: string): IdentityRecord | null;
   updateIdentityConfig(
     identityId: string, config: IdentityConfig, capabilities?: Capability[],
-    global?: Pick<BootstrapIdentityInput, "name" | "systemPrompt" | "budgetLimit">,
+    global?: Pick<BootstrapIdentityInput, "name" | "systemPrompt" | "budgetLimit"> | string,
+    budgetLimit?: BudgetLimits, mainWorkspaceMode?: WorkspaceMode,
+    mainSurfaceId?: string,
   ): IdentityRecord;
   revokeScopes(
     identityId: string,
@@ -415,7 +424,7 @@ export interface IthacaStore {
     kinds?: InboxDeliveryKind[],
   ): { deliveredItems: InboxItemRecord[]; events: EventRecord[] };
 
-  // Artifacts (Inline <=32KB / Disk Blob >32KB)
+  // Artifacts (inline up to the configured byte limit, otherwise a disk blob)
   createArtifact(input: CreateArtifactInput): ArtifactRecord;
   getArtifact(artifactId: string): ArtifactRecord | null;
   readArtifactBytes(artifactId: string): Buffer | null;
@@ -442,7 +451,7 @@ export interface IthacaStore {
   markCardStatus(cardId: string, status: MemoryCardRecord["status"]): MemoryCardRecord;
 
   // Hierarchical Shared Budget (Walks branch -> ancestors -> identity)
-  reserveBudget(branchId: string, estimatedTokens: number): void;
+  reserveBudget(branchId: string, estimatedTokens: number, housekeeping?: boolean): void;
   settleBudget(branchId: string, reservedTokens: number, actual: {
     inputTokens: number;
     outputTokens: number;
@@ -516,6 +525,7 @@ export interface PolicyEngine {
   ): boolean;
 
   authorizeToolCall(input: {
+    shellSession?: ShellSessionAuthSnapshot;
     branch: BranchRecord;
     identity: IdentityRecord;
     surface: SurfaceRecord;
@@ -597,10 +607,18 @@ export interface WorkspaceGrepResult {
   filesSearched: number;
 }
 
+export interface WorkspaceImage {
+  relativePath: string;
+  mimeType: "image/png" | "image/jpeg" | "image/webp" | "image/gif";
+  base64Data: string;
+  byteLength: number;
+}
+
 export interface WorkspaceView {
   readonly mode: WorkspaceMode;
   readonly rootDir: string;
-  readFile(relativePath: string): WorkspaceReadResult;
+  readFile(relativePath: string, filterPath?: (path: string) => boolean): WorkspaceReadResult;
+  readImageFile?(relativePath: string, filterPath?: (path: string) => boolean): WorkspaceImage | null;
   listDir(relativePath?: string, opts?: {
     limit?: number;
     showHidden?: boolean;
@@ -639,19 +657,30 @@ export interface ToolRuntimeContext {
   surface: SurfaceRecord;
   identity: IdentityRecord;
   workspace: WorkspaceView;
+  skillContent?: string;
   store: Pick<
     IthacaStore,
     "createArtifact" | "getArtifact" | "readArtifactContent" | "getMemoryCard" | "listMemoryCards" | "getAncestry"
   > & Partial<Pick<IthacaStore, "readArtifactBytes" | "getBranch" | "getSurface">>;
   signal?: AbortSignal;
+  readArtifact?: (id: string) => { content: string; secrecy: ScopeTag[] };
   onForkRequest?: (args: {
     goal: string;
     scopePaths?: string[];
     mode?: "background" | "foreground";
-  }) => Promise<{ branchId: string; status: string }>;
+  }) => Promise<{
+    branchId: string;
+    status: string;
+    summary?: string;
+    workspaceMode?: WorkspaceMode;
+    patchCount?: number;
+    artifactId?: string;
+    taintAdded?: ScopeTag[];
+  }>;
 }
 
 export interface ToolExecutionResult {
+  images?: ImageContent[];
   text: string;
   isError: boolean;
   artifactRefs?: string[];
@@ -669,6 +698,7 @@ export interface ToolRegistry {
   getToolsForBranch(input: {
     role: BranchRole;
     capabilities: Capability[];
+    workspaceMode?: WorkspaceMode;
     forkMode: IdentityConfig["forkMode"];
     depth: number;
   }): Tool[];
@@ -676,11 +706,15 @@ export interface ToolRegistry {
 }
 
 export type ModelStreamEvent =
+  | { type: "reset" }
   | { type: "text_delta"; delta: string }
   | { type: "thinking_delta"; delta: string }
   | { type: "toolcall_start"; name?: string };
 
 export interface ModelCallInput {
+  role?: BranchRole;
+  sessionId?: string;
+  disableContinuation?: boolean;
   branch: BranchRecord;
   modelRef: ModelRef;
   projected: ProjectedModelRequest;
@@ -697,6 +731,8 @@ export interface ModelCallResult {
 }
 
 export interface ModelDriver {
+  getContextWindow?(modelRef: ModelRef): number | undefined;
+  supportsImages?(modelRef: ModelRef): boolean;
   complete(input: ModelCallInput): Promise<ModelCallResult>;
   /** Optional: describe `ref` (name + config-derived thinking levels), or `null` if it cannot serve it. */
   describeModel?(ref: ModelRef): AvailableModelInfo | null;
@@ -713,17 +749,20 @@ export interface InspectResult {
   reason?: string;
 }
 
+export interface SubmitUserMessageInput {
+  surfaceId: string;
+  text: string;
+  channel?: "interactive" | "task";
+  actorId?: string;
+  idempotencyKey?: string;
+}
+
 export interface IthacaHarness {
   readonly store: IthacaStore;
   readonly policy: PolicyEngine;
   readonly projector: Projector;
 
-  submitUserMessage(input: {
-    surfaceId: string;
-    text: string;
-    actorId?: string;
-    idempotencyKey?: string;
-  }): Promise<{
+  submitUserMessage(input: SubmitUserMessageInput): Promise<{
     branchId: string;
     didSplit: boolean;
     workerBranchId?: string;
@@ -737,6 +776,7 @@ export interface IthacaHarness {
     requestedCapabilities?: Capability[];
     workspaceMode?: WorkspaceMode;
     targetSurfaceId?: string;
+    worldSource?: "anchor" | "parent_live";
     budgetLimit?: Partial<BudgetLimits>;
   }): BranchRecord;
   split(input: SplitForegroundInput): SplitForegroundResult;

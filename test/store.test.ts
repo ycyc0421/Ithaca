@@ -17,6 +17,7 @@ import {
   type CreateBranchFromAnchorInput,
 } from "../src/contracts/interfaces.ts";
 import type { BranchRecord, ProposalItem, ToolInvocationRecord } from "../src/contracts/types.ts";
+import { DEFAULT_SYSTEM_PROMPT, LEGACY_DEFAULT_SYSTEM_PROMPTS } from "../src/config/config.ts";
 import { sha256Hex } from "../src/contracts/ids.ts";
 import { openSqliteStore, type SqliteIthacaStore } from "../src/store/index.ts";
 
@@ -58,6 +59,18 @@ afterEach(() => {
   for (const store of stores) store.close();
   stores.clear();
   for (const dir of directories.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
+test("identity refresh migrates former defaults and respects configured and stored custom prompts", () => {
+  const store = open();
+  assert.equal(LEGACY_DEFAULT_SYSTEM_PROMPTS.length, 3);
+  for (const stored of [...LEGACY_DEFAULT_SYSTEM_PROMPTS, "custom"]) {
+    const { identity } = store.bootstrapIdentity({ ...bootstrap, systemPrompt: stored });
+    store.updateIdentityConfig(identity.id, identity.config, identity.defaultCapabilities, "override");
+    assert.equal(store.getIdentity(identity.id)!.systemPrompt, stored);
+    store.updateIdentityConfig(identity.id, identity.config, identity.defaultCapabilities, DEFAULT_SYSTEM_PROMPT);
+    assert.equal(store.getIdentity(identity.id)!.systemPrompt, stored === "custom" ? stored : DEFAULT_SYSTEM_PROMPT);
+  }
 });
 
 function fixture(store = open()) {

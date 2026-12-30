@@ -8,12 +8,17 @@ import type {
   IdentityConfig,
   ModelRef,
   ReasoningEffort,
+  WorkspaceMode,
+  ShellSurface,
+  BwrapMode,
+  UnattendedExitPolicy,
 } from "../contracts/types.ts";
 import type { IthacaPaths } from "./paths.ts";
 
+export type { ReasoningEffort };
 export type CompactionPolicy = IdentityConfig["compaction"];
 export type ProposalJoinMode = "auto_clean" | "review";
-export type WorkWorkspaceMode = "worktree_copy" | "virtual_overlay" | "direct";
+export type WorkWorkspaceMode = WorkspaceMode;
 export type ForegroundWriteMode = "fork_only" | "auto_fold";
 
 export const REASONING_EFFORTS: readonly ReasoningEffort[] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
@@ -29,6 +34,7 @@ export type CustomProviderApi =
   | "google-generative-ai";
 
 export interface CustomModelEntry {
+  input?: Array<"text" | "image">;
   id: string;
   name?: string;
   reasoning?: boolean;
@@ -63,7 +69,13 @@ export interface IthacaUserConfig {
   roleModels?: Partial<Record<BranchRole, string | ModelRef>>;
   forkMode?: ForkMode;
   foregroundWriteMode?: ForegroundWriteMode;
+  foregroundWorkspaceMode?: WorkspaceMode;
   workWorkspaceMode?: WorkWorkspaceMode;
+  shellSurface?: ShellSurface;
+  defaultYieldMs?: number;
+  enableScratch?: boolean;
+  bwrapMode?: BwrapMode;
+  unattendedExitPolicy?: UnattendedExitPolicy;
   proposalJoinMode?: ProposalJoinMode;
   memoryNotices?: boolean;
   autoCompactBackground?: boolean;
@@ -86,10 +98,17 @@ export interface LoadedIthacaConfig {
   name: string;
   systemPrompt: string;
   explicitModel?: ModelRef;
+  reasoningEffort?: ReasoningEffort;
   roleModels?: Partial<Record<BranchRole, ModelRef>>;
   forkMode: ForkMode;
   foregroundWriteMode: ForegroundWriteMode;
+  foregroundWorkspaceMode: WorkspaceMode;
   workWorkspaceMode: WorkWorkspaceMode;
+  shellSurface: ShellSurface;
+  defaultYieldMs: number;
+  enableScratch: boolean;
+  bwrapMode: BwrapMode;
+  unattendedExitPolicy: UnattendedExitPolicy;
   proposalJoinMode: ProposalJoinMode;
   memoryNotices?: boolean;
   autoCompactBackground: boolean;
@@ -104,7 +123,21 @@ export interface LoadedIthacaConfig {
 }
 
 export const DEFAULT_SYSTEM_PROMPT =
-  "You are Ithaca, a calm, minimalist personal assistant. Keep foreground replies concise and focused.";
+  "You are Ithaca, a personal agent acting through the tools you are given.\n" +
+  "Your turn continues while you call tools; a reply without a tool call ends it, and nothing you only describe or promise happens after that.\n" +
+  "In conversation, speak naturally and directly without filler or performance.\n" +
+  "Do what was asked: answer questions from what you actually inspect or compute, without unrequested edits; when asked to build, fix, or solve something, make sure it works where it will be used and test the case most likely to break it.\n" +
+  "Your history and memories persist across sessions and models.";
+
+export const LEGACY_DEFAULT_SYSTEM_PROMPTS = [
+  "You are Ithaca, a calm, minimalist personal assistant. Keep foreground replies concise and focused.",
+  "You are Ithaca, a calm, thoughtful personal agent.\n" +
+    "In conversation, speak naturally and without filler; when investigating or building, be thorough and empirical.\n" +
+    "Ground claims in direct observation, finish concrete work completely without placeholders, and check results from the entrypoint the user actually uses—testing the assumption most likely to fail.",
+  "You are Ithaca, a calm, thoughtful personal agent.\n" +
+    "In conversation, speak naturally and directly without filler. When asked to solve, prove, or build something, carry the work all the way through to a complete, working deliverable—iterating directly against real tools, compilers, and entrypoints.\n" +
+    "When something appears contradictory or infeasible, question your own assumptions first, resolve unstated conventions charitably using standard domain practice, and deliver your best verified solution, noting key assumptions briefly.",
+] as const;
 
 export const DEFAULT_READ_DENY = [
   ".private",
@@ -115,6 +148,7 @@ export const DEFAULT_READ_DENY = [
 ];
 
 const VALID_ROLES = new Set<BranchRole>(["main", "work", "distill", "compact", "recall", "audit"]);
+const VALID_REASONING_EFFORTS = new Set(REASONING_EFFORTS);
 const VALID_APIS = new Set<CustomProviderApi>([
   "openai-completions",
   "openai-responses",
@@ -124,7 +158,12 @@ const VALID_APIS = new Set<CustomProviderApi>([
 
 /** Keys forbidden in untrusted repo-local `<workspace>/.ithaca/config.json`. */
 // reasoningEffort raises per-call spend, so like budgets it stays a personal (global) choice.
-const PROJECT_RESTRICTED_KEYS = new Set(["providers", "name", "systemPrompt", "memoryNotices", "reasoningEffort"]);
+const PROJECT_RESTRICTED_KEYS = new Set([
+  "providers", "name", "systemPrompt", "memoryNotices", "reasoningEffort",
+  "bwrapMode", "shellSurface", "defaultYieldMs", "enableScratch", "unattendedExitPolicy",
+]);
+
+const WORKSPACE_MODES: readonly WorkspaceMode[] = ["virtual_overlay", "worktree_copy", "git_worktree", "direct"];
 
 export function parseModelRef(raw: string | ModelRef, sourceLabel = "model"): ModelRef {
   if (typeof raw === "string") {
@@ -194,6 +233,15 @@ function validateUserConfig(raw: Record<string, unknown>, filePath: string): Ith
     out.defaultModel = parseModelRef(raw.defaultModel as string | ModelRef, `defaultModel in ${filePath}`);
   }
 
+  if (raw.reasoningEffort !== undefined) {
+    if (typeof raw.reasoningEffort !== "string" || !VALID_REASONING_EFFORTS.has(raw.reasoningEffort as ReasoningEffort)) {
+      throw new Error(
+        `Config field "reasoningEffort" in ${filePath} must be one of: ${[...VALID_REASONING_EFFORTS].join(", ")}.`,
+      );
+    }
+    out.reasoningEffort = raw.reasoningEffort as ReasoningEffort;
+  }
+
   if (raw.roleModels !== undefined) {
     if (!raw.roleModels || typeof raw.roleModels !== "object" || Array.isArray(raw.roleModels)) {
       throw new Error(`Config field "roleModels" in ${filePath} must be an object.`);
@@ -215,13 +263,6 @@ function validateUserConfig(raw: Record<string, unknown>, filePath: string): Ith
     out.forkMode = raw.forkMode;
   }
 
-  if (raw.reasoningEffort !== undefined) {
-    if (!isReasoningEffort(raw.reasoningEffort)) {
-      throw new Error(`Config field "reasoningEffort" in ${filePath} must be one of: ${REASONING_EFFORTS.join(", ")}.`);
-    }
-    out.reasoningEffort = raw.reasoningEffort;
-  }
-
   if (raw.foregroundWriteMode !== undefined) {
     if (raw.foregroundWriteMode !== "fork_only" && raw.foregroundWriteMode !== "auto_fold") {
       throw new Error(`Config field "foregroundWriteMode" in ${filePath} must be "fork_only" or "auto_fold".`);
@@ -229,11 +270,46 @@ function validateUserConfig(raw: Record<string, unknown>, filePath: string): Ith
     out.foregroundWriteMode = raw.foregroundWriteMode;
   }
 
-  if (raw.workWorkspaceMode !== undefined) {
-    if (raw.workWorkspaceMode !== "worktree_copy" && raw.workWorkspaceMode !== "virtual_overlay") {
-      throw new Error(`Config field "workWorkspaceMode" in ${filePath} must be "worktree_copy" or "virtual_overlay".`);
+  for (const field of ["foregroundWorkspaceMode", "workWorkspaceMode"] as const) {
+    const value = raw[field];
+    if (value !== undefined) {
+      if (!WORKSPACE_MODES.includes(value as WorkspaceMode)) {
+        throw new Error('Config field "' + field + '" in ' + filePath + ' must be a supported workspace mode.');
+      }
+      out[field] = value as WorkspaceMode;
     }
-    out.workWorkspaceMode = raw.workWorkspaceMode;
+  }
+
+  if (raw.shellSurface !== undefined) {
+    if (raw.shellSurface !== "s1" && raw.shellSurface !== "s2" && raw.shellSurface !== "s3") {
+      throw new Error('Config field "shellSurface" in ' + filePath + ' must be s1, s2, or s3.');
+    }
+    out.shellSurface = raw.shellSurface;
+  }
+  if (raw.defaultYieldMs !== undefined) {
+    if (typeof raw.defaultYieldMs !== "number" || !Number.isSafeInteger(raw.defaultYieldMs) || raw.defaultYieldMs < 0) {
+      throw new Error('Config field "defaultYieldMs" in ' + filePath + ' must be a nonnegative integer.');
+    }
+    out.defaultYieldMs = raw.defaultYieldMs;
+  }
+  if (raw.enableScratch !== undefined) {
+    if (typeof raw.enableScratch !== "boolean") {
+      throw new Error('Config field "enableScratch" in ' + filePath + ' must be a boolean.');
+    }
+    out.enableScratch = raw.enableScratch;
+  }
+  if (raw.bwrapMode !== undefined) {
+    if (raw.bwrapMode !== "auto" && raw.bwrapMode !== "off") {
+      throw new Error('Config field "bwrapMode" in ' + filePath + ' must be auto or off.');
+    }
+    out.bwrapMode = raw.bwrapMode;
+  }
+  if (raw.unattendedExitPolicy !== undefined) {
+    if (raw.unattendedExitPolicy !== "none" && raw.unattendedExitPolicy !== "advisory_audit" &&
+        raw.unattendedExitPolicy !== "verified_audit") {
+      throw new Error('Config field "unattendedExitPolicy" in ' + filePath + ' must be none, advisory_audit, or verified_audit.');
+    }
+    out.unattendedExitPolicy = raw.unattendedExitPolicy;
   }
 
   if (raw.proposalJoinMode !== undefined) {
@@ -324,6 +400,12 @@ function validateUserConfig(raw: Record<string, unknown>, filePath: string): Ith
     if (b.maxTokens !== undefined) budgetLimit.maxTokens = asPositiveInt(b.maxTokens, "budgetLimit.maxTokens", filePath);
     if (b.maxTurns !== undefined) budgetLimit.maxTurns = asPositiveInt(b.maxTurns, "budgetLimit.maxTurns", filePath);
     if (b.maxDepth !== undefined) budgetLimit.maxDepth = asPositiveInt(b.maxDepth, "budgetLimit.maxDepth", filePath);
+    if (b.deadlineAt !== undefined) {
+      if (b.deadlineAt !== null && (typeof b.deadlineAt !== "number" || !Number.isSafeInteger(b.deadlineAt) || b.deadlineAt < 0)) {
+        throw new Error('Config field "budgetLimit.deadlineAt" in ' + filePath + ' must be a nonnegative integer or null.');
+      }
+      budgetLimit.deadlineAt = b.deadlineAt as number | null;
+    }
     out.budgetLimit = budgetLimit;
   }
 
@@ -396,8 +478,14 @@ function validateUserConfig(raw: Record<string, unknown>, filePath: string): Ith
                 }
                 thinkingLevelMap = raw as Partial<Record<ReasoningEffort, string | null>>;
               }
+              const input = m.input;
+              if (input !== undefined && (!Array.isArray(input) || !input.length ||
+                  !input.every(value => value === "text" || value === "image"))) {
+                throw new Error(`Provider "${providerId}.models[${idx}].input" in ${filePath} must list text or image.`);
+              }
               return {
                 id: m.id.trim(),
+                ...(input ? { input } : {}),
                 ...(typeof m.name === "string" ? { name: m.name } : {}),
                 ...(typeof m.reasoning === "boolean" ? { reasoning: m.reasoning } : {}),
                 ...(thinkingLevels ? { thinkingLevels } : {}),
@@ -429,7 +517,10 @@ export function loadIthacaConfig(opts: {
   paths: IthacaPaths;
   globalOnly?: boolean;
   cliModel?: string;
+  cliReasoningEffort?: ReasoningEffort;
   cliForkMode?: ForkMode;
+  cliForegroundWorkspaceMode?: WorkspaceMode;
+  cliWorkWorkspaceMode?: WorkspaceMode;
   env?: NodeJS.ProcessEnv;
 }): LoadedIthacaConfig {
   const env = opts.env ?? process.env;
@@ -444,7 +535,8 @@ export function loadIthacaConfig(opts: {
   if (projectRaw) {
     const filtered: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(projectRaw)) {
-      if (PROJECT_RESTRICTED_KEYS.has(k)) {
+      if (PROJECT_RESTRICTED_KEYS.has(k) ||
+          ((k === "foregroundWorkspaceMode" || k === "workWorkspaceMode") && v === "direct")) {
         ignoredProjectKeys.push(k);
         continue;
       }
@@ -459,12 +551,19 @@ export function loadIthacaConfig(opts: {
     env.ITHACA_FORK_MODE === "model_assisted" || env.ITHACA_FORK_MODE === "harness_driven"
       ? env.ITHACA_FORK_MODE
       : undefined;
+  const envReasoningEffort =
+    env.ITHACA_REASONING_EFFORT && VALID_REASONING_EFFORTS.has(env.ITHACA_REASONING_EFFORT as ReasoningEffort)
+      ? (env.ITHACA_REASONING_EFFORT as ReasoningEffort)
+      : undefined;
 
   const explicitModel =
     (opts.cliModel ? parseModelRef(opts.cliModel, "--model") : undefined) ??
     envModel ??
     (projectCfg.defaultModel ? parseModelRef(projectCfg.defaultModel) : undefined) ??
     (globalCfg.defaultModel ? parseModelRef(globalCfg.defaultModel) : undefined);
+
+  const reasoningEffort =
+    opts.cliReasoningEffort ?? envReasoningEffort ?? projectCfg.reasoningEffort ?? globalCfg.reasoningEffort;
 
   const forkMode: ForkMode =
     opts.cliForkMode ?? envForkMode ?? projectCfg.forkMode ?? globalCfg.forkMode ?? "model_assisted";
@@ -476,9 +575,24 @@ export function loadIthacaConfig(opts: {
     ignoredProjectKeys.push("foregroundWriteMode");
   }
 
-  let workWorkspaceMode = globalCfg.workWorkspaceMode ?? "worktree_copy";
-  if (projectCfg.workWorkspaceMode === "virtual_overlay") workWorkspaceMode = "virtual_overlay";
-  else if (projectCfg.workWorkspaceMode && workWorkspaceMode === "virtual_overlay") ignoredProjectKeys.push("workWorkspaceMode");
+  let workWorkspaceMode = opts.cliWorkWorkspaceMode ?? globalCfg.workWorkspaceMode ?? "worktree_copy";
+  if (!opts.cliWorkWorkspaceMode && projectCfg.workWorkspaceMode) {
+    if (projectCfg.workWorkspaceMode === "virtual_overlay" || workWorkspaceMode !== "virtual_overlay") {
+      workWorkspaceMode = projectCfg.workWorkspaceMode;
+    } else {
+      ignoredProjectKeys.push("workWorkspaceMode");
+    }
+  }
+
+  let foregroundWorkspaceMode = opts.cliForegroundWorkspaceMode ?? globalCfg.foregroundWorkspaceMode ??
+    (workWorkspaceMode === "direct" ? "direct" : "virtual_overlay");
+  if (!opts.cliForegroundWorkspaceMode && projectCfg.foregroundWorkspaceMode) {
+    if (projectCfg.foregroundWorkspaceMode === "virtual_overlay" || foregroundWorkspaceMode !== "virtual_overlay") {
+      foregroundWorkspaceMode = projectCfg.foregroundWorkspaceMode;
+    } else {
+      ignoredProjectKeys.push("foregroundWorkspaceMode");
+    }
+  }
 
   let proposalJoinMode = globalCfg.proposalJoinMode ?? "auto_clean";
   if (projectCfg.proposalJoinMode === "review") proposalJoinMode = "review";
@@ -493,12 +607,23 @@ export function loadIthacaConfig(opts: {
   }
 
   const globalBudget: BudgetLimits = {
-    maxTokens: globalCfg.budgetLimit?.maxTokens ?? 500_000,
-    maxTurns: globalCfg.budgetLimit?.maxTurns ?? 200,
+    maxTokens: globalCfg.budgetLimit?.maxTokens ?? 4_000_000,
+    maxTurns: globalCfg.budgetLimit?.maxTurns ?? 300,
     maxDepth: globalCfg.budgetLimit?.maxDepth ?? 3,
+    ...(globalCfg.budgetLimit?.deadlineAt !== undefined ? { deadlineAt: globalCfg.budgetLimit.deadlineAt } : {}),
   };
+  const projectDeadline = projectCfg.budgetLimit?.deadlineAt;
+  const personalDeadline = globalBudget.deadlineAt ?? null;
+  if (personalDeadline !== null && projectDeadline !== undefined &&
+      (projectDeadline === null || projectDeadline > personalDeadline)) {
+    ignoredProjectKeys.push("budgetLimit.deadlineAt");
+  }
   // Project config can tighten budget limits, never expand above global personal limits.
   const budgetLimit: BudgetLimits = {
+    ...(projectDeadline !== undefined || globalBudget.deadlineAt !== undefined ? {
+      deadlineAt: projectDeadline == null ? personalDeadline
+        : personalDeadline === null ? projectDeadline : Math.min(personalDeadline, projectDeadline),
+    } : {}),
     maxTokens:
       projectCfg.budgetLimit?.maxTokens !== undefined
         ? Math.min(globalBudget.maxTokens, projectCfg.budgetLimit.maxTokens)
@@ -527,9 +652,9 @@ export function loadIthacaConfig(opts: {
   ];
 
   const compaction: CompactionPolicy = {
-    softLimitTokens: projectCfg.compaction?.softLimitTokens ?? globalCfg.compaction?.softLimitTokens ?? 32_000,
-    keepRecentTokens: projectCfg.compaction?.keepRecentTokens ?? globalCfg.compaction?.keepRecentTokens ?? 3_000,
-    hardReserveTokens: projectCfg.compaction?.hardReserveTokens ?? globalCfg.compaction?.hardReserveTokens ?? 16_000,
+    softLimitTokens: projectCfg.compaction?.softLimitTokens ?? globalCfg.compaction?.softLimitTokens ?? 112_000,
+    keepRecentTokens: projectCfg.compaction?.keepRecentTokens ?? globalCfg.compaction?.keepRecentTokens ?? 24_000,
+    hardReserveTokens: projectCfg.compaction?.hardReserveTokens ?? globalCfg.compaction?.hardReserveTokens ?? 48_000,
   };
 
   return {
@@ -537,10 +662,17 @@ export function loadIthacaConfig(opts: {
     name: globalCfg.name ?? "Ithaca",
     systemPrompt: globalCfg.systemPrompt ?? DEFAULT_SYSTEM_PROMPT,
     explicitModel,
+    ...(reasoningEffort ? { reasoningEffort } : {}),
     roleModels: Object.keys(roleModels).length > 0 ? roleModels : undefined,
     forkMode,
     foregroundWriteMode,
+    foregroundWorkspaceMode,
     workWorkspaceMode,
+    shellSurface: globalCfg.shellSurface ?? "s1",
+    defaultYieldMs: globalCfg.defaultYieldMs ?? 120_000,
+    enableScratch: globalCfg.enableScratch ?? false,
+    bwrapMode: globalCfg.bwrapMode ?? "off",
+    unattendedExitPolicy: globalCfg.unattendedExitPolicy ?? "none",
     proposalJoinMode,
     memoryNotices: globalCfg.memoryNotices ?? true,
     autoCompactBackground: projectCfg.autoCompactBackground ?? globalCfg.autoCompactBackground ?? true,
@@ -550,7 +682,7 @@ export function loadIthacaConfig(opts: {
     budgetLimit,
     identityConfigBase: {
       forkMode,
-      ...(globalCfg.reasoningEffort ? { reasoningEffort: globalCfg.reasoningEffort } : {}),
+      ...(reasoningEffort ? { reasoningEffort } : {}),
       ...(Object.keys(roleModels).length > 0 ? { roleModels } : {}),
       compaction,
       zone0MemoryBudgetTokens:
@@ -559,9 +691,9 @@ export function loadIthacaConfig(opts: {
         projectCfg.forkContextBudgetTokens ?? globalCfg.forkContextBudgetTokens ?? 800,
       maxConcurrentWork: projectCfg.maxConcurrentWork ?? globalCfg.maxConcurrentWork ?? 4,
       inlineReadMaxRounds: projectCfg.inlineReadMaxRounds ?? globalCfg.inlineReadMaxRounds ?? 1,
-      inlineReadMaxBytes: projectCfg.inlineReadMaxBytes ?? globalCfg.inlineReadMaxBytes ?? 4096,
+      inlineReadMaxBytes: projectCfg.inlineReadMaxBytes ?? globalCfg.inlineReadMaxBytes ?? 40_960,
       artifactInlineMaxBytes:
-        projectCfg.artifactInlineMaxBytes ?? globalCfg.artifactInlineMaxBytes ?? 32_768,
+        projectCfg.artifactInlineMaxBytes ?? globalCfg.artifactInlineMaxBytes ?? 65_536,
       blobDir: opts.paths.blobDir,
       durability: projectCfg.durability ?? globalCfg.durability ?? "normal",
     },
@@ -580,13 +712,13 @@ export const STARTER_CONFIG: IthacaUserConfig = {
   memoryNotices: true,
   autoCompactBackground: true,
   compaction: {
-    softLimitTokens: 32_000,
-    keepRecentTokens: 3_000,
-    hardReserveTokens: 16_000,
+    softLimitTokens: 112_000,
+    keepRecentTokens: 24_000,
+    hardReserveTokens: 48_000,
   },
   budgetLimit: {
-    maxTokens: 500_000,
-    maxTurns: 200,
+    maxTokens: 4_000_000,
+    maxTurns: 300,
     maxDepth: 3,
   },
 };

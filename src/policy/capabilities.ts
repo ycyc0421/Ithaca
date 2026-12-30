@@ -1,6 +1,21 @@
-import type { Capability, WorkspaceMode } from "../contracts/types.ts";
+import type { BranchRecord, Capability, WorkspaceMode } from "../contracts/types.ts";
 
 export const WORKSPACE_WRITE_DENY = ["**/.git", "**/.git/**", "**/node_modules", "**/node_modules/**"];
+
+export function artifactPathId(path: unknown): string | undefined {
+  if (typeof path !== "string") return;
+  return /^artifact:(.+)$/.exec(path)?.[1] ?? (/^ar_[0-9a-zA-Z_-]+$/.test(path) ? path : undefined);
+}
+
+export function hasStaleShellAccess(branch: BranchRecord, revokedScopes: string[]): boolean {
+  if (!isIsolatedWorktree(branch.workspaceMode)) return false;
+  const copiedDeny = branch.capabilities.flatMap(cap => cap.kind === "fs.read" ? cap.deny ?? [] : []);
+  return revokedScopes.some(scope => scope.startsWith("path:") && !copiedDeny.includes(scope.slice(5)));
+}
+
+export function isIsolatedWorktree(mode: WorkspaceMode): boolean {
+  return mode === "worktree_copy" || mode === "git_worktree";
+}
 
 // Keep relative and absolute roots in separate namespaces. Never consult cwd.
 function normalize(path: string): string | undefined {
@@ -65,7 +80,7 @@ export function intersectCapability(
     case "fs.write": {
       if (requested.kind !== kind) return;
       // Worktree writes are checked per path at authorization and again at harvest.
-      const roots = intersectRoots(parent.roots, requested.roots, workspaceMode === "worktree_copy" ? [] : revokedPaths);
+      const roots = intersectRoots(parent.roots, requested.roots, isIsolatedWorktree(workspaceMode) ? [] : revokedPaths);
       const direct = workspaceMode !== "virtual_overlay" &&
         parent.mode === "direct" && requested.mode === "direct";
       if (roots.length) return { kind, roots, mode: direct ? "direct" : "stage_patch" };

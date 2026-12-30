@@ -80,6 +80,66 @@ function setup(opts: { limits?: Partial<BudgetLimits>; hooks?: HarnessHooks; ide
 }
 
 describe("Model completion and lifecycle", () => {
+  it("continues truncated output, preserves the raw task, and stops after three continuations", async () => {
+    const { harness, model, history, events, branchId, checkIdle, send } = setup();
+    const before = harness.project(branchId);
+    const partial = assistantText("unfinished", { stopReason: "length" });
+    model.enqueue(partial, assistantText("done"));
+    const text = "  solve this\nexactly  ";
+    await harness.submitUserMessage({ surfaceId: "private", text, channel: "task" });
+    assert.deepEqual(history().map(event => event.kind), ["user", "assistant", "status", "assistant"]);
+    const user = history()[0]!.payload;
+    assert.ok("text" in user && user.text === text);
+    const [first, second] = model.capturedCalls;
+    assert.equal(first!.projected.prefixDigest, before.prefixDigest);
+    assert.equal(first!.projected.context.systemPrompt, before.context.systemPrompt);
+    assert.equal(first!.projected.context.messages[0]!.content,
+      "[Unattended run: no one will reply to questions or caveats; your first reply without a tool call ends the run.]\n\n" + text);
+    assert.match(JSON.stringify(second!.projected.context.messages.at(-1)), /Continue from where you stopped/);
+    assert.deepEqual(events.filter(e => e.type === "model_usage").map(e => e.stopReason), ["length", "stop"]);
+    model.enqueue(partial, partial, partial, partial);
+    await assert.rejects(send("again"), /Model output repeatedly truncated at maxTokens limit/);
+    assert.equal(model.capturedCalls.length, 6);
+    checkIdle();
+  });
+
+  it("warns once near the turn limit and fails when the last round only produced tools", async () => {
+    const { model, send, checkIdle, history, branchId } = setup({ limits: { maxTurns: 10 } });
+    for (let i = 0; i < 10; i++) model.enqueue(assistantToolCalls([{ name: "ls", arguments: {} }]));
+    await assert.rejects(send("loop"), (error: unknown) =>
+      error instanceof BudgetExceededError && error.message === `Turn limit (10) exceeded for ${branchId}`);
+    const warnings = history().filter(e => e.kind === "status");
+    assert.equal(warnings.length, 1);
+    assert.match(JSON.stringify(warnings[0]!.payload), /3 turns remaining/);
+    checkIdle();
+  });
+
+  it("rejects manual compaction before model dispatch while a turn owns the branch", async () => {
+    const { model, harness, send, branchId } = setup();
+    const gate = Promise.withResolvers<void>();
+    model.enqueue(assistantText("seed"), async () => {
+      await gate.promise;
+      return assistantText("done");
+    });
+    await send("seed");
+    const busy = send("busy");
+    await assert.rejects(harness.compact(branchId), /busy branch/);
+    assert.equal(model.capturedCalls.length, 2);
+    gate.resolve();
+    await busy;
+  });
+
+  it("reserves the increment after measuring a cached prefix", async () => {
+    const { model, send, checkIdle } = setup({ limits: { maxTokens: 3000 } });
+    const cached = assistantToolCalls([{ name: "ls", arguments: {} }]);
+    cached.usage.input = 1600;
+    cached.usage.cacheRead = 2000;
+    model.enqueue(cached, assistantText("done"));
+    assert.ok((await send("data ".repeat(900))).assistantEvent);
+    assert.ok(model.capturedCalls[1]!.projected.tokenEstimate > 1400);
+    checkIdle();
+  });
+
   it("rejects provider errors and drops returned aborts, even with partial text", async () => {
     const { model, send, checkIdle, events, history } = setup();
     model.enqueue(
@@ -229,6 +289,12 @@ describe("Concurrent input and persistent identity", () => {
     await worker;
     const deltas = events.filter((e) => e.type === "assistant_stream" && e.branchId === branchId);
     assert.deepEqual(deltas.map((e) => e.type === "assistant_stream" && e.isForeground), [true, true, false]);
+    assert.deepEqual(store.listProposals("id_self", { branchId }), []);
+    assert.equal(store.listMemoryCards("id_self").some(card => card.title.startsWith("Accepted work")), false);
+    store.drainInboxAtBoundary(branchId);
+    assert.match(JSON.stringify(harness.project(branchId).context.messages), /No one answers.*background_split/);
+    // Explicitly packaging the report still keeps the full artifact available.
+    harness.finalizeWorkProposal(branchId);
     const proposals = store.listProposals("id_self", { branchId });
     assert.equal(proposals.length, 1);
     const proposal = proposals[0]!;
@@ -247,6 +313,7 @@ describe("Concurrent input and persistent identity", () => {
     });
     const note = store.getEvent(receipt.appliedEventId!)!.payload as ReceiptNotePayload;
     assert.equal(note.acceptedSummary, item.summary);
+    assert.equal(store.listMemoryCards("id_self").some(card => card.title.startsWith("Accepted work")), false);
   });
 
   it("uses the current cwd for main tools, child work and patch adoption", async () => {
@@ -305,5 +372,92 @@ describe("Concurrent input and persistent identity", () => {
     await assert.rejects(send("huge ".repeat(5000)), BudgetExceededError);
     checkIdle();
     assert.equal(model.capturedCalls.length, 3);
+  });
+
+  it("discards partial tool calls and orphaned thinking blocks on stopReason === 'length' (Neon P0-1 & P0-2)", async () => {
+    const { workspaceRoot, model, send, harness, branchId } = setup();
+    writeFileSync(join(workspaceRoot, "important.py"), "ORIGINAL = True\n");
+    const truncatedTool = assistantToolCalls([
+      { name: "write", id: "trunc_1", arguments: { path: "important.py", content: "# TRUNCATED" } },
+    ]);
+    truncatedTool.stopReason = "length";
+    const truncatedThinkingOnly = assistantText("", { stopReason: "length" });
+    truncatedThinkingOnly.content = [
+      { type: "thinking", thinking: "cutoff mid-thought", thinkingSignature: '{"id":"rs_123","type":"reasoning","status":"incomplete"}' },
+    ];
+    model.enqueue(truncatedTool, truncatedThinkingOnly, assistantText("clean final answer"));
+    const turn = await send("solve carefully");
+    assert.ok(turn.assistantEvent);
+    // Neither truncated tool call nor orphaned reasoning item was executed or replayed!
+    assert.equal(readFileSync(join(workspaceRoot, "important.py"), "utf8"), "ORIGINAL = True\n");
+    assert.equal(model.capturedCalls.length, 3);
+    for (const call of model.capturedCalls.slice(1)) {
+      const replayedThinking = call.projected.context.messages.some(
+        msg => msg.role === "assistant" && msg.content.some(b => b.type === "thinking" || b.type === "toolCall"),
+      );
+      assert.equal(replayedThinking, false);
+    }
+    assert.equal(harness.project(branchId).omittedOpenToolGroupsCount, 0);
+  });
+
+  it("enforces relative extraDeny and root scopePaths on external direct paths while allowing safe reads (Neon P1-4)", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "ithaca-ext-deny-"));
+    const ws = join(dir, "app");
+    const ext = join(dir, "ext");
+    mkdirSync(join(ws, "src"), { recursive: true });
+    mkdirSync(join(ext, "secrets"), { recursive: true });
+    mkdirSync(join(ext, "data"), { recursive: true });
+    writeFileSync(join(ext, "secrets", "key.txt"), "TOP_SECRET");
+    writeFileSync(join(ext, "data", "index.js"), "export const ok = 1;\n");
+    const env = { ITHACA_HOME: join(dir, "home") };
+    mkdirSync(env.ITHACA_HOME, { recursive: true });
+    const paths = resolveIthacaPaths({ workspaceRoot: ws, env });
+    writeFileSync(paths.configPath, JSON.stringify({ extraDeny: ["secrets"] }), "utf8");
+    const config = loadIthacaConfig({ paths, env });
+    const store = openSqliteStore(join(dir, "test.sqlite"), { blobDir: paths.blobDir });
+    cleanup.push(() => {
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    });
+    const caps = config.defaultCapabilities.map(c => c.kind === "fs.write" ? { ...c, mode: "direct" as const } : c);
+    store.bootstrapIdentity({
+      id: "id_self", name: config.name, systemPrompt: config.systemPrompt,
+      config: { ...config.identityConfigBase, defaultModel: { provider: "scripted", modelId: "test" } },
+      budgetLimit: config.budgetLimit, defaultCapabilities: caps, workspaceMode: "direct", workspaceRoot: ws,
+    });
+    const policy = createPolicyEngine();
+    const model = new ScriptedModelDriver();
+    const harness = createHarness({
+      identityId: "id_self", workspaceRoot: ws, store, policy,
+      projector: createProjector(policy), tools: createToolRegistry({ foregroundWriteMode: "auto_fold", workWorkspaceMode: "direct" }),
+      model, workWorkspaceMode: "direct", proposalJoinMode: "auto_clean",
+    });
+    model.enqueue(
+      assistantToolCalls([
+        { name: "read", id: "r_secret", arguments: { path: join(ext, "secrets", "key.txt") } },
+        { name: "read", id: "r_data", arguments: { path: join(ext, "data", "index.js") } },
+        { name: "fork", id: "f_scoped", arguments: { goal: "try external from scoped fork", scopePaths: ["src"], mode: "foreground" } },
+      ]),
+      assistantText("checked"),
+    );
+    model.enqueueForRole("work",
+      assistantToolCalls([
+        { name: "read", id: "r_scoped_ext", arguments: { path: join(ext, "data", "index.js") } },
+      ]),
+      assistantText("scoped done"),
+    );
+    await harness.submitUserMessage({ surfaceId: "private", text: "test external" });
+    const results = store.getAncestry(store.getBranch(store.getSurface("private")!.foregroundBranchId!)!.headEventId!)
+      .filter(e => e.kind === "tool_result")
+      .map(e => (e.payload as ToolResultEventPayload).message);
+    assert.equal(results[0]!.isError, true);
+    assert.doesNotMatch(JSON.stringify(results[0]!.content), /TOP_SECRET/);
+    assert.equal(results[1]!.isError, false);
+    assert.match(JSON.stringify(results[1]!.content), /export const ok = 1/);
+    const workBranch = store.listBranches("id_self", { role: "work" })[0]!;
+    const workResult = store.getAncestry(workBranch.headEventId!)
+      .filter(e => e.kind === "tool_result")
+      .map(e => (e.payload as ToolResultEventPayload).message)[0]!;
+    assert.equal(workResult.isError, true);
   });
 });

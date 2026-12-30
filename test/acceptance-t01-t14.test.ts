@@ -18,11 +18,11 @@ import {
   newId,
   openSqliteStore,
   PiAiModelDriver,
-  ScriptedModelDriver,
   type Capability,
   type IdentityConfig,
   type SqliteIthacaStore,
 } from "../src/index.ts";
+import { CompactionFixtureDriver } from "./compaction-fixtures.ts";
 
 const cleanupDirs: string[] = [];
 const openStores: SqliteIthacaStore[] = [];
@@ -56,7 +56,7 @@ function setupEnv(overrides?: {
   const policy = createPolicyEngine();
   const projector = createProjector(policy);
   const tools = createToolRegistry();
-  const model = new ScriptedModelDriver();
+  const model = new CompactionFixtureDriver();
 
   const defaultCapabilities: Capability[] = overrides?.defaultCapabilities ?? [
     { kind: "fs.read", roots: ["."] },
@@ -255,6 +255,9 @@ describe("Ithaca M1 Full Acceptance Matrix (T01–T14 + §01 Walkthrough)", () =
     assert.notEqual(foregroundRes.branchId, mainBranch.id);
 
     const b2Call = model.capturedCalls.find((c) => c.branch.id === foregroundRes.branchId)!;
+    // A split foreground has its own lifetime and no budget parent.
+    assert.equal(b2Call.branch.parentBranchId, null);
+    assert.equal(b2Call.sessionId, foregroundRes.branchId);
     const b2Json = JSON.stringify(b2Call.projected.context.messages);
     assert.doesNotMatch(b2Json, /call_A|call_B|synthetic/);
     assert.match(b2Json, /talk about rollback right now/);
@@ -772,7 +775,7 @@ describe("Ithaca M1 Full Acceptance Matrix (T01–T14 + §01 Walkthrough)", () =
     const compactCall = model.capturedCalls.at(-1)!;
     assert.equal(compactCall.projected.suffixOnly, true);
     assert.equal(compactCall.projected.prefixDigest, beforeCompact.prefixDigest);
-    assert.equal(compactCall.projected.toolChoice, beforeCompact.toolChoice);
+    assert.equal(compactCall.projected.toolChoice, "none");
 
     // Split back to anchor1 -> new foreground has NO dirty checkpoint from E2!
     const split = harness.split({

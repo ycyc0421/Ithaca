@@ -38,6 +38,7 @@ export async function resolveModelSetup(
   const models = buildConfiguredModels({
     credentials: authStore,
     providers: loadedConfig.providers,
+    defaultReasoning: Boolean(loadedConfig.reasoningEffort && loadedConfig.reasoningEffort !== "off"),
   });
 
   const configured: AvailableModelInfo[] = [];
@@ -111,7 +112,7 @@ export async function resolveModelSetup(
   }
 
   return {
-    driver: new PiAiModelDriver(models),
+    driver: new PiAiModelDriver(models, loadedConfig.reasoningEffort),
     defaultModel,
     modeLabel: `LIVE (${defaultModel.provider}/${defaultModel.modelId})`,
     availableModels: configured,

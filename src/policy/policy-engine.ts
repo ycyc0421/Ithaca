@@ -11,7 +11,7 @@ import type {
 } from "../contracts/types.ts";
 import { isPrivateAudience, matchesAudience } from "./audience.ts";
 import { hasRevokedCardPath } from "./passive-recall.ts";
-import { allowsCommand, allowsPath, intersectCapability, WORKSPACE_WRITE_DENY } from "./capabilities.ts";
+import { allowsCommand, allowsPath, artifactPathId, hasStaleShellAccess, intersectCapability, WORKSPACE_WRITE_DENY } from "./capabilities.ts";
 
 const kernelTools: Partial<Record<BranchRole, string[]>> = {
   distill: ["emit_digest", "inspect_artifact", "card_propose"],
@@ -114,7 +114,8 @@ export class DefaultPolicyEngine implements PolicyEngine {
     const allowed: TrapDecision = { kind: "allow" };
     switch (toolName) {
       case "read":
-        if (capabilities.some(cap => cap.kind === "fs.read" && allowsPath(args.path, cap.roots, cap.deny ?? []))) {
+        if (capabilities.some(cap => cap.kind === "fs.read" &&
+            (artifactPathId(args.path) || allowsPath(args.path, cap.roots, cap.deny ?? [])))) {
           return allowed;
         }
         break;
@@ -141,11 +142,31 @@ export class DefaultPolicyEngine implements PolicyEngine {
         break;
       }
       case "bash":
-        if (branch.workspaceMode !== "virtual_overlay" &&
-            capabilities.some(cap => cap.kind === "exec.bash" && allowsCommand(args.command, cap))) {
+      case "bash_session": {
+        const hasCommand = args.command !== undefined;
+        const hasSession = args.sessionId !== undefined;
+        if (hasCommand === hasSession || branch.workspaceMode === "virtual_overlay" ||
+            hasStaleShellAccess(branch, identity.revokedScopes)) break;
+        if (!hasSession) {
+          if (toolName === "bash" && typeof args.command === "string" &&
+              (args.stdin === undefined || args.stdin === "") &&
+              capabilities.some(cap => cap.kind === "exec.bash" && allowsCommand(args.command, cap))) {
+            return allowed;
+          }
+          break;
+        }
+        const session = input.shellSession;
+        if (typeof args.sessionId !== "string" || !session || args.sessionId !== session.sessionId ||
+            session.identityId !== identity.id || session.surfaceId !== input.surface.id ||
+            session.branchId !== branch.id || session.executionGeneration !== branch.executionGeneration) break;
+        const sendsStdin = args.stdin !== undefined && args.stdin !== "";
+        if (sendsStdin && session.stdinMode === "closed") break;
+        if (capabilities.some(cap => cap.kind === "exec.bash" && allowsCommand(session.command, cap) &&
+            (!sendsStdin || (!cap.allow && (!cap.deny?.length || allowsCommand(String(args.stdin), cap)))))) {
           return allowed;
         }
         break;
+      }
       case "fork":
         if ((branch.role === "main" || branch.role === "work") &&
             (args.role === undefined || args.role === "work") &&
