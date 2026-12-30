@@ -16,7 +16,7 @@ function isTransient(error: unknown): boolean {
   if (status != null) return transientStatus.has(Number(status));
   const code = detail && "code" in detail ? String(detail.code) : "";
   const transport = /ECONNRESET|ETIMEDOUT|EPIPE|UND_ERR|socket hang up|fetch failed|\bnetwork\b/i;
-  const upstream = /server_error|ended before it was complete|\bincomplete\b|overloaded|rate[ _-]limit|too many requests/i;
+  const upstream = /server_error|stream ended before|before a terminal response|ended before it was complete|\bincomplete\b|overloaded|rate[ _-]limit|too many requests/i;
   return transport.test(message) || transport.test(code) || upstream.test(message);
 }
 

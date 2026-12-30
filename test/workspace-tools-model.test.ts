@@ -255,13 +255,19 @@ function runtime(mode: WorkspaceMode = "virtual_overlay"): ToolRuntimeContext {
 
 describe("role-scoped tools", () => {
   it("hides foreground mutations in fork_only while work retains its grants", () => {
-    const caps: Capability[] = [...capabilities, { kind: "exec.bash", network: false }];
+    const caps: Capability[] = [...capabilities, { kind: "exec.bash", network: true }];
     function names(role: BranchRole, foregroundWriteMode: "fork_only" | "auto_fold") {
       return createToolRegistry({ foregroundWriteMode }).getToolsForBranch({
         role, capabilities: caps, forkMode: "model_assisted", depth: role === "main" ? 0 : 1,
       }).map(tool => tool.name);
     }
-    const all = ["read", "ls", "find", "grep", "write", "edit", "bash", "fork"];
+    const all = ["read", "write", "edit", "bash", "fork"];
+    for (const role of ["main", "work"] as const) {
+      const tools = registry.getToolsForBranch({
+        role, workspaceMode: "virtual_overlay", capabilities: caps, forkMode: "model_assisted", depth: 0,
+      });
+      assert.deepEqual(tools.map(tool => tool.name), ["read", "ls", "find", "grep", "write", "edit", "fork"]);
+    }
     assert.deepEqual(names("main", "fork_only"), ["read", "ls", "find", "grep", "fork"]);
     assert.deepEqual(names("work", "fork_only"), all);
     assert.deepEqual(names("main", "auto_fold"), all);
@@ -269,11 +275,11 @@ describe("role-scoped tools", () => {
 
   it("describes fork isolation, scope and scheduling to the model", () => {
     const tool = registry.getDefinition("fork")!.tool;
-    assert.match(tool.description, /copy-on-write.*reviewable proposal/i);
+    assert.match(tool.description, /from='here'.*from='turn_start'.*readOnly=true/);
     const { properties: props } = tool.parameters as { properties: Record<string, { description: string }> };
     assert.match(props.goal!.description, /result/);
     assert.match(props.scopePaths!.description, /workspace-relative/);
-    assert.match(props.mode!.description, /background.*immediately.*foreground.*waits/);
+    assert.match(props.mode!.description, /foreground.*default.*waits.*background.*immediately/);
   });
 
   it("projects exact role sets, gating coding, execution and fork independently", () => {
@@ -407,7 +413,7 @@ describe("role-scoped tools", () => {
     const slice = await read.execute({ path: "a", offset: 3, limit: 1 }, ctx);
     assert.equal(slice.text, "tail");
     const full = await read.execute({ path: "a" }, ctx);
-    assert.match(full.text, /^start[\s\S]+tail\n\[artifact: ar_/);
+    assert.match(full.text, /^start[\s\S]+tail\n\[\d+ bytes omitted.*read\(\{ path: "artifact:ar_/);
     assert.doesNotMatch(full.text, /�/);
     const artifactId = full.artifactRefs![0]!;
     assert.equal(ctx.store.readArtifactContent(artifactId), content.replace("end", "tail"));
@@ -424,6 +430,30 @@ describe("role-scoped tools", () => {
     assert.equal(existsSync(join(ctx.workspace.rootDir, "marker")), false);
   });
 
+  it("continues a long UTF-8 artifact line without creating another artifact", async () => {
+    const ctx = runtime();
+    ctx.readArtifact = () => ({ content: "first\n" + "茶".repeat(15) + "\nlast", secrecy: ["private"] });
+    const read = registry.getDefinition("read")!;
+    const first = await read.execute({ path: "artifact:ar_example", offset: 2 }, ctx);
+    assert.ok(first.text.startsWith("茶".repeat(10) + "\n"));
+    assert.match(first.text, /offset: 2, limit: 200, byteOffset: 30/);
+    assert.deepEqual(first.artifactRefs, ["ar_example"]);
+    const rest = await read.execute({ path: "ar_example", offset: 2, byteOffset: 30 }, ctx);
+    assert.equal(rest.text, "茶".repeat(5) + "\nlast");
+    assert.deepEqual(rest.taintAdded, ["private"]);
+  });
+
+  it("drains output beyond the shell capture limit and lets the process finish", async () => {
+    const ctx = runtime("direct");
+    ctx.branch.capabilities = ctx.identity.defaultCapabilities = [...capabilities, { kind: "exec.bash", network: true }];
+    const command = "node -e 'process.stdout.write(\"x\".repeat(9 * 1024 * 1024))' && touch finished";
+    const result = await registry.getDefinition("bash")!.execute({ command }, ctx);
+    assert.equal(result.isError, false);
+    assert.ok(existsSync(join(ctx.workspace.rootDir, "finished")));
+    const captured = ctx.store.readArtifactContent(result.artifactRefs![0]!)!;
+    assert.match(captured.slice(-80), /1048576 bytes discarded at capture limit/);
+  });
+
   for (const mode of ["direct", "worktree_copy"] as const) {
     it(`writes atomically and runs shell commands in ${mode}`, async () => {
       const ctx = runtime(mode);
@@ -434,9 +464,13 @@ describe("role-scoped tools", () => {
       const result = await bash.execute({ command: "cat dir/a" }, ctx);
       assert.deepEqual(result, { text: "world", isError: false });
       assert.deepEqual(readdirSync(join(ctx.workspace.rootDir, "dir")), ["a"]);
+      assert.deepEqual(await bash.execute({ command: "true" }, ctx), { text: "(exit 0, no output)", isError: false });
+      const timedOut = await bash.execute({ command: "sleep 3 | cat", timeoutMs: 50 }, ctx);
+      assert.equal(timedOut.isError, true);
+      assert.match(timedOut.text, /timed out after 0\.05s/);
       const failed = await bash.execute({ command: "printf '%100s' x >&2; exit 7" }, ctx);
       assert.equal(failed.isError, true);
-      assert.match(ctx.store.readArtifactContent(failed.artifactRefs![0]!)!, /x\nCommand failed \(7\)/);
+      assert.match(ctx.store.readArtifactContent(failed.artifactRefs![0]!)!, /x\n\[exit code: 7\]/);
     });
   }
 
@@ -551,6 +585,7 @@ describe("model drivers", () => {
     models.setProvider(faux.provider);
     faux.setResponses([
       assistantText("partial", { stopReason: "error", errorMessage: "the reply ended before it was complete" }),
+      assistantText("partial again", { stopReason: "error", errorMessage: "Stream ended before a terminal response" }),
       assistantText("complete"),
     ]);
     let visible = "";
@@ -563,7 +598,7 @@ describe("model drivers", () => {
     });
     assert.equal(result.message.stopReason, "stop");
     assert.equal(visible, "complete");
-    assert.equal(faux.state.callCount, 2);
+    assert.equal(faux.state.callCount, 3);
   });
 
   it("stops on permanent errors or cancellation, including cancellation during backoff", async () => {

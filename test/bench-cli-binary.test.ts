@@ -117,6 +117,16 @@ test("single task preserves multiline input, waits for its fork, and writes usag
   assert.equal(report.workWorkspaceMode, "worktree_copy");
   assert.equal(report.activity.splits, 0);
   assert.equal(report.activity.forks, 1);
+  assert.equal(report.forkTrace.length, 1);
+  assert.equal(report.forkTrace[0].role, "work");
+  assert.match(report.forkTrace[0].goal, /queue.json/);
+  assert.equal(report.toolTrace[0].toolName, "fork");
+  assert.ok(report.toolTrace.some((tool: { branchId: string }) => tool.branchId === report.forkTrace[0].branchId));
+  for (const tool of report.toolTrace) {
+    assert.deepEqual(Object.keys(tool).sort(), ["branchId", "durationMs", "isError", "toolName"]);
+    assert.ok(tool.durationMs >= 0);
+    assert.equal(tool.isError, false);
+  }
   assert.equal(report.activity.proposalsCreated, 1);
   assert.equal(report.activity.receiptsApplied, 1);
   assert.deepEqual(report.activity.branchErrors, []);
@@ -215,7 +225,7 @@ test("review regressions: chmod +x respects 0600->0700 privacy, binary overlay n
       res.writeHead(200, { "content-type": "text/event-stream" });
       if (mainCalls === 1) {
         res.end([
-          `data: ${JSON.stringify({ id: "c1", object: "chat.completion.chunk", choices: [{ index: 0, delta: { role: "assistant", tool_calls: [{ index: 0, id: "call_1", type: "function", function: { name: "fork", arguments: JSON.stringify({ goal: "fail in bg" }) } }] }, finish_reason: null }] })}`,
+          `data: ${JSON.stringify({ id: "c1", object: "chat.completion.chunk", choices: [{ index: 0, delta: { role: "assistant", tool_calls: [{ index: 0, id: "call_1", type: "function", function: { name: "fork", arguments: JSON.stringify({ goal: "fail in bg", mode: "background" }) } }] }, finish_reason: null }] })}`,
           `data: ${JSON.stringify({ id: "c1", object: "chat.completion.chunk", choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }], usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 } })}`,
           "data: [DONE]",
           "",
@@ -362,15 +372,15 @@ test("hotfix: reasoningEffort wire forwarding, absolute scopePaths normalization
         arguments: {
           goal: "Edit sub/target.txt and verify",
           scopePaths: [join(root, "sub")],
-          mode: "foreground",
+          mode: "background",
         },
       }]);
     }
     workStep++;
     if (workStep === 1) {
-      // Pass absolute workspace-contained path directly to edit & ls (previously failed with "Policy denied edit/ls")
+      // Check absolute workspace paths on a shell-enabled worker.
       return assistantToolCalls([
-        { name: "ls", arguments: { path: root } },
+        { name: "read", arguments: { path: join(root, "sub", "target.txt") } },
         {
           name: "edit",
           arguments: { path: join(root, "sub", "target.txt"), oldText: "initial", newText: "updated-" + "x".repeat(3200) },
@@ -380,7 +390,7 @@ test("hotfix: reasoningEffort wire forwarding, absolute scopePaths normalization
     if (workStep === 2) {
       return assistantToolCalls([
         { name: "read", arguments: { path: join(root, "sub", "target.txt") } },
-        { name: "ls", arguments: { path: join(base, "external-results") } },
+        { name: "read", arguments: { path: join(base, "external-results") } },
       ]);
     }
     return assistantText("Root cause fixed in sub/target.txt and verified with 12/12 passing checks.");

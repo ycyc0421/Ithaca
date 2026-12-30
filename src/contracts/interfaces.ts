@@ -213,6 +213,7 @@ export interface CreateBranchFromAnchorInput {
   budgetLimit: BudgetLimits;
   /** If true, fork does NOT inherit anchor.eventId as parentEventId (declassified handoff) */
   declassifiedStart?: boolean;
+  worldSource?: "anchor" | "parent_live";
   forkContext?: ForkContextPayload;
 }
 
@@ -328,7 +329,7 @@ export interface IthacaStore {
     mainBranch: BranchRecord;
   };
   getIdentity(identityId: string): IdentityRecord | null;
-  updateIdentityConfig(identityId: string, config: IdentityConfig, capabilities?: Capability[]): IdentityRecord;
+  updateIdentityConfig(identityId: string, config: IdentityConfig, capabilities?: Capability[], systemPrompt?: string): IdentityRecord;
   revokeScopes(
     identityId: string,
     scopes: ScopeTag[],
@@ -647,7 +648,10 @@ export interface ToolRuntimeContext {
     "createArtifact" | "getArtifact" | "readArtifactContent" | "getMemoryCard" | "listMemoryCards" | "getAncestry"
   > & Partial<Pick<IthacaStore, "readArtifactBytes">>;
   signal?: AbortSignal;
+  readArtifact?: (id: string) => { content: string; secrecy: ScopeTag[] };
   onForkRequest?: (args: {
+    from?: "here" | "current" | "turn_start";
+    readOnly?: boolean;
     goal: string;
     scopePaths?: string[];
     mode?: "background" | "foreground";
@@ -657,6 +661,8 @@ export interface ToolRuntimeContext {
     summary?: string;
     workspaceMode?: WorkspaceMode;
     patchCount?: number;
+    artifactId?: string;
+    taintAdded?: ScopeTag[];
   }>;
 }
 
@@ -679,6 +685,7 @@ export interface ToolRegistry {
   getToolsForBranch(input: {
     role: BranchRole;
     capabilities: Capability[];
+    workspaceMode?: WorkspaceMode;
     forkMode: IdentityConfig["forkMode"];
     depth: number;
   }): Tool[];
@@ -748,6 +755,8 @@ export interface IthacaHarness {
     requestedCapabilities?: Capability[];
     workspaceMode?: WorkspaceMode;
     targetSurfaceId?: string;
+    worldSource?: "anchor" | "parent_live";
+    readOnly?: boolean;
     budgetLimit?: Partial<BudgetLimits>;
   }): BranchRecord;
   split(input: SplitForegroundInput): SplitForegroundResult;

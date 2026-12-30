@@ -10,7 +10,7 @@ import type {
   WorkspaceMode,
 } from "../contracts/types.ts";
 import { matchesAudience } from "./audience.ts";
-import { allowsCommand, allowsPath, intersectCapability, WORKSPACE_WRITE_DENY } from "./capabilities.ts";
+import { allowsCommand, allowsPath, artifactPathId, intersectCapability, WORKSPACE_WRITE_DENY } from "./capabilities.ts";
 
 const kernelTools: Partial<Record<BranchRole, string[]>> = {
   distill: ["emit_digest", "inspect_artifact", "card_propose"],
@@ -113,7 +113,8 @@ export class DefaultPolicyEngine implements PolicyEngine {
     const allowed: TrapDecision = { kind: "allow" };
     switch (toolName) {
       case "read":
-        if (capabilities.some(cap => cap.kind === "fs.read" && allowsPath(args.path, cap.roots, cap.deny ?? []))) {
+        if (capabilities.some(cap => cap.kind === "fs.read" &&
+            (artifactPathId(args.path) || allowsPath(args.path, cap.roots, cap.deny ?? [])))) {
           return allowed;
         }
         break;

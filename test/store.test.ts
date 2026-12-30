@@ -17,6 +17,7 @@ import {
   type CreateBranchFromAnchorInput,
 } from "../src/contracts/interfaces.ts";
 import type { BranchRecord, ProposalItem, ToolInvocationRecord } from "../src/contracts/types.ts";
+import { DEFAULT_SYSTEM_PROMPT, LEGACY_DEFAULT_SYSTEM_PROMPT } from "../src/config/config.ts";
 import { sha256Hex } from "../src/contracts/ids.ts";
 import { openSqliteStore, type SqliteIthacaStore } from "../src/store/index.ts";
 
@@ -58,6 +59,19 @@ afterEach(() => {
   for (const store of stores) store.close();
   stores.clear();
   for (const dir of directories.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
+test("identity refresh migrates only the legacy default with an incoming default", () => {
+  const store = open();
+  for (const [stored, incoming, expected] of [
+    [LEGACY_DEFAULT_SYSTEM_PROMPT, DEFAULT_SYSTEM_PROMPT, DEFAULT_SYSTEM_PROMPT],
+    [LEGACY_DEFAULT_SYSTEM_PROMPT, "override", LEGACY_DEFAULT_SYSTEM_PROMPT],
+    ["custom", DEFAULT_SYSTEM_PROMPT, "custom"],
+  ] as const) {
+    const { identity } = store.bootstrapIdentity({ ...bootstrap, systemPrompt: stored });
+    store.updateIdentityConfig(identity.id, identity.config, identity.defaultCapabilities, incoming);
+    assert.equal(store.getIdentity(identity.id)!.systemPrompt, expected);
+  }
 });
 
 function fixture(store = open()) {

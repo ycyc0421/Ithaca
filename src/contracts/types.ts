@@ -345,6 +345,7 @@ export interface ForkContextPayload {
   workspaceBaseline?: Record<string, string>;
   goal: string;
   workInstructions?: string;
+  workMode?: "direct" | "isolated" | "read_only";
   injectedCardIds: string[];
   injectedCardSnippets: Array<{
     cardId: string;
@@ -505,6 +506,7 @@ export interface ProposalItem {
   scopeTags: ScopeTag[];
   cardDraft?: ProposalCardDraft;
   patchDraft?: ProposalPatchDraft;
+  artifactRef?: string;
   decision: ProposalItemDecisionState;
   adoptedReceiptId: string | null;
   errorText?: string | null;

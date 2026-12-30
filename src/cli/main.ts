@@ -222,7 +222,11 @@ async function runTask(
 ) {
   const started = Date.now();
   const calls: Extract<HarnessEvent, { type: "model_usage" }>[] = [];
+  const toolTrace: { branchId: string; toolName: string; durationMs: number; isError: boolean }[] = [];
+  const forkTrace: { branchId: string; role: string; goal: string | null }[] = [];
+  const runningTools = new Map<string, { started: number; entry: typeof toolTrace[number] }>();
   const activity = {
+    interruptions: 0,
     forks: 0, splits: 0, compactions: 0, proposalsCreated: 0, receiptsApplied: 0, openProposals: 0,
     branchErrors: [] as { branchId: string; message: string }[],
   };
@@ -231,7 +235,33 @@ async function runTask(
   const unsubscribe = harness.onEvent(event => {
     switch (event.type) {
       case "model_usage": calls.push(event); break;
-      case "branch_forked": activity.forks++; break;
+      case "branch_forked":
+        activity.forks++;
+        forkTrace.push({ branchId: event.branchId, role: event.role, goal: event.goal });
+        break;
+      case "tool_started": {
+        const entry = { branchId: event.branchId, toolName: event.toolName, durationMs: 0, isError: true };
+        toolTrace.push(entry);
+        runningTools.set(event.invocationId, { started: performance.now(), entry });
+        break;
+      }
+      case "tool_completed": {
+        const tool = runningTools.get(event.invocationId);
+        if (tool) {
+          tool.entry.durationMs = Math.round(performance.now() - tool.started);
+          tool.entry.isError = event.isError;
+          runningTools.delete(event.invocationId);
+        }
+        break;
+      }
+      case "turn_interrupted":
+        activity.interruptions++;
+        for (const [id, tool] of runningTools) {
+          if (tool.entry.branchId !== event.branchId) continue;
+          tool.entry.durationMs = Math.round(performance.now() - tool.started);
+          runningTools.delete(id);
+        }
+        break;
       case "foreground_split": activity.splits++; break;
       case "compaction_started": activity.compactions++; break;
       case "proposal_created": activity.proposalsCreated++; break;
@@ -283,7 +313,7 @@ async function runTask(
     const result = {
       ok, error: effectiveError, finalReply: answer ?? null, model: model.provider + "/" + model.modelId, workspaceRoot: state.workspaceRoot,
       workWorkspaceMode: harness.workWorkspaceMode, foregroundWriteMode: state.config.foregroundWriteMode,
-      proposalJoinMode: harness.getProposalJoinMode(), durationMs: Date.now() - started, usage, activity, calls,
+      proposalJoinMode: harness.getProposalJoinMode(), durationMs: Date.now() - started, usage, activity, calls, toolTrace, forkTrace,
     };
     writeFileSync(resultPath, JSON.stringify(result, null, 2) + "\n");
   }
@@ -384,7 +414,7 @@ async function main(): Promise<void> {
     identity = store.updateIdentityConfig(identity.id, {
       ...identity.config,
       ...fullIdentityConfig,
-    }, effectiveCapabilities);
+    }, effectiveCapabilities, loadedConfig.systemPrompt);
     const surfaces = store.listSurfaces(identity.id);
     activeSurfaceId = surfaces.find((s) => s.audienceKind === "private")?.id ?? surfaces[0]?.id ?? "private";
   }

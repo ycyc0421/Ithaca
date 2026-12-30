@@ -2,6 +2,7 @@ import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node
 import { join, resolve } from "node:path";
 import { DatabaseSync, type SQLOutputValue, type StatementSync } from "node:sqlite";
 import { threadId } from "node:worker_threads";
+import { DEFAULT_SYSTEM_PROMPT, LEGACY_DEFAULT_SYSTEM_PROMPT } from "../config/config.ts";
 import { forbiddenMemoryDomain, sharesAutoFactTopic } from "../policy/auto-memory.ts";
 import { createWorkspaceView, removeResolvedPatches } from "../workspace/index.ts";
 import { canonicalJson, estimateTokens, newId, requestFingerprint, sha256Hex } from "../contracts/ids.ts";
@@ -395,7 +396,7 @@ export class SqliteIthacaStore implements IthacaStore {
     });
   }
 
-  updateIdentityConfig(id: string, config: IdentityConfig, capabilities?: Capability[]) {
+  updateIdentityConfig(id: string, config: IdentityConfig, capabilities?: Capability[], systemPrompt?: string) {
     return this.withImmediateTx(() => {
       this.run(
         "UPDATE identities SET config_json = ?, updated_at = ? WHERE id = ?",
@@ -403,6 +404,10 @@ export class SqliteIthacaStore implements IthacaStore {
         Date.now(),
         id,
       );
+      if (systemPrompt === DEFAULT_SYSTEM_PROMPT) {
+        this.run("UPDATE identities SET system_prompt = ? WHERE id = ? AND system_prompt = ?",
+          DEFAULT_SYSTEM_PROMPT, id, LEGACY_DEFAULT_SYSTEM_PROMPT);
+      }
       if (capabilities) {
         const json = JSON.stringify(capabilities);
         this.run("UPDATE identities SET default_capabilities_json = ? WHERE id = ?", json, id);
@@ -1042,18 +1047,22 @@ export class SqliteIthacaStore implements IthacaStore {
     return this.withImmediateTx(() => {
       const { identityId, surfaceId } = input;
       const anchor = assertOwner(identityId, this.require("anchors", input.anchorId));
-      if (anchor.surfaceId !== surfaceId) {
+      if (anchor.surfaceId !== surfaceId && (!input.declassifiedStart || input.capabilities.length > 0)) {
         throw new RequestConflictError(`Anchor ${anchor.id} belongs to surface ${anchor.surfaceId}`);
       }
       const surface = assertOwner(identityId, this.require("surfaces", surfaceId));
       const parent = this.branchFor(identityId, anchor.branchId);
+      let overlay: WorkspaceOverlayMap = {};
+      if (!input.declassifiedStart) {
+        overlay = input.worldSource === "parent_live" ? parent.overlay : this.inheritedOverlay(anchor);
+      }
       const child = this.insertBranch({
         ...input,
         parentBranchId: parent.id,
         originAnchorId: anchor.id,
         depth: parent.depth + 1,
-        workspaceRef: input.workspaceRef === undefined ? parent.workspaceRef : input.workspaceRef,
-        overlay: input.declassifiedStart ? {} : this.inheritedOverlay(anchor),
+        workspaceRef: input.workspaceRef === undefined && !input.declassifiedStart ? parent.workspaceRef : input.workspaceRef,
+        overlay,
         headEventId: input.declassifiedStart ? null : anchor.eventId,
         activeCheckpointEventId: input.declassifiedStart ? null : anchor.checkpointEventId,
       });

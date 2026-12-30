@@ -19,6 +19,8 @@ afterEach(() => {
 });
 
 function fixture(options: {
+  workMode?: "virtual_overlay" | "worktree_copy" | "direct";
+  foreground?: "auto_fold" | "fork_only";
   network?: boolean; legacy?: boolean; commitRoots?: string[]; autoApprove?: boolean;
 } = {}) {
   const base = mkdtempSync(join(tmpdir(), "ithaca-lifecycle-"));
@@ -47,8 +49,8 @@ function fixture(options: {
   const policy = createPolicyEngine();
   const makeHarness = (db = store, workspaceRoot = root) => createHarness({
     identityId, workspaceRoot, store: db, model, policy, projector: createProjector(policy),
-    tools: createToolRegistry({ foregroundWriteMode: "fork_only" }),
-    workWorkspaceMode: config.workWorkspaceMode, proposalJoinMode: config.proposalJoinMode, autoProposeBackground: true,
+    tools: createToolRegistry({ foregroundWriteMode: options.foreground ?? "fork_only" }),
+    workWorkspaceMode: options.workMode ?? config.workWorkspaceMode, proposalJoinMode: config.proposalJoinMode, autoProposeBackground: true,
   });
   const harness = makeHarness();
   const events: HarnessEvent[] = [];
@@ -276,6 +278,9 @@ test("live path revocation fences the old shell and filters late changes without
   write(worker.workspaceRef!, "secret/file", "uncommitted");
   write(worker.workspaceRef!, "public", "safe");
   store.revokeScopes(identityId, ["path:secret/**"]);
+  const available = harness.project(worker.id).context.tools!.map(tool => tool.name);
+  assert.ok(!available.includes("bash"));
+  assert.ok(["ls", "find", "grep"].every(name => available.includes(name)));
   model.enqueue(bash("cat secret/file > leak"));
   await harness.runBranch(worker.id);
   assert.ok(!existsSync(join(worker.workspaceRef!, "leak")));
@@ -440,7 +445,12 @@ test("joins evict foreground reads made after fork and on both sides of a split,
     keepEventIds: [], workerGoal: "continue",
   });
   for (const file of ["b", "staged", "deleted"]) write(second.workspaceRef!, file, "v2");
-  assert.equal(harness.finalizeWorkProposal(second.id)!.status, "resolved");
+  const held = harness.finalizeWorkProposal(second.id)!;
+  assert.equal(held.status, "open");
+  harness.join({
+    proposalId: held.id, requestId: "review-after-split",
+    selections: held.items.map(item => ({ itemId: item.itemId, action: "accept" })),
+  });
   for (const id of [main.id, newForegroundBranch.id]) {
     const after = store.getBranch(id)!.overlay;
     assert.deepEqual(after, { staged: overlay.staged, deleted: overlay.deleted });
@@ -605,7 +615,14 @@ test("a virtual child retains the copied parent's net edits and original baselin
   assert.equal(view.readFile("created").content, "new");
   assert.throws(() => view.readFile("deleted"), { code: "ENOENT" });
   assert.equal(child.overlay.modified!.baseSha256, sha256Hex("v1"));
-  assert.equal(harness.finalizeWorkProposal(child.id)!.status, "resolved");
+  const proposal = harness.finalizeWorkProposal(child.id)!;
+  assert.equal(proposal.status, "open");
+  assert.equal(readFileSync(join(root, "modified"), "utf8"), "v1");
+  assert.ok(existsSync(join(root, "deleted")));
+  harness.join({
+    proposalId: proposal.id, requestId: "review-nested",
+    selections: proposal.items.map(item => ({ itemId: item.itemId, action: "accept" })),
+  });
   assert.equal(readFileSync(join(root, "modified"), "utf8"), "v2");
   assert.ok(!existsSync(join(root, "deleted")));
 });
@@ -641,4 +658,207 @@ test("an inherited overlay directory takes precedence over a newly added source 
   assert.ok(lstatSync(join(worker.workspaceRef!, "alias")).isDirectory());
   assert.equal(readFileSync(join(worker.workspaceRef!, "alias/new"), "utf8"), "staged");
   assert.ok(!existsSync(join(root, "real/new")));
+});
+
+for (const workMode of ["virtual_overlay", "worktree_copy"] as const) {
+  test(`turn_start keeps the new user message but reads live ${workMode} files without proposing them`, async () => {
+    const { root, main, harness, store, model, identityId } = fixture({ workMode, foreground: "auto_fold" });
+    write(root, "target", "original");
+    const request = "Turn 2\ncheck this exact request — 原文";
+    const report = "verification ".repeat(500) + "\nreport end";
+    model.enqueueForRole("main", assistantText("First reply"),
+      assistantToolCalls([{ name: "write", arguments: { path: "target", content: "live staged version" } }]),
+      assistantToolCalls([{ name: "fork", arguments: { goal: "audit", from: "turn_start" } }]),
+      assistantText("Reviewed"));
+    model.enqueueForRole("work",
+      assistantToolCalls([
+        { name: "read", arguments: { path: "target" } },
+        { name: "write", arguments: { path: "target", content: "clobber" } },
+        { name: "fork", arguments: { goal: "recurse" } },
+        ...(workMode === "worktree_copy" ? [{ name: "bash", arguments: { command: "touch cache" } }] : []),
+      ]), assistantText(report));
+    await harness.submitUserMessage({ surfaceId: main.surfaceId, text: "Turn 1" });
+    await harness.submitUserMessage({ surfaceId: main.surfaceId, text: request });
+    const workers = model.capturedCalls.filter(call => call.branch.role === "work");
+    const first = workers[0]!;
+    const messages = first.projected.context.messages;
+    assert.ok(messages.some(m => m.role === "user" && m.content === request));
+    assert.match(JSON.stringify(messages), /First reply/);
+    assert.doesNotMatch(JSON.stringify(messages), /live staged version|Staged target/);
+    assert.match(String(messages.at(-1)!.content), /^Read-only verification branch.*\n<fork_context>/);
+    assert.equal(first.sessionId, first.branch.id);
+    assert.equal(first.disableContinuation, false);
+    assert.deepEqual(first.branch.capabilities.map(cap => cap.kind),
+      workMode === "worktree_copy" ? ["fs.read", "exec.bash"] : ["fs.read"]);
+    const results = workers[1]!.projected.context.messages.filter(m => m.role === "toolResult");
+    assert.match(JSON.stringify(results[0]), /live staged version/);
+    assert.equal(results[1]!.isError, true);
+    assert.equal(results[2]!.isError, true);
+    if (workMode === "worktree_copy") {
+      assert.equal(results[3]!.isError, false);
+      assert.equal(existsSync(first.branch.workspaceRef!), false);
+    }
+    assert.equal(readFileSync(join(root, "target"), "utf8"), "original");
+    assert.ok(!existsSync(join(root, "cache")));
+    assert.deepEqual(store.listProposals(identityId, { branchId: first.branch.id }), []);
+    const forkResult = store.getAncestry(store.getBranch(main.id)!.headEventId!).findLast(e => e.kind === "tool_result")!;
+    assert.match(JSON.stringify(forkResult.payload), /full report: artifact:ar_/);
+    assert.equal(store.readArtifactContent(forkResult.artifactRefs[0]!), report);
+    model.enqueueForRole("main", assistantToolCalls([{
+      name: "read", arguments: { path: "artifact:" + forkResult.artifactRefs[0], offset: 2 },
+    }]));
+    await harness.submitUserMessage({ surfaceId: main.surfaceId, text: "Read the end" });
+    assert.match(JSON.stringify(model.capturedCalls.at(-1)!.projected.context.messages.at(-1)), /report end/);
+  });
+}
+
+test("each here fork includes every closed observation, with stable main prefix during background work", async () => {
+  const { root, main, harness, model } = fixture({ workMode: "virtual_overlay", foreground: "auto_fold" });
+  write(root, "a", "early observation");
+  write(root, "b", "late observation");
+  const gate = Promise.withResolvers<void>();
+  model.enqueueForRole("main",
+    assistantToolCalls([{ name: "read", arguments: { path: "a" } }]),
+    assistantToolCalls([{ name: "fork", arguments: { goal: "first", mode: "background" } }]),
+    assistantToolCalls([{ name: "read", arguments: { path: "b" } }]),
+    assistantToolCalls([{ name: "fork", arguments: { goal: "second", from: "current" } }]),
+    assistantText("finished"));
+  model.enqueueForRole("work", async () => {
+    await gate.promise;
+    return assistantText("background report");
+  }, assistantText("foreground report"));
+  try {
+    await harness.submitUserMessage({ surfaceId: main.surfaceId, text: "Observe" });
+    const [first, second] = model.capturedCalls.filter(c => c.branch.role === "work");
+    assert.match(JSON.stringify(first!.projected.context.messages), /early observation/);
+    assert.match(JSON.stringify(second!.projected.context.messages), /early observation.*late observation/);
+    const calls = model.capturedCalls.filter(c => c.branch.id === main.id);
+    for (const [i, call] of calls.entries()) {
+      const previous = calls[i - 1]?.projected.context.messages ?? [];
+      assert.deepEqual(call.projected.context.messages.slice(0, previous.length), previous);
+      assert.doesNotMatch(JSON.stringify(call.projected.context.messages), /<active_work>/);
+    }
+    assert.match(JSON.stringify(calls.at(-1)!.projected.context.messages), /foreground report/);
+  } finally {
+    gate.resolve();
+    await harness.waitForBackgroundWork();
+  }
+});
+
+test("nested verification reads its parent's live copy, with current taint and no baseline auto-join", async () => {
+  const { root, harness, store, model, identityId, fork } = fixture();
+  write(root, "note", "host");
+  const parent = fork();
+  assert.deepEqual(parent.taint, []);
+  model.enqueueForBranch(parent.id, bash("echo changed > note"),
+    assistantToolCalls([{ name: "fork", arguments: { goal: "audit child", from: "turn_start" } }]),
+    assistantToolCalls([{ name: "fork", arguments: { goal: "nested edits" } }]),
+    assistantText("outer done"));
+  model.enqueueForRole("work", bash("cat note && touch cache"), assistantText("checked"),
+    bash("touch nested"), assistantText("nested done"));
+  await harness.runBranch(parent.id);
+  const children = store.listBranches(identityId).filter(branch => branch.parentBranchId === parent.id);
+  assert.equal(children.length, 2);
+  const [audit, nested] = children as [BranchRecord, BranchRecord];
+  assert.ok(audit.taint.includes("audience:private"));
+  const first = model.capturedCalls.find(call => call.branch.id === audit.id)!;
+  assert.ok(first.branch.taint.includes("audience:private"));
+  assert.doesNotMatch(JSON.stringify(first.projected.context.messages), /echo changed/);
+  assert.match(JSON.stringify(harness.project(audit.id).context.messages), /changed/);
+  assert.ok(!existsSync(audit.workspaceRef!));
+  assert.deepEqual(store.listProposals(identityId, { branchId: audit.id }), []);
+  assert.equal(store.listProposals(identityId, { branchId: nested.id })[0]!.status, "open");
+  assert.equal(readFileSync(join(root, "note"), "utf8"), "host");
+  assert.ok(!existsSync(join(root, "nested")));
+  assert.ok(!existsSync(join(parent.workspaceRef!, "cache")));
+});
+
+test("direct read-only forks cannot run a shell or mutate the live project", async () => {
+  const { harness, model, main, store, identityId } = fixture({ workMode: "direct" });
+  model.enqueueForRole("main", assistantToolCalls([{
+    name: "fork", arguments: { goal: "inspect", readOnly: true, mode: "background" },
+  }]));
+  model.enqueueForRole("work", assistantText("direct review"));
+  await harness.submitUserMessage({ surfaceId: main.surfaceId, text: "Verify" });
+  const worker = model.capturedCalls.find(call => call.branch.role === "work")!;
+  assert.deepEqual(worker.projected.context.tools?.map(tool => tool.name), ["read", "ls", "find", "grep"]);
+  assert.match(JSON.stringify(model.capturedCalls.at(-1)!.projected.context.messages), /direct review/);
+  assert.deepEqual(store.listProposals(identityId), []);
+});
+
+test("large bash output finishes, paginates through read and stays private across surfaces", async () => {
+  const { harness, model, main, store, identityId, fork } = fixture();
+  const worker = fork();
+  model.enqueueForBranch(worker.id,
+    bash("node -e 'console.log((\"x\".repeat(100) + \"\\n\").repeat(20000) + \"terminal marker\")'"),
+    assistantText("printed"));
+  await harness.runBranch(worker.id);
+  const output = store.getAncestry(store.getBranch(worker.id)!.headEventId!).findLast(e => e.kind === "tool_result")!;
+  const id = output.artifactRefs[0]!;
+  assert.ok(store.getArtifact(id)!.byteLength > 1.5 * 1024 * 1024);
+  assert.match(JSON.stringify(output.payload), /"isError":false/);
+  assert.match(store.readArtifactContent(id)!, /terminal marker\n$/);
+  const page = assistantToolCalls([{ name: "read", arguments: { path: "artifact:" + id, offset: 20001, limit: 1 } }]);
+  model.enqueueForRole("main", page, assistantText("read"), page, assistantText("denied"));
+  await harness.submitUserMessage({ surfaceId: main.surfaceId, text: "Show the end" });
+  assert.match(JSON.stringify(model.capturedCalls.at(-1)!.projected.context.messages.at(-1)), /terminal marker/);
+  const { surface } = store.createSurface({
+    identityId, id: "group:lab", audienceKind: "group", allowedScopes: ["public", "audience:group:lab"],
+  });
+  await harness.submitUserMessage({ surfaceId: surface.id, text: "Show the end" });
+  const denied = JSON.stringify(model.capturedCalls.at(-1)!.projected.context.messages);
+  assert.match(denied, /Artifact unavailable/);
+  assert.doesNotMatch(denied, /terminal marker/);
+  const group = harness.fork(harness.anchor(worker.id).id, {
+    goal: "public review", targetSurfaceId: surface.id, workspaceMode: "worktree_copy", worldSource: "parent_live",
+  });
+  assert.deepEqual(group.capabilities, []);
+  assert.deepEqual(group.overlay, {});
+  assert.deepEqual(readdirSync(group.workspaceRef!), []);
+  assert.doesNotMatch(JSON.stringify(harness.project(group.id).context), /terminal marker/);
+});
+
+test("artifact reads enforce UTF-8, identity ownership and live revocation", async () => {
+  const { harness, model, main, store, identityId } = fixture();
+  const identity = store.getIdentity(identityId)!;
+  const other = store.bootstrapIdentity({
+    name: "Other", systemPrompt: "Other", config: identity.config,
+    defaultCapabilities: identity.defaultCapabilities, budgetLimit: identity.budgetLimit,
+  });
+  const artifact = (branch: BranchRecord, content: string | Buffer, secrecy: string[] = []) =>
+    store.createArtifact({
+      identityId: branch.identityId, branchId: branch.id, content, secrecy,
+      kind: "tool_output", evidenceKind: "tool_observation",
+    }).id;
+  const foreign = artifact(other.mainBranch, "foreign data");
+  const invalid = artifact(main, Buffer.from([0xff, 0xfe]));
+  const revoked = artifact(main, "revoked data", ["audience:private"]);
+  store.revokeScopes(identityId, ["audience:private"]);
+  model.enqueueForBranch(main.id, assistantToolCalls([foreign, invalid, revoked].map(id => ({
+    name: "read", arguments: { path: id },
+  }))));
+  await harness.runBranch(main.id);
+  const results = store.getAncestry(store.getBranch(main.id)!.headEventId!)
+    .filter(event => event.kind === "tool_result").map(event => JSON.stringify(event.payload));
+  assert.equal(results.length, 3);
+  assert.match(results[0]!, /Artifact unavailable/);
+  assert.match(results[1]!, /Expected a UTF-8 text artifact/);
+  assert.match(results[2]!, /Artifact unavailable/);
+  assert.doesNotMatch(results.join(""), /foreign data|revoked data/);
+});
+
+test("background verification delivers the report to the parent and discards scratch files", async () => {
+  const { main, model, store, harness, identityId, root } = fixture();
+  model.enqueueForBranch(main.id, assistantToolCalls([{
+    name: "fork", arguments: { goal: "audit", mode: "background", readOnly: true },
+  }]));
+  model.enqueueForRole("work", bash("touch scratch"), assistantText("review complete"));
+  await harness.submitUserMessage({ surfaceId: main.surfaceId, text: "Audit" });
+  await harness.waitForBackgroundWork();
+  const child = store.listBranches(identityId, { role: "work" })[0]!;
+  assert.ok(!existsSync(child.workspaceRef!));
+  assert.ok(!existsSync(join(root, "scratch")));
+  assert.deepEqual(store.listProposals(identityId), []);
+  await harness.submitUserMessage({ surfaceId: main.surfaceId, text: "Results?" });
+  assert.match(JSON.stringify(model.capturedCalls.at(-1)!.projected.context.messages), /review complete/);
 });

@@ -567,10 +567,10 @@ describe("Background Async Compaction & Streamlined Work Finalization", () => {
           return assistantText("Updated note.txt from v1 to v2 in virtual_overlay.");
         }
         const last = input.projected.context.messages.at(-1);
-        if (last?.role === "toolResult" || (typeof last?.content === "string" && last.content.includes("<active_work>"))) {
+        if (last?.role === "toolResult") {
           return assistantText("Forked background work.");
         }
-        return assistantToolCalls([{ name: "fork", arguments: { goal: "Update note.txt" } }]);
+        return assistantToolCalls([{ name: "fork", arguments: { goal: "Update note.txt", mode: "background" } }]);
       },
     });
     writeFileSync(join(dir, "note.txt"), "v1\n", "utf8");
@@ -613,9 +613,10 @@ for (const identityId of ["id_self", "id_compact"]) {
     await harness.compact(mainBranch.id, { keepRecentEvents: 2 });
     await harness.distill(worker.id);
 
+    assert.equal(model.capturedCalls[2]!.projected.prefixDigest, model.capturedCalls[1]!.projected.prefixDigest);
     assert.deepEqual(model.capturedCalls.map(call => call.sessionId),
       [mainBranch.id, mainBranch.id, mainBranch.id, worker.id, mainBranch.id, worker.id]);
-    assert.deepEqual(model.capturedCalls.map(call => !!call.disableContinuation), [false, false, false, false, true, true]);
+    assert.deepEqual(model.capturedCalls.map(call => !!call.disableContinuation), [false, false, true, false, true, true]);
     assert.deepEqual(store.getIdentity(identityId)!.budgetUsed, {
       inputTokens: before.inputTokens + 46, outputTokens: before.outputTokens + 14,
       cacheReadTokens: before.cacheReadTokens + 10, cacheWriteTokens: before.cacheWriteTokens + 4, turns: 4,
@@ -638,4 +639,39 @@ it("enforces token and deadline limits on suffix calls before dispatch", async (
     await assert.rejects(harness.distill(child.id), /Budget exceeded/);
   }
   assert.equal(model.capturedCalls.length, 1);
+});
+
+it("commits soft compaction between closed worker rounds and schedules none after a final answer", async () => {
+  let step = 0;
+  const { dir, harness, store, mainBranch, privateSurface, model } = makeFixture({
+    softLimitTokens: 1_000, hardReserveTokens: 20_000, keepRecentTokens: 100,
+    handler: input => {
+      if (input.projected.suffixOnly) {
+        return assistantText(JSON.stringify({ summary: "Saved tool observations", activeConstraints: [], openQuestions: [] }));
+      }
+      if (input.branch.role === "main") return assistantText("Started");
+      if (input.branch.goal === "single reply") return assistantText("final ".repeat(1000));
+      if (++step <= 4) return assistantToolCalls([{ name: "read", arguments: { path: "sample" } }]);
+      return assistantText("complete");
+    },
+  });
+  writeFileSync(join(dir, "sample"), "x".repeat(2000));
+  await harness.submitUserMessage({ surfaceId: privateSurface.id, text: "Run checks" });
+  const events: HarnessEvent[] = [];
+  harness.onEvent(event => events.push(event));
+  const anchor = harness.anchor(mainBranch.id);
+  const worker = harness.fork(anchor.id, { goal: "multiple tool rounds" });
+  await harness.runBranch(worker.id);
+  await harness.waitForBackgroundWork();
+  const started = events.filter(e => e.type === "compaction_started");
+  assert.ok(started.length > 0);
+  assert.ok(started.every(e => e.mode === "async" && e.branchId === worker.id));
+  assert.ok(store.getBranch(worker.id)!.activeCheckpointEventId);
+  assert.ok(model.capturedCalls.some(call => call.branch.id === worker.id &&
+    !call.projected.suffixOnly && call.branch.activeCheckpointEventId));
+  const single = harness.fork(anchor.id, { goal: "single reply" });
+  await harness.runBranch(single.id);
+  await harness.waitForBackgroundWork();
+  assert.ok(harness.project(single.id).tokenEstimate >= 1_000);
+  assert.equal(model.capturedCalls.filter(call => call.branch.id === single.id).length, 1);
 });

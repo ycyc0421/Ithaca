@@ -1,6 +1,17 @@
-import type { Capability, WorkspaceMode } from "../contracts/types.ts";
+import type { BranchRecord, Capability, WorkspaceMode } from "../contracts/types.ts";
 
 export const WORKSPACE_WRITE_DENY = ["**/.git", "**/.git/**", "**/node_modules", "**/node_modules/**"];
+
+export function artifactPathId(path: unknown): string | undefined {
+  if (typeof path !== "string") return;
+  return /^artifact:(.+)$/.exec(path)?.[1] ?? (/^ar_[0-9a-zA-Z_-]+$/.test(path) ? path : undefined);
+}
+
+export function hasStaleShellAccess(branch: BranchRecord, revokedScopes: string[]): boolean {
+  if (branch.workspaceMode !== "worktree_copy") return false;
+  const copiedDeny = branch.capabilities.flatMap(cap => cap.kind === "fs.read" ? cap.deny ?? [] : []);
+  return revokedScopes.some(scope => scope.startsWith("path:") && !copiedDeny.includes(scope.slice(5)));
+}
 
 // Keep relative and absolute roots in separate namespaces. Never consult cwd.
 function normalize(path: string): string | undefined {

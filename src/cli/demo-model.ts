@@ -85,33 +85,21 @@ export function createDemoModelDriver(workspaceRoot: string): ScriptedModelDrive
     }
 
     // 4. Foreground Main branch behavior
-    // Ignore trailing ephemeral active_work notice when inspecting the latest turn event.
-    let effectiveLast = last;
-    for (let i = msgs.length - 1; i >= 0; i--) {
-      const m = msgs[i];
-      if (!m) continue;
-      if (m.role === "user" && typeof m.content === "string" && m.content.includes("<active_work>")) {
-        continue;
-      }
-      effectiveLast = m;
-      break;
-    }
-
-    if (effectiveLast?.role === "toolResult") {
-      const resultText = effectiveLast.content.map((c) => (c.type === "text" ? c.text : "")).join("");
-      if (effectiveLast.toolName === "fork") {
+    if (last?.role === "toolResult") {
+      const resultText = last.content.map((c) => (c.type === "text" ? c.text : "")).join("");
+      if (last.toolName === "fork") {
         return assistantText(
           `Started background work (${resultText}). Foreground is free—we can keep talking, or run \`/jobs\` & \`/review\` once it finishes.`,
         );
       }
-      return assistantText(`Tool \`${effectiveLast.toolName}\` result:\n\n\`\`\`\n${resultText}\n\`\`\``);
+      return assistantText(`Tool \`${last.toolName}\` result:\n\n\`\`\`\n${resultText}\n\`\`\``);
     }
 
     const userText =
-      effectiveLast && typeof effectiveLast.content === "string"
-        ? effectiveLast.content
-        : effectiveLast
-          ? JSON.stringify(effectiveLast.content)
+      last && typeof last.content === "string"
+        ? last.content
+        : last
+          ? JSON.stringify(last.content)
           : "";
     const lower = userText.toLowerCase();
 
@@ -119,7 +107,7 @@ export function createDemoModelDriver(workspaceRoot: string): ScriptedModelDrive
       const tools = input.projected.context.tools?.map((t) => t.name) ?? [];
       if (tools.includes("fork")) {
         return assistantToolCalls([
-          { name: "fork", arguments: { goal: "Inspect queue.json and benchmark 4-way concurrency" } },
+          { name: "fork", arguments: { goal: "Inspect queue.json and benchmark 4-way concurrency", mode: "background" } },
         ]);
       }
       return assistantToolCalls([{ name: "read", arguments: { path: "queue.json" } }]);
