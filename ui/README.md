@@ -3,7 +3,8 @@
 > 书桌，而不是分支 — a window is a desk the human sets up, not a branch Ithaca grows.
 
 A calm, typographic web front end for `ithaca serve`. Vite + React + TypeScript and
-hand-written CSS, with no component library and no Electron.
+hand-written CSS, with no component library. The same build runs in a browser tab or inside
+the thin native shell in `../desktop` (`ithaca app`).
 
 ## Run it
 
@@ -32,6 +33,7 @@ Open `?token=<t>` once and the UI redirects to `/auth/bootstrap`, which swaps th
 | `src/state/ledger.ts` | Pure reducer merging snapshot, optimistic turns and SSE streams into rows |
 | `src/lib/review.ts` | Non-destructive letter (Proposal) review: only explicit accept/reject are sent |
 | `src/lib/provenance.ts` | `想起` (you said/confirmed) · `我猜` (inference) · `依据` (observation/receipt) |
+| `src/platform/desktop.ts` | DesktopBridge: native folder picker, Desk windows, folder drop, window chrome, OS notifications — each with a browser fallback |
 | `src/lib/presence.ts` | Cross-window presence: private notifications hush while an audience desk is on screen |
 | `src/components/` | Title bar, bookshelf + desk creator + folder browser, timeline, composer, four-page drawer |
 | `src/styles/` | Paper & ink tokens (day / night / audience-cool) and page styles |

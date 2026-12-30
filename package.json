@@ -20,7 +20,11 @@
     "ui:dev": "pnpm --dir ui run dev",
     "ui:build": "pnpm --dir ui run build",
     "ui:typecheck": "pnpm --dir ui run typecheck",
-    "ui:test": "pnpm --dir ui run test"
+    "ui:test": "pnpm --dir ui run test",
+    "desktop": "node src/cli/main.ts app",
+    "desktop:build": "pnpm --dir desktop run build",
+    "desktop:typecheck": "pnpm --dir desktop run typecheck",
+    "desktop:test": "pnpm --dir desktop run test"
   },
   "dependencies": {
     "@earendil-works/pi-ai": "^1.12.0",

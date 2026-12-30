@@ -8,6 +8,9 @@ import "./styles/base.css";
 import "./styles/page.css";
 import "./styles/overlays.css";
 import { App } from "./App.tsx";
+import { applyDesktopChrome } from "./platform/desktop.ts";
+
+applyDesktopChrome();
 
 createRoot(document.getElementById("root")!).render(
   <StrictMode>

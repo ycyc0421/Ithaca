@@ -26,7 +26,7 @@ export interface DeskSignal {
 }
 
 /** Events after which the cold snapshot is re-read (debounced). */
-const REFETCH_ON = new Set([
+const REFETCH_ON = new Set<DeskEvent["type"]>([
   "foreground_split",
   "checkpoint_committed",
   "receipt_applied",
@@ -39,6 +39,7 @@ const REFETCH_ON = new Set([
   "assistant_message",
   "turn_interrupted",
   "compaction_started",
+  "compaction_discarded",
   "branch_error",
   "tool_completed",
 ]);
@@ -126,7 +127,7 @@ export function useDesk(deskId: string, opts: { onSignal?: (s: DeskSignal) => vo
 
   const handleEvent = useCallback(
     (env: DeskEnvelope) => {
-      const ev = env.event as DeskEvent & { originDeskId?: string };
+      const ev = env.event;
       const origin = ev.originDeskId ?? env.deskId;
       const foreign = Boolean(origin && origin !== deskId);
 
@@ -134,6 +135,10 @@ export function useDesk(deskId: string, opts: { onSignal?: (s: DeskSignal) => vo
 
       const current = deskRef.current;
       switch (ev.type) {
+        case "compaction_discarded": {
+          if (!foreign) setDesk((d) => d?.foregroundBranchId === ev.branchId ? { ...d, isCompacting: false } : d);
+          break;
+        }
         case "tool_started": {
           const e = ev as Extract<DeskEvent, { type: "tool_started" }>;
           if (current && e.branchId === current.foregroundBranchId) setLiveTool({ branchId: e.branchId, toolName: e.toolName });
@@ -198,7 +203,10 @@ export function useDesk(deskId: string, opts: { onSignal?: (s: DeskSignal) => vo
     const es = new EventSource(api.eventsUrl(deskId), { withCredentials: true });
     es.onopen = () => {
       setConnected(true);
-      if (opened) scheduleRefetch(0); // reconnect: we may have missed events
+      if (opened) {
+        scheduleRefetch(0);
+        optsRef.current.onDesksChanged?.();
+      }
       opened = true;
     };
     es.onerror = () => setConnected(false);

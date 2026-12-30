@@ -154,6 +154,20 @@ node src/cli/main.ts --init-config
 | `/mode <mode>` / `/model [provider/id]` | 切换 `model_assisted` / `harness_driven` 或热切换模型 |
 | `/config [init]` / `/auth [list\|set\|remove]` | 查看/初始化 `~/.ithaca` 配置与管理 `0600` 凭证 |
 
+### 书房：Web 与原生桌面窗口
+
+```bash
+pnpm run ui:build && pnpm run desktop:build   # 首次运行 ithaca app 时也会自动构建
+ithaca app ~/projects/foo        # 原生 Electron 窗口：每张书桌一个窗口（再次运行则聚焦/新开）
+ithaca app --demo                # 离线演示数据
+ithaca web --app                 # 不装 Electron：用 Chrome/Edge 的无边框窗口打开
+```
+
+`ithaca app` 依次寻找 Electron：`$ITHACA_ELECTRON_PATH` → `desktop/node_modules/electron/dist`
+（`pnpm --dir desktop run download-electron`）→ `PATH` 上的 `electron` → macOS `/Applications/Electron.app`。
+`pnpm install` 只装 Electron 的类型定义，不下载 120 MB 二进制。完整安装包（AppImage / deb / dmg / exe，
+内含 `bun build --compile` 单文件 sidecar）：`pnpm --dir desktop run dist`。
+
 ---
 
 ## 核心文档与代码结构

@@ -1,0 +1,39 @@
+{
+  "$schema": "https://raw.githubusercontent.com/electron-userland/electron-builder/master/packages/app-builder-lib/scheme.json",
+  "appId": "dev.ithaca.desktop",
+  "productName": "Ithaca",
+  "executableName": "ithaca-desktop",
+  "copyright": "Ithaca contributors",
+  "directories": {
+    "output": "release"
+  },
+  "files": ["dist/**", "package.json"],
+  "extraResources": [
+    { "from": "build/sidecar", "to": "sidecar" },
+    { "from": "build/ui", "to": "ui" }
+  ],
+  "asar": true,
+  "linux": {
+    "target": ["AppImage", "deb"],
+    "category": "Development",
+    "executableName": "ithaca-desktop",
+    "synopsis": "Personal Study — desks, not branches",
+    "desktop": {
+      "entry": {
+        "Name": "Ithaca",
+        "StartupWMClass": "ithaca"
+      }
+    }
+  },
+  "mac": {
+    "target": ["dmg"],
+    "category": "public.app-category.developer-tools"
+  },
+  "win": {
+    "target": ["nsis"]
+  },
+  "nsis": {
+    "oneClick": true,
+    "perMachine": false
+  }
+}
