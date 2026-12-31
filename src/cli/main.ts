@@ -258,8 +258,11 @@ async function runTask(
   usage.totalInputTokens = usage.inputUncachedTokens + usage.cacheReadTokens + usage.cacheWriteTokens;
   const firstBranchError = activity.branchErrors[0];
   const effectiveError = error ?? (firstBranchError ? `${firstBranchError.branchId}: ${firstBranchError.message}` : undefined);
+  const backgroundBudgetExceeded = !budgetExceeded && activity.branchErrors.some(
+    entry => /deadline exceeded|budget exceeded|turn limit .* exceeded/i.test(entry.message),
+  );
   const ok = effectiveError === undefined && completed;
-  const terminalReason = ok ? "completed" : budgetExceeded ? "budget_exceeded"
+  const terminalReason = ok ? "completed" : (budgetExceeded || backgroundBudgetExceeded) ? "budget_exceeded"
     : !effectiveError && activity.interruptions > 0 ? "interrupted" : "error";
   if (answer) console.log(answer);
   for (const receipt of receipts) console.log(receipt);

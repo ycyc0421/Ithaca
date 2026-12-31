@@ -506,6 +506,11 @@ test("nested <subdir>/.git orphan baseline is T10/T11-sound under both worktree_
       });
       assert.equal(existsSync(join(childWt, "generals_agent/.git")), true);
       assert.equal(runGitPlain(join(childWt, "generals_agent"), ["rev-list", "--count", "HEAD"]).trim(), "1");
+      // Even though parent wt had uncommitted v2, child's nested .git HEAD baseline stays at original v1 so cumulative diff applies cleanly!
+      writeFile(childWt, "generals_agent/bot.py", "def step():\n    return 'v3'\n");
+      const cumulativePatch = runGitPlain(join(childWt, "generals_agent"), ["diff", "--binary", "--", "bot.py"]);
+      assert.match(cumulativePatch, /-    return 'v1'/);
+      assert.match(cumulativePatch, /\+    return 'v3'/);
       assert.equal(removeWorktreeDirectory(childWt, childId), true);
     }
 

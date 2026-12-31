@@ -3,7 +3,7 @@ import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   chmodSync, closeSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync,
-  readlinkSync, readSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync,
+  readlinkSync, readSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
@@ -197,6 +197,92 @@ function runGit(gitBinary: string, cwd: string, args: string[]) {
     encoding: "utf8",
     timeout: 60_000,
   });
+}
+
+function runGitBuffer(gitBinary: string, cwd: string, args: string[]) {
+  return spawnSync(gitBinary, [...HARDENED_GIT_CONFIG_ARGS, ...args], {
+    cwd,
+    env: sanitizedGitEnv(),
+    maxBuffer: LARGE_FILE_THRESHOLD_BYTES + 1024 * 1024,
+    timeout: 60_000,
+  });
+}
+
+function initializeNestedOrphanGitBaseline(opts: {
+  originSubdir: string;
+  targetSubdir: string;
+  subdirPrefix: string;
+  subdirLargeFiles: string[];
+  gitBinary: string;
+  includeNodeModules: boolean;
+  readable: (rel: string) => boolean;
+}): string | null {
+  const { originSubdir, targetSubdir, subdirPrefix, subdirLargeFiles, gitBinary, includeNodeModules, readable } = opts;
+  const lsRes = runGitBuffer(gitBinary, originSubdir, ["ls-tree", "-r", "-z", "--full-tree", "HEAD"]);
+  if (lsRes.error || lsRes.status !== 0 || !Buffer.isBuffer(lsRes.stdout)) {
+    // Source nested repo has no HEAD commit (e.g. unborn branch); fall back to current filtered tree.
+    return initializeOrphanGitRepo(targetSubdir, subdirLargeFiles, gitBinary);
+  }
+  const largeSet = new Set(subdirLargeFiles);
+  const stageParent = dirname(dirname(targetSubdir));
+  const stageDir = mkdtempSync(join(stageParent, ".ithaca-gitstage-"));
+  try {
+    const entries = lsRes.stdout.toString("utf8").split("\0").filter(Boolean);
+    const pendingLinks: Array<{ innerRel: string; target: string }> = [];
+    for (const entry of entries) {
+      const tabIdx = entry.indexOf("\t");
+      if (tabIdx <= 0) continue;
+      const meta = entry.slice(0, tabIdx).trim().split(/\s+/);
+      const innerRel = entry.slice(tabIdx + 1);
+      const [mode, objType, objSha] = meta;
+      if (!mode || !objType || !objSha || objType !== "blob" || !innerRel) continue;
+      if (innerRel.includes("\\") || isAbsolute(innerRel) || innerRel.split("/").some(p => !p || p === "." || p === "..")) {
+        continue;
+      }
+      if (isGitSegment(innerRel) || (!includeNodeModules && isNodeModulesSegment(innerRel))) continue;
+      if (largeSet.has(innerRel)) continue;
+      const fullRel = subdirPrefix + innerRel;
+      if (!readable(fullRel)) continue;
+
+      const sizeRes = runGit(gitBinary, originSubdir, ["cat-file", "-s", objSha]);
+      const byteLen = Number(sizeRes.stdout?.trim());
+      if (sizeRes.error || sizeRes.status !== 0 || !Number.isFinite(byteLen) || byteLen > LARGE_FILE_THRESHOLD_BYTES) {
+        continue;
+      }
+      const blobRes = runGitBuffer(gitBinary, originSubdir, ["cat-file", "blob", objSha]);
+      if (blobRes.error || blobRes.status !== 0 || !Buffer.isBuffer(blobRes.stdout)) continue;
+
+      if (mode === "120000") {
+        pendingLinks.push({ innerRel, target: blobRes.stdout.toString("utf8") });
+        continue;
+      }
+      const dst = join(stageDir, innerRel);
+      mkdirSync(dirname(dst), { recursive: true });
+      writeFileSync(dst, blobRes.stdout, { mode: mode === "100755" ? 0o755 : 0o644 });
+    }
+    for (const { innerRel, target } of pendingLinks) {
+      if (!target || isAbsolute(target)) continue;
+      const dst = join(stageDir, innerRel);
+      const resolvedTarget = resolve(dirname(dst), target);
+      if (!inside(stageDir, resolvedTarget)) continue;
+      const targetInnerRel = relative(stageDir, resolvedTarget).split("\\").join("/");
+      if (!readable(subdirPrefix + targetInnerRel)) continue;
+      if (lstatSync(dst, { throwIfNoEntry: false })) continue;
+      mkdirSync(dirname(dst), { recursive: true });
+      symlinkSync(target, dst);
+    }
+
+    const head = initializeOrphanGitRepo(stageDir, subdirLargeFiles, gitBinary);
+    if (!head) return null;
+    const targetGitDir = join(targetSubdir, ".git");
+    rmSync(targetGitDir, { recursive: true, force: true });
+    renameSync(join(stageDir, ".git"), targetGitDir);
+    // Sync index to HEAD without touching targetSubdir's dirty working-tree files so `git diff` yields cumulative edits vs HEAD.
+    runGit(gitBinary, targetSubdir, ["reset", "-q", "HEAD"]);
+    return head;
+  } finally {
+    rmSync(stageDir, { recursive: true, force: true });
+  }
 }
 
 function escapeGitignorePath(rel: string): string {
@@ -550,11 +636,10 @@ export function materializeIsolatedWorktree(options: MaterializeBackendOptions):
       baseCommit = commit;
     }
   }
-  const sourceHasRootGit = parentManifest
-    ? lstatSync(join(resolve(options.workspaceRoot), ".git"), { throwIfNoEntry: false }) !== undefined
-    : lstatSync(join(source, ".git"), { throwIfNoEntry: false }) !== undefined;
+  const originRoot = parentManifest ? resolve(options.workspaceRoot) : source;
+  const sourceHasRootGit = lstatSync(join(originRoot, ".git"), { throwIfNoEntry: false }) !== undefined;
   if (gitSupported && (requestedMode === "worktree_copy" || !sourceHasRootGit)) {
-    const nestedGitRoots = discoverNestedGitRoots(source, rel => allowsPath(rel, ["."], readDeny));
+    const nestedGitRoots = discoverNestedGitRoots(originRoot, rel => allowsPath(rel, ["."], readDeny));
     nestedGitRoots.sort((a, b) => {
       const depthDiff = a.split("/").length - b.split("/").length;
       return depthDiff !== 0 ? depthDiff : compareCodeUnits(a, b);
@@ -566,7 +651,15 @@ export function materializeIsolatedWorktree(options: MaterializeBackendOptions):
       for (const rel of largeFiles) {
         if (rel.startsWith(prefix)) subdirLargeFiles.push(rel.slice(prefix.length));
       }
-      initializeOrphanGitRepo(join(dir, subdir), subdirLargeFiles, gitBinary);
+      initializeNestedOrphanGitBaseline({
+        originSubdir: join(originRoot, subdir),
+        targetSubdir: join(dir, subdir),
+        subdirPrefix: prefix,
+        subdirLargeFiles,
+        gitBinary,
+        includeNodeModules,
+        readable,
+      });
     }
   }
 

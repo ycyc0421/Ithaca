@@ -1867,10 +1867,10 @@ export class DefaultIthacaHarness implements IthacaHarness {
    * Interrupt an in-flight generation turn (e.g. Esc key in TUI) without permanently
    * cancelling the branch, returning an active foreground branch cleanly to `idle`.
    */
-  abortActiveTurn(branchId: string, reason = "Interrupted by user"): boolean {
+  abortActiveTurn(branchId: string, reason: string | Error = "Interrupted by user"): boolean {
     const controller = this.abortControllers.get(branchId) ?? this.suffixControllers.get(branchId)?.controller;
     if (!controller || controller.signal.aborted) return false;
-    controller.abort(new Error(reason));
+    controller.abort(reason instanceof Error ? reason : new Error(reason));
     return true;
   }
 
@@ -3080,7 +3080,10 @@ export class DefaultIthacaHarness implements IthacaHarness {
               });
             }
             if (mode === "foreground" || child.workspaceMode === "direct") {
-              const interrupt = () => this.abortActiveTurn(child.id);
+              const interrupt = () => this.abortActiveTurn(
+                child.id,
+                signal.reason instanceof Error ? signal.reason : "Interrupted by user",
+              );
               signal.addEventListener("abort", interrupt, { once: true });
               this.foregroundForks.add(child.id);
               try {
