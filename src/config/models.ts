@@ -110,7 +110,7 @@ function toModel(
   const obj: CustomModelEntry = typeof entry === "string" ? { id: entry } : entry;
   const reasoning = obj.reasoning ?? (obj.thinkingLevels?.some(level => level !== "off") ?? defaultReasoning);
   const thinkingLevelMap = thinkingLevelMapFor(obj) ??
-    (defaultReasoning && obj.reasoning === undefined ? { xhigh: "xhigh", max: "max" } : undefined);
+    (defaultReasoning && reasoning ? { xhigh: "xhigh", max: "max" } : undefined);
   const supportsStrictMode = api === "openai-responses" ? (obj.supportsStrictMode ?? true) : obj.supportsStrictMode;
   const compat = supportsStrictMode === undefined
     ? undefined

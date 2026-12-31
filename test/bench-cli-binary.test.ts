@@ -312,7 +312,7 @@ test("hotfix: reasoningEffort wire forwarding, absolute scopePaths normalization
         api: "openai-responses",
         baseUrl: "http://127.0.0.1:9/v1",
         allowKeyless: true,
-        models: ["chatgpt-api/gpt-6-astra"],
+        models: ["chatgpt-api/gpt-6-astra", { id: "chatgpt-api/gpt-6-astra-explicit", reasoning: true }],
       },
     },
     defaultReasoning: true,
@@ -347,6 +347,31 @@ test("hotfix: reasoningEffort wire forwarding, absolute scopePaths normalization
   assert.equal(abortedRes.message.stopReason, "aborted");
   assert.deepEqual(capturedWire?.reasoning, { effort: "xhigh", summary: "auto" });
   assert.ok(Array.isArray(capturedWire?.include) && (capturedWire.include as string[]).includes("reasoning.encrypted_content"));
+
+  let capturedMaxWire: Record<string, unknown> | undefined;
+  const maxDriver = new PiAiModelDriver(models, "max");
+  const maxAbort = new AbortController();
+  await maxDriver.complete({
+    branch: {} as never,
+    modelRef: { provider: "magpie", modelId: "chatgpt-api/gpt-6-astra-explicit" },
+    projected: {
+      context: { systemPrompt: "Test", messages: [{ role: "user", content: "hi", timestamp: 0 }], tools: [] },
+      toolChoice: "auto",
+      prefixDigest: "p",
+      tokenEstimate: 10,
+      activeCardIds: [],
+      suffixOnly: false,
+      omittedByAudienceCount: 0,
+      omittedOpenToolGroupsCount: 0,
+      checkpointBypassedForTaint: false,
+    },
+    signal: maxAbort.signal,
+    onPayload(payload) {
+      capturedMaxWire = payload as Record<string, unknown>;
+      maxAbort.abort();
+    },
+  });
+  assert.deepEqual(capturedMaxWire?.reasoning, { effort: "max", summary: "auto" });
 
   // 2. Absolute workspace-contained scopePaths normalize to relative paths; external paths don't strip fs.read/fs.write;
   //    direct-mode foreground fork returns worker summary + in-place marker; work branch runs ContextView compaction at hard limit.
