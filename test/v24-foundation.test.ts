@@ -203,7 +203,7 @@ test("workspace config modes are orthogonal, retain legacy defaults and reject r
   const load = () => loadIthacaConfig({ paths, env: {} });
   assert.equal(load().foregroundWorkspaceMode, "virtual_overlay");
   assert.equal(load().shellSurface, "s1");
-  assert.equal(load().defaultYieldMs, 120_000);
+  assert.equal(load().defaultYieldMs, 30_000);
   assert.equal(load().enableScratch, false);
   assert.equal(load().bwrapMode, "off");
   assert.equal(load().unattendedExitPolicy, "none");
@@ -251,10 +251,10 @@ test("projected isolated fork paths and delivery restrictions fit the system-pro
   const projector = createProjector(createPolicyEngine());
   const projected = projector.projectTurn(input);
   assert.ok(estimateTokens(projected.context.systemPrompt ?? "") < 500);
-  assert.match(JSON.stringify(projected.context.messages), /relative paths.*scratch-only/);
+  assert.match(JSON.stringify(projected.context.messages), /relative paths or \$PWD\/\.\.\. in your isolated working directory.*file tools remap parent workspace paths here, but bash does not.*scratch-only/);
   const fork = input.ancestryEvents[0]!;
   fork.payload = { ...forkContext, worktreeIsolated: true, bwrapRemapped: true, deliverPaths: ["src/feature.ts"] };
   const remapped = JSON.stringify(projector.projectTurn(input).context.messages);
-  assert.doesNotMatch(remapped, /Parent absolute paths/);
+  assert.doesNotMatch(remapped, /parent absolute paths/i);
   assert.match(remapped, /Deliver changes only.*src\/feature.ts/);
 });

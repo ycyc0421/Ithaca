@@ -41,7 +41,7 @@ export interface TtyBackendProbeResult {
 }
 
 export interface ProcessManagerOptions {
-  /** Default yield horizon when startSession omits yieldMs (default: 15_000 ms). */
+  /** Default yield horizon when startSession omits yieldMs (default: 30_000 ms). */
   defaultYieldMs?: number;
   /** Default heartbeat interval while waiting in continueSession (default: 5_000 ms). */
   heartbeatIntervalMs?: number;
@@ -266,7 +266,7 @@ export class ShellSessionError extends Error {
 // Constants & Helpers
 // ============================================================================
 
-const DEFAULT_YIELD_MS = 15_000;
+const DEFAULT_YIELD_MS = 30_000;
 const DEFAULT_HEARTBEAT_INTERVAL_MS = 5_000;
 const DEFAULT_TERMINATE_GRACE_MS = 1_500;
 const DEFAULT_POST_EXIT_DRAIN_MS = 250;

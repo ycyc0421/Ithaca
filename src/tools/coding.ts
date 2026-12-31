@@ -418,7 +418,7 @@ function shellDescription(surface: "s1" | "s2" | "s3", defaultYieldMs: number) {
 
 function createShellTools(options: CodingToolOptions = {}) {
   const surface = options.shellSurface ?? "s1";
-  const defaultYieldMs = options.defaultYieldMs ?? 120_000;
+  const defaultYieldMs = options.defaultYieldMs ?? 30_000;
   const enableScratch = options.enableScratch ?? false;
   async function executeShell(args: ShellArgs, ctx: ToolRuntimeContext): Promise<ToolExecutionResult> {
     if (!ctx.processManager) {

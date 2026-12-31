@@ -245,6 +245,32 @@ function initializeOrphanGitRepo(
   return head;
 }
 
+function discoverNestedGitRoots(
+  source: string,
+  allowDir: (rel: string) => boolean,
+  dir = "",
+  found: string[] = [],
+): string[] {
+  let entries;
+  try {
+    entries = readdirSync(join(source, dir), { withFileTypes: true });
+  } catch (error) {
+    if (permissionDenied(error) || (error as NodeJS.ErrnoException).code === "ENOENT") return found;
+    throw error;
+  }
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    if (entry.name === ".git" || entry.name === "node_modules") continue;
+    const rel = dir ? dir + "/" + entry.name : entry.name;
+    if (!allowDir(rel)) continue;
+    if (lstatSync(join(source, rel, ".git"), { throwIfNoEntry: false }) !== undefined) {
+      found.push(rel);
+    }
+    discoverNestedGitRoots(source, allowDir, rel, found);
+  }
+  return found;
+}
+
 function* walkDir(
   root: string,
   skipEntry: (rel: string) => boolean,
@@ -516,11 +542,31 @@ export function materializeIsolatedWorktree(options: MaterializeBackendOptions):
 
   let backend: IsolatedBackendKind = "worktree_copy";
   let baseCommit: string | null = null;
-  if (requestedMode === "git_worktree" && probeGitSupport(gitBinary)) {
+  const gitSupported = probeGitSupport(gitBinary);
+  if (requestedMode === "git_worktree" && gitSupported) {
     const commit = initializeOrphanGitRepo(dir, largeFiles, gitBinary);
     if (commit) {
       backend = "git_worktree";
       baseCommit = commit;
+    }
+  }
+  const sourceHasRootGit = parentManifest
+    ? lstatSync(join(resolve(options.workspaceRoot), ".git"), { throwIfNoEntry: false }) !== undefined
+    : lstatSync(join(source, ".git"), { throwIfNoEntry: false }) !== undefined;
+  if (gitSupported && (requestedMode === "worktree_copy" || !sourceHasRootGit)) {
+    const nestedGitRoots = discoverNestedGitRoots(source, rel => allowsPath(rel, ["."], readDeny));
+    nestedGitRoots.sort((a, b) => {
+      const depthDiff = a.split("/").length - b.split("/").length;
+      return depthDiff !== 0 ? depthDiff : compareCodeUnits(a, b);
+    });
+    for (const subdir of nestedGitRoots) {
+      if (!lstatSync(join(dir, subdir), { throwIfNoEntry: false })?.isDirectory()) continue;
+      const prefix = subdir + "/";
+      const subdirLargeFiles: string[] = [];
+      for (const rel of largeFiles) {
+        if (rel.startsWith(prefix)) subdirLargeFiles.push(rel.slice(prefix.length));
+      }
+      initializeOrphanGitRepo(join(dir, subdir), subdirLargeFiles, gitBinary);
     }
   }
 

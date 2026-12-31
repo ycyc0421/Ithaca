@@ -113,7 +113,7 @@ export type HarnessEvent =
   | { type: "foreground_split"; surfaceId: string; workerBranchId: string; newForegroundBranchId: string }
   | { type: "assistant_stream"; branchId: string; kind: "reset" | "text_delta" | "thinking_delta" | "toolcall_start"; delta?: string; toolName?: string; isForeground: boolean }
   | { type: "assistant_message"; branchId: string; eventId: string; text: string; isForeground: boolean }
-  | { type: "model_usage"; at: number; stopReason: AssistantMessage["stopReason"]; branchId: string; role: BranchRole; prefixDigest: string; inputTokens: number; outputTokens: number; reasoningTokens?: number; cacheReadTokens: number; cacheWriteTokens: number; costUsd?: number }
+  | { type: "model_usage"; at: number; startedAt?: number; stopReason: AssistantMessage["stopReason"]; branchId: string; role: BranchRole; prefixDigest: string; inputTokens: number; outputTokens: number; reasoningTokens?: number; cacheReadTokens: number; cacheWriteTokens: number; costUsd?: number }
   | { type: "turn_interrupted"; branchId: string; reason: string }
   | { type: "proposal_created"; surfaceId: string; proposalId: string; branchId: string; summary: string; itemCount: number; autoJoin: boolean }
   | { type: "proposal_held"; surfaceId: string; proposalId: string; reason: string }
@@ -459,7 +459,7 @@ export class DefaultIthacaHarness implements IthacaHarness {
     this.autoCompactBackground = options.autoCompactBackground ?? false;
     this.autoCompactOnIdle = options.autoCompactOnIdle ?? this.autoCompactBackground;
     this.shellSurface = options.shellSurface ?? "s1";
-    this.defaultYieldMs = options.defaultYieldMs ?? 120_000;
+    this.defaultYieldMs = options.defaultYieldMs ?? 30_000;
     this.enableScratch = options.enableScratch ?? false;
     this.bwrapMode = options.bwrapMode ?? "off";
     this.unattendedExitPolicy = options.unattendedExitPolicy ?? "none";
@@ -2363,7 +2363,7 @@ export class DefaultIthacaHarness implements IthacaHarness {
           }
         }
         this.emit({
-          type: "model_usage", at: usageAt, branchId: branch.id, role, stopReason: message.stopReason, prefixDigest: projected.prefixDigest,
+          type: "model_usage", at: usageAt, startedAt: callStartedAt ?? usageAt, branchId: branch.id, role, stopReason: message.stopReason, prefixDigest: projected.prefixDigest,
           ...usage, reasoningTokens, costUsd: message.usage?.cost?.total,
         });
       }
@@ -2439,6 +2439,9 @@ export class DefaultIthacaHarness implements IthacaHarness {
     }
 
     const controller = new AbortController();
+    const deadlineAt = this.effectiveDeadlineAt(initial);
+    let deadlineExceeded = false;
+    let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
     let lastAssistantEvent: EventRecord | null = null;
     let toolRounds = 0;
     let lengthContinuations = 0;
@@ -2457,6 +2460,33 @@ export class DefaultIthacaHarness implements IthacaHarness {
     const fencing = { runId: lease.runId, executionGeneration: lease.executionGeneration };
     try {
       this.abortControllers.set(branchId, controller);
+      if (deadlineAt !== null) {
+        const MAX_TIMEOUT_MS = 2_147_483_647;
+        const armDeadlineTimer = (): void => {
+          const remainingMs = deadlineAt - Date.now();
+          if (remainingMs <= 0) {
+            deadlineExceeded = true;
+            controller.abort(new BudgetExceededError("Identity deadline exceeded"));
+            return;
+          }
+          deadlineTimer = setTimeout(() => {
+            deadlineTimer = undefined;
+            if (Date.now() >= deadlineAt) {
+              deadlineExceeded = true;
+              controller.abort(new BudgetExceededError("Identity deadline exceeded"));
+            } else {
+              armDeadlineTimer();
+            }
+          }, Math.min(remainingMs, MAX_TIMEOUT_MS));
+          deadlineTimer.unref?.();
+        };
+        const remainingMs = deadlineAt - Date.now();
+        if (remainingMs <= 0) {
+          deadlineExceeded = true;
+          throw new BudgetExceededError("Identity deadline exceeded");
+        }
+        armDeadlineTimer();
+      }
       if (initial.role === "main") this.runBaselines.set(branchId, lease.branch.budgetUsed);
       this.emit({ type: "branch_status", branchId, role: lease.branch.role, runStatus: "running", goal: lease.branch.goal });
       const identity = this.requireIdentity();
@@ -2798,6 +2828,12 @@ export class DefaultIthacaHarness implements IthacaHarness {
       }
       return lastAssistantEvent;
     } catch (error) {
+      if (error instanceof BudgetExceededError) throw error;
+      if (deadlineExceeded || controller.signal.reason instanceof BudgetExceededError) {
+        throw controller.signal.reason instanceof BudgetExceededError
+          ? controller.signal.reason
+          : new BudgetExceededError("Identity deadline exceeded");
+      }
       if (!controller.signal.aborted && !(error instanceof ModelAbortedError)) throw error;
       this.emit({
         type: "turn_interrupted",
@@ -2806,6 +2842,10 @@ export class DefaultIthacaHarness implements IthacaHarness {
       });
       return null;
     } finally {
+      if (deadlineTimer !== undefined) {
+        clearTimeout(deadlineTimer);
+        deadlineTimer = undefined;
+      }
       if (this.abortControllers.get(branchId) === controller) {
         this.abortControllers.delete(branchId);
         this.runBaselines.delete(branchId);
@@ -3143,6 +3183,9 @@ export class DefaultIthacaHarness implements IthacaHarness {
         signal.throwIfAborted();
         const execResult = await def.execute(effectiveArgs, ctx);
         signal.throwIfAborted();
+        if (ctx.deadlineAt != null && Date.now() >= ctx.deadlineAt) {
+          throw new BudgetExceededError("Identity deadline exceeded");
+        }
         resultText = execResult.text;
         const yieldedSession = resultText.match(/\[sessionId: (sh_[a-zA-Z0-9]+)\]/)?.[1];
         if ((inv.toolName === "bash" || inv.toolName === "bash_session") && yieldedSession && !this.yieldedSessionIds.has(yieldedSession)) {

@@ -696,7 +696,7 @@ for (const workMode of ["virtual_overlay", "worktree_copy"] as const) {
     assert.match(
       String(messages.at(-1)!.content),
       workMode === "worktree_copy"
-        ? /^Isolated work branch.*\nUse relative paths in your isolated working directory\..*\n<fork_context>/
+        ? /^Isolated work branch.*\nUse relative paths or \$PWD\/\.\.\. in your isolated working directory.*\n<fork_context>/
         : /^Isolated work branch.*\n<fork_context>/,
     );
     const results = workers[1]!.projected.context.messages.filter(m => m.role === "toolResult");

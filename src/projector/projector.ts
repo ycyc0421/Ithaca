@@ -101,7 +101,7 @@ function renderEvent(event: EventRecord, eligibleIds: Set<string>): UserMessage 
           ? "Isolated work branch. Changes stage for join or review. No one answers questions here; a reply without a tool call ends this branch and returns your report. Report results and verification."
           : "";
       const paths = worktreeIsolated && !bwrapRemapped
-        ? "Use relative paths in your isolated working directory. Parent absolute paths refer to a separate workspace."
+        ? "Use relative paths or $PWD/... in your isolated working directory (file tools remap parent workspace paths here, but bash does not; parent absolute paths in bash refer to the unedited parent workspace)."
         : "";
       const delivery = deliverPaths === undefined ? "" : deliverPaths.length === 0
         ? "Changes are scratch-only."

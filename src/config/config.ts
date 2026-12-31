@@ -713,7 +713,7 @@ export function loadIthacaConfig(opts: {
     foregroundWorkspaceMode,
     workWorkspaceMode,
     shellSurface: opts.cliShellSurface ?? globalCfg.shellSurface ?? "s1",
-    defaultYieldMs: opts.cliDefaultYieldMs ?? globalCfg.defaultYieldMs ?? 120_000,
+    defaultYieldMs: opts.cliDefaultYieldMs ?? globalCfg.defaultYieldMs ?? 30_000,
     enableScratch: opts.cliEnableScratch ?? globalCfg.enableScratch ?? false,
     bwrapMode: opts.cliBwrapMode ?? globalCfg.bwrapMode ?? "off",
     unattendedExitPolicy: opts.cliUnattendedExitPolicy ?? globalCfg.unattendedExitPolicy ?? "none",

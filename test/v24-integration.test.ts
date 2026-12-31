@@ -300,7 +300,7 @@ test("git_worktree auto-joins deliverPaths end-to-end and emits relative-path gu
   assert.equal(readFileSync(join(root, "wal.py"), "utf8"), "after-git-worktree\n");
   assert.equal(existsSync(join(root, "scratch.tmp")), false);
   const childCall = model.capturedCalls.find(call => call.branch.role === "work")!;
-  assert.match(JSON.stringify(childCall.projected.context.messages), /Use relative paths in your isolated working directory/);
+  assert.match(JSON.stringify(childCall.projected.context.messages), /Use relative paths or \$PWD\/\.\.\. in your isolated working directory/);
   const trace = harness.getForkTrace()[0]!;
   assert.equal(trace.workspacePrep.workspaceMode, "git_worktree");
   assert.equal(trace.publication.acceptedPatchCount, 1);
