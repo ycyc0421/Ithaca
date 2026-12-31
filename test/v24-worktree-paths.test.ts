@@ -362,6 +362,8 @@ describe("git_worktree end-to-end path & strict-null regressions", () => {
     assert.equal(parentOutDuringChild, false);
     assert.equal(readFileSync(outPath, "utf8"), "isolated");
     assert.equal(existsSync(scratchPath), false);
+    assert.equal(harness.getForkTrace()[0]?.workspacePrep.escapeDetected, false);
+    assert.deepEqual(harness.getForkTrace()[0]?.workspacePrep.escapedPaths, []);
 
     const workBranch = store.listBranches(identity.id, { role: "work" })[0]!;
     const workResults = toolResults(store, workBranch.id);

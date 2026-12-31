@@ -735,6 +735,7 @@ export class DefaultIthacaHarness implements IthacaHarness {
     const task = (async () => {
       try {
         const answer = await this.runBranch(branchId);
+        this.recordWorkspaceEscape(branchId);
         this.cancelBranchCompaction(branchId, "work_completed");
         if (!answer || (answer.payload as { message: AssistantMessage }).message.stopReason === "toolUse") return;
         const finished = this.store.getBranch(branchId);
@@ -3045,6 +3046,7 @@ export class DefaultIthacaHarness implements IthacaHarness {
               try {
                 signal.throwIfAborted();
                 const answer = await this.runBranch(child.id);
+                this.recordWorkspaceEscape(child.id);
                 this.cancelBranchCompaction(child.id, "work_completed");
                 signal.throwIfAborted();
                 if (!answer || (answer.payload as { message: AssistantMessage }).message.stopReason === "toolUse") {
