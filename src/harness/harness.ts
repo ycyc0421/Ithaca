@@ -1,6 +1,6 @@
 import { isUtf8 } from "node:buffer";
-import { existsSync, readdirSync, realpathSync, statSync } from "node:fs";
-import { isAbsolute, join, relative, resolve } from "node:path";
+import { existsSync, lstatSync, readdirSync, realpathSync, statSync } from "node:fs";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import {
   branchSecrecy,
   canonicalAudienceId,
@@ -92,6 +92,12 @@ import {
   type SafeCompactionCut,
 } from "./compaction.ts";
 import { forkPromptGuidance } from "../tools/fork.ts";
+import {
+  normalizeDeliverPaths,
+  normalizeFileToolArgs,
+  normalizeScopePathsForWorkspace,
+  stripNullOptionalToolArgs,
+} from "./tool-args.ts";
 
 type UserMessageInput = Parameters<IthacaHarness["submitUserMessage"]>[0];
 type Submission = ReturnType<IthacaHarness["submitUserMessage"]>;
@@ -365,71 +371,6 @@ class IsolatedForkGroup {
   get completedEntries(): IsolatedForkGroupEntry[] {
     return this.registrations.map(item => item.entry);
   }
-}
-
-/**
- * Normalize model-supplied `fork({ scopePaths })` against the parent branch's workspace root.
- * - Absolute paths inside the workspace (e.g. `/app/vllm` under `/app`) become relative (`vllm`).
- * - If any entry equals the workspace root (`.`) or points outside the workspace root (e.g. `/results`),
- *   return `undefined` so capability attenuation inherits the parent's workspace roots cleanly instead
- *   of intersecting `.` with an external absolute path and accidentally stripping `fs.read`/`fs.write`.
- */
-const FILE_PATH_TOOLS = new Set(["read", "write", "edit", "ls", "find", "grep"]);
-
-function normalizeFileToolArgs(
-  toolName: string,
-  args: JsonObject,
-  branchRoot: string,
-): { effectiveArgs: JsonObject; externalAbsolutePath?: string } {
-  if (!FILE_PATH_TOOLS.has(toolName) || typeof args.path !== "string") {
-    return { effectiveArgs: args };
-  }
-  const trimmed = args.path.trim();
-  if (!trimmed || !isAbsolute(trimmed)) return { effectiveArgs: args };
-  const root = resolve(branchRoot);
-  const rel = relative(root, resolve(trimmed));
-  if (!rel || rel === ".") {
-    return { effectiveArgs: { ...args, path: "." } };
-  }
-  if (!rel.startsWith("..") && !isAbsolute(rel)) {
-    return { effectiveArgs: { ...args, path: rel.split("\\").join("/") } };
-  }
-  return { effectiveArgs: args, externalAbsolutePath: trimmed };
-}
-
-function normalizeScopePathsForWorkspace(scopePaths: string[] | undefined, branchRoot: string): string[] | undefined {
-  if (!scopePaths?.length) return undefined;
-  const root = resolve(branchRoot);
-  const normalized = new Set<string>();
-  for (const raw of scopePaths) {
-    const trimmed = raw.trim();
-    if (!trimmed) continue;
-    const target = isAbsolute(trimmed) ? resolve(trimmed) : resolve(root, trimmed);
-    const rel = relative(root, target);
-    if (!rel || rel === ".") return undefined;
-    if (rel.startsWith("..") || isAbsolute(rel)) return undefined;
-    normalized.add(rel.split("\\").join("/"));
-  }
-  return normalized.size > 0 ? [...normalized] : undefined;
-}
-
-function normalizeDeliverPaths(paths: string[] | undefined, capabilities: Capability[], deny: string[]): string[] | undefined {
-  if (paths === undefined) return undefined;
-  const normalized = new Set<string>();
-  const writeRoots = capabilities.flatMap(cap => cap.kind === "fs.write" ? cap.roots : []);
-  for (const raw of paths) {
-    const value = raw.trim();
-    const segments = value.split("/");
-    if (!value || value !== raw || value.includes("\\") || value.startsWith("/") ||
-        segments.some(segment => !segment || segment === ".." || segment === ".")) {
-      throw new PolicyDeniedError("deliverPaths entries must be non-empty normalized relative paths");
-    }
-    if (!allowsPath(value, writeRoots, deny)) {
-      throw new PolicyDeniedError("deliverPaths entry is outside the branch write policy: " + value);
-    }
-    normalized.add(value);
-  }
-  return [...normalized];
 }
 
 export class DefaultIthacaHarness implements IthacaHarness {
@@ -961,6 +902,17 @@ export class DefaultIthacaHarness implements IthacaHarness {
     return branch.workspaceRef && existsSync(branch.workspaceRef) ? branch.workspaceRef : this.requireWorkspaceRoot();
   }
 
+  private logicalWorkspaceRoots(): string[] {
+    if (!this.workspaceRoot) return [];
+    const lexical = resolve(this.workspaceRoot);
+    try {
+      const canonical = realpathSync(lexical);
+      return canonical !== lexical ? [lexical, canonical] : [lexical];
+    } catch {
+      return [lexical];
+    }
+  }
+
   private usesSessionOverlay(branch: BranchRecord): boolean {
     return this.sessionOverlays.has(branch.id) ||
       (branch.role === "main" && !isIsolatedWorktree(branch.workspaceMode) &&
@@ -970,7 +922,7 @@ export class DefaultIthacaHarness implements IthacaHarness {
   private makeWorkspace(branch: BranchRecord, externalFile?: string): WorkspaceView {
     const rootDir = this.workspaceRootFor(branch);
     return createWorkspaceView({
-      mode: branch.workspaceMode,
+      mode: externalFile ? "direct" : branch.workspaceMode,
       externalFile,
       rootDir,
       overlay: this.usesSessionOverlay(branch) ? this.sessionOverlays.get(branch.id) : branch.overlay,
@@ -1300,7 +1252,10 @@ export class DefaultIthacaHarness implements IthacaHarness {
     const targetSurface = this.requireSurface(opts.targetSurfaceId ?? anchor.surfaceId);
     const workspaceMode: WorkspaceMode = opts.workspaceMode ?? parent.workspaceMode;
     const parentOptions = this.worktreeOptions(parent);
-    const deliverPaths = normalizeDeliverPaths(opts.deliverPaths, parentOptions.capabilities, parentOptions.deny);
+    const deliverPaths = normalizeDeliverPaths(opts.deliverPaths, parentOptions.capabilities, parentOptions.deny, {
+      branchRoot: this.workspaceRootFor(parent),
+      logicalWorkspaceRoot: this.logicalWorkspaceRoots(),
+    });
 
     if (role === "work") {
       if (this.runBudgetLimit && parent.depth >= this.runBudgetLimit.maxDepth) {
@@ -2875,14 +2830,39 @@ export class DefaultIthacaHarness implements IthacaHarness {
   private allowsExternalFile(branch: BranchRecord, path: string, forWrite = false): boolean {
     const identity = this.requireIdentity();
     const { revokedScopes } = identity;
-    if (branch.workspaceMode !== "direct" || hasStaleShellAccess(branch, revokedScopes) ||
+    const modeAllowed = forWrite
+      ? branch.workspaceMode === "direct"
+      : branch.workspaceMode === "direct" || isIsolatedWorktree(branch.workspaceMode);
+    if (!modeAllowed || hasStaleShellAccess(branch, revokedScopes) ||
         revokedScopes.some(tag => tag.startsWith("path:"))) return false;
+    const resolved = resolve(path);
+    for (let current = resolved; current !== dirname(current); current = dirname(current)) {
+      if (lstatSync(current, { throwIfNoEntry: false })?.isSymbolicLink()) return false;
+    }
+    if (branch.workspaceMode !== "direct" && this.workspaceRoot !== null) {
+      const targets = [resolved];
+      try {
+        const canonicalTarget = realpathSync(resolved);
+        if (canonicalTarget !== resolved) targets.push(canonicalTarget);
+      } catch {
+        // Non-existent path: lexical check suffices after rejecting ancestor symlinks above.
+      }
+      for (const logicalRoot of this.logicalWorkspaceRoots()) {
+        for (const target of targets) {
+          const relToLogical = relative(logicalRoot, target);
+          if (!relToLogical || relToLogical === "." ||
+              (relToLogical !== ".." && !relToLogical.startsWith(".." + sep) && !isAbsolute(relToLogical))) {
+            return false;
+          }
+        }
+      }
+    }
     const { capabilities, deny } = this.worktreeOptions(branch);
     if (!capabilities.some(cap => cap.kind === "exec.bash" && cap.network && !cap.allow && !cap.deny?.length)) return false;
     const neededKind = forWrite ? "fs.write" : "fs.read";
     if (!capabilities.some(cap => cap.kind === neededKind && cap.roots.includes("."))) return false;
     // Apply deny rules across every prefix, suffix, and subpath of the external path.
-    const parts = path.slice(1).split("/").filter(Boolean);
+    const parts = resolved.slice(1).split("/").filter(Boolean);
     for (let i = 0; i < parts.length; i++) {
       const part = parts[i]!;
       if (part === "auth.json" || part === ".private" || part === ".ithaca") return false;
@@ -2934,16 +2914,17 @@ export class DefaultIthacaHarness implements IthacaHarness {
       return;
     }
 
+    const def = this.tools.getDefinition(inv.toolName);
+    const rawArgs = def ? stripNullOptionalToolArgs(def.tool.parameters, inv.arguments) : inv.arguments;
     this.emit({ type: "tool_started", branchId, toolName: inv.toolName, invocationId: inv.id });
     if (inv.toolName === "bash" || inv.toolName === "bash_session") {
       this.shellStats.totalBashCalls++;
-      if (typeof inv.arguments.sessionId === "string") this.shellStats.continuations++;
+      if (typeof rawArgs.sessionId === "string") this.shellStats.continuations++;
     }
     signal.throwIfAborted();
     const identity = this.requireIdentity();
     const surface = this.requireSurface(branch.surfaceId);
     const allowedTools = this.effectiveToolsForBranch(branch).map((t) => t.name);
-    const def = this.tools.getDefinition(inv.toolName);
 
     let resultText = "";
     let images: ImageContent[] = [];
@@ -2955,7 +2936,8 @@ export class DefaultIthacaHarness implements IthacaHarness {
       isError = true;
     } else {
       const branchRoot = resolve(this.workspaceRootFor(branch));
-      const normalized = normalizeFileToolArgs(inv.toolName, inv.arguments, branchRoot);
+      const logicalRoots = this.logicalWorkspaceRoots();
+      const normalized = normalizeFileToolArgs(inv.toolName, rawArgs, branchRoot, logicalRoots);
       const { externalAbsolutePath } = normalized;
       const skill = inv.toolName === "read" && externalAbsolutePath
         ? this.skillsFor({ branch, identity, surface })?.external.get(externalAbsolutePath) : undefined;
@@ -2965,7 +2947,7 @@ export class DefaultIthacaHarness implements IthacaHarness {
       const useExternal = externalFile && allowedTools.includes("bash") &&
         this.allowsExternalFile(branch, externalFile, forWrite);
       const filePath = skill?.path ?? (useExternal ? externalFile : undefined);
-      const effectiveArgs = filePath ? { ...inv.arguments, path: filePath } : normalized.effectiveArgs;
+      const effectiveArgs = filePath ? { ...rawArgs, path: filePath } : normalized.effectiveArgs;
       const shellSessionId = typeof effectiveArgs.sessionId === "string" ? effectiveArgs.sessionId : undefined;
       const policyDecision = this.policy.authorizeToolCall({
         ...(shellSessionId && (inv.toolName === "bash" || inv.toolName === "bash_session")
@@ -3018,7 +3000,7 @@ export class DefaultIthacaHarness implements IthacaHarness {
             const parentUsage = this.modelUsageHistory.get(branch.id) ?? [];
             const preAnchorId = this.preCallAnchors.get(branchId);
             if (!preAnchorId) throw new RequestConflictError("Missing pre-call anchor for fork()");
-            const normalizedScopes = normalizeScopePathsForWorkspace(scopePaths, this.workspaceRootFor(branch));
+            const normalizedScopes = normalizeScopePathsForWorkspace(scopePaths, this.workspaceRootFor(branch), this.logicalWorkspaceRoots());
             const requestedCapabilities: Capability[] | undefined = normalizedScopes?.length
               ? [
                   { kind: "fs.read", roots: normalizedScopes },

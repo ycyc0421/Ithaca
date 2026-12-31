@@ -85,7 +85,11 @@ function wireMessage(message: Message, images: ImageContent[]) {
 export function estimateWireTokens(input: Context | Message): number {
   const images: ImageContent[] = [];
   const wire = "messages" in input
-    ? { ...input, messages: input.messages.map(message => wireMessage(message, images)) }
+    ? {
+        ...input,
+        ...(input.tools ? { tools: input.tools.map(({ name, description, parameters }) => ({ name, description, parameters })) } : {}),
+        messages: input.messages.map(message => wireMessage(message, images)),
+      }
     : wireMessage(input, images);
   return estimateTokens(canonicalJson(wire)) + estimateTextAndImageContentTokens(images);
 }

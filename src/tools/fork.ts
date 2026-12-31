@@ -66,8 +66,8 @@ export function createForkTool(options: ForkToolOptions = {}) {
   const location = options.location ?? "tool";
   const properties: Record<string, object> = {
     goal: { ...nonempty, description: "Task and expected result." },
-    scopePaths: { ...strings, description: "Limit reads and edits to these workspace-relative paths." },
-    deliverPaths: { ...strings, description: "Select files to publish. An empty list is report-only scratch. Omit to allow staged changes to be joined." },
+    scopePaths: { ...strings, description: "Optional workspace-relative read/write sandbox (omits other files; omit unless sandboxing)." },
+    deliverPaths: { ...strings, description: "Files to publish ([] for report-only; omit to join staged changes)." },
     context: { type: "string", enum: ["inherit", "fresh"], description: "Whether the branch inherits the parent prompt prefix." },
   };
   if (mode !== "direct") {

@@ -111,6 +111,12 @@ function toModel(
   const reasoning = obj.reasoning ?? (obj.thinkingLevels?.some(level => level !== "off") ?? defaultReasoning);
   const thinkingLevelMap = thinkingLevelMapFor(obj) ??
     (defaultReasoning && obj.reasoning === undefined ? { xhigh: "xhigh", max: "max" } : undefined);
+  const supportsStrictMode = api === "openai-responses" ? (obj.supportsStrictMode ?? true) : obj.supportsStrictMode;
+  const compat = supportsStrictMode === undefined
+    ? undefined
+    : api === "anthropic-messages"
+      ? { supportsStrictTools: supportsStrictMode }
+      : { supportsStrictMode };
   return {
     id: obj.id,
     name: obj.name ?? obj.id,
@@ -124,6 +130,7 @@ function toModel(
     contextWindow: obj.contextWindow ?? (reasoning ? 272_000 : 128_000),
     maxTokens: obj.maxTokens ?? (reasoning ? 32_768 : 16_384),
     ...(headers ? { headers } : {}),
+    ...(compat ? { compat } : {}),
   };
 }
 

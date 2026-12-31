@@ -46,6 +46,7 @@ export interface CustomModelEntry {
   thinkingLevelMap?: Partial<Record<ReasoningEffort, string | null>>;
   contextWindow?: number;
   maxTokens?: number;
+  supportsStrictMode?: boolean;
 }
 
 export interface CustomProviderConfig {
@@ -511,6 +512,9 @@ function validateUserConfig(raw: Record<string, unknown>, filePath: string): Ith
                   !input.every(value => value === "text" || value === "image"))) {
                 throw new Error(`Provider "${providerId}.models[${idx}].input" in ${filePath} must list text or image.`);
               }
+              if (m.supportsStrictMode !== undefined && typeof m.supportsStrictMode !== "boolean") {
+                throw new Error(`${where}.supportsStrictMode must be a boolean.`);
+              }
               return {
                 id: m.id.trim(),
                 ...(input ? { input } : {}),
@@ -520,6 +524,7 @@ function validateUserConfig(raw: Record<string, unknown>, filePath: string): Ith
                 ...(thinkingLevelMap ? { thinkingLevelMap } : {}),
                 ...(typeof m.contextWindow === "number" ? { contextWindow: m.contextWindow } : {}),
                 ...(typeof m.maxTokens === "number" ? { maxTokens: m.maxTokens } : {}),
+                ...(typeof m.supportsStrictMode === "boolean" ? { supportsStrictMode: m.supportsStrictMode } : {}),
               };
             }
           }
