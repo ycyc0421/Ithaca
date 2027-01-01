@@ -217,6 +217,7 @@ export interface HarnessOptions {
   shellSurface?: "s1" | "s2" | "s3";
   forkSurface?: ForkSurface;
   defaultYieldMs?: number;
+  branchWaitYieldMs?: number;
   enableScratch?: boolean;
   bwrapMode?: BwrapMode;
   unattendedExitPolicy?: UnattendedExitPolicy;
@@ -400,6 +401,41 @@ class IsolatedForkGroup {
   }
 }
 
+class TurnBranchWaitGroup {
+  readonly awaitedBranchIds: ReadonlySet<string>;
+  private deadlineAt: number;
+  private readonly listeners = new Set<() => void>();
+  private tightened = false;
+
+  constructor(awaitedBranchIds: Iterable<string>, yieldMs: number) {
+    this.awaitedBranchIds = new Set(awaitedBranchIds);
+    this.deadlineAt = Date.now() + yieldMs;
+  }
+
+  getDeadlineAt(): number {
+    return this.deadlineAt;
+  }
+
+  signalReady(coalesceMs: number): void {
+    if (this.tightened) return;
+    this.tightened = true;
+    const nextDeadline = Date.now() + coalesceMs;
+    if (nextDeadline < this.deadlineAt) {
+      this.deadlineAt = nextDeadline;
+      for (const listener of [...this.listeners]) {
+        listener();
+      }
+    }
+  }
+
+  onDeadlineTightened(listener: () => void): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+}
+
 export class DefaultIthacaHarness implements IthacaHarness {
   readonly store: IthacaStore;
   readonly policy: PolicyEngine;
@@ -448,6 +484,7 @@ export class DefaultIthacaHarness implements IthacaHarness {
   private readonly shellSurface: "s1" | "s2" | "s3";
   private readonly forkSurface: ForkSurface;
   private readonly defaultYieldMs: number;
+  private readonly branchWaitYieldMs: number;
   private readonly enableScratch: boolean;
   private readonly bwrapMode: BwrapMode;
   private readonly unattendedExitPolicy: UnattendedExitPolicy;
@@ -505,6 +542,7 @@ export class DefaultIthacaHarness implements IthacaHarness {
     this.shellSurface = options.shellSurface ?? "s1";
     this.forkSurface = options.forkSurface ?? "v1";
     this.defaultYieldMs = options.defaultYieldMs ?? 30_000;
+    this.branchWaitYieldMs = Math.max(10, Math.floor(options.branchWaitYieldMs ?? 60_000));
     this.enableScratch = options.enableScratch ?? false;
     this.bwrapMode = options.bwrapMode ?? "off";
     this.unattendedExitPolicy = options.unattendedExitPolicy ?? "none";
@@ -1233,30 +1271,69 @@ export class DefaultIthacaHarness implements IthacaHarness {
     return { lines, artifactRefs, taintAdded: [...taint] };
   }
 
-  private async waitForNextV2ChildEvent(parent: BranchRecord, signal: AbortSignal): Promise<void> {
-    const hasImmediate = () => {
+  private isV2ChildRunning(child: BranchRecord): boolean {
+    if (this.v2ChildOutcomes.has(child.id)) return false;
+    return (
+      this.activeBackgroundTasks.has(child.id) ||
+      (child.lifecycleStatus === "active" &&
+        (child.runStatus === "running" || child.runStatus === "queued" || child.runStatus === "suspended"))
+    );
+  }
+
+  private branchWaitCoalesceMs(): number {
+    return Math.min(1_000, Math.max(25, Math.floor(this.branchWaitYieldMs / 4)));
+  }
+
+  private async waitForNextV2ChildEvent(
+    parent: BranchRecord,
+    opts: {
+      signal: AbortSignal;
+      targetBranchId?: string;
+      maxWaitDeadlineAt?: number;
+      waitGroup?: TurnBranchWaitGroup;
+      wakeOnAnomaly?: boolean;
+    },
+  ): Promise<"ready" | "yielded"> {
+    const { signal, targetBranchId, maxWaitDeadlineAt, waitGroup, wakeOnAnomaly = true } = opts;
+    const hasImmediate = (): boolean => {
+      if (targetBranchId) {
+        if (this.v2ChildOutcomes.has(targetBranchId)) return true;
+        const target = this.store.getBranch(targetBranchId);
+        if (!target || !this.isV2ChildRunning(target)) return true;
+        if (wakeOnAnomaly) {
+          const progress = this.v2ChildProgress.get(targetBranchId);
+          const anomalyKey = `${parent.id}::${targetBranchId}::${progress?.consecutiveToolErrors ?? 0}`;
+          if (progress && progress.consecutiveToolErrors >= 2 && !this.v2AnomalyNotified.has(anomalyKey)) {
+            return true;
+          }
+        }
+        return false;
+      }
       for (const child of this.directV2Children(parent)) {
         const outcome = this.v2ChildOutcomes.get(child.id);
         if (outcome && !this.isV2TerminalDelivered(parent, child.id)) return true;
-        const progress = this.v2ChildProgress.get(child.id);
-        const anomalyKey = `${parent.id}::${child.id}::${progress?.consecutiveToolErrors ?? 0}`;
-        if (progress && progress.consecutiveToolErrors >= 2 && !this.v2AnomalyNotified.has(anomalyKey)) return true;
+        if (wakeOnAnomaly) {
+          const progress = this.v2ChildProgress.get(child.id);
+          const anomalyKey = `${parent.id}::${child.id}::${progress?.consecutiveToolErrors ?? 0}`;
+          if (progress && progress.consecutiveToolErrors >= 2 && !this.v2AnomalyNotified.has(anomalyKey)) return true;
+        }
       }
-      const stillRunning = this.directV2Children(parent).some(child =>
-        child.lifecycleStatus === "active" &&
-        (child.runStatus === "running" || child.runStatus === "queued" || child.runStatus === "suspended" ||
-          this.activeBackgroundTasks.has(child.id) || this.branchFinalizers.has(child.id)),
-      );
-      return !stillRunning;
+      return !this.directV2Children(parent).some(child => this.isV2ChildRunning(child));
     };
-    if (hasImmediate()) return;
+    if (hasImmediate()) return "ready";
     signal.throwIfAborted();
-    const deadlineAt = this.effectiveDeadlineAt(parent);
-    await new Promise<void>((resolveWait, rejectWait) => {
+    const hardDeadlineAt = this.effectiveDeadlineAt(parent);
+    return await new Promise<"ready" | "yielded">((resolveWait, rejectWait) => {
       let timer: ReturnType<typeof setTimeout> | undefined;
+      let settled = false;
+      let unsubscribeGroup: (() => void) | undefined;
+
       const cleanup = () => {
+        if (settled) return;
+        settled = true;
         this.v2WaitListeners.delete(onChildEvent);
         signal.removeEventListener("abort", onAbort);
+        unsubscribeGroup?.();
         if (timer !== undefined) clearTimeout(timer);
       };
       const onAbort = () => {
@@ -1264,27 +1341,59 @@ export class DefaultIthacaHarness implements IthacaHarness {
         rejectWait(signal.reason instanceof Error ? signal.reason : new Error("Aborted"));
       };
       const onChildEvent = (notifiedParentId: string) => {
-        if (notifiedParentId !== parent.id) return;
+        if (notifiedParentId !== parent.id || settled) return;
         if (hasImmediate()) {
           cleanup();
-          resolveWait();
+          resolveWait("ready");
         }
       };
-      this.v2WaitListeners.add(onChildEvent);
-      signal.addEventListener("abort", onAbort, { once: true });
-      if (deadlineAt !== null) {
-        const remaining = deadlineAt - Date.now();
-        if (remaining <= 0) {
+      const armTimer = () => {
+        if (settled) return;
+        if (timer !== undefined) {
+          clearTimeout(timer);
+          timer = undefined;
+        }
+        const now = Date.now();
+        if (hardDeadlineAt !== null && hardDeadlineAt <= now) {
           cleanup();
           rejectWait(new BudgetExceededError("Identity deadline exceeded"));
           return;
         }
-        timer = setTimeout(() => {
-          cleanup();
-          rejectWait(new BudgetExceededError("Identity deadline exceeded"));
-        }, Math.min(remaining, 2_147_483_647));
-        timer.unref?.();
-      }
+        let yieldAt: number | null = null;
+        if (maxWaitDeadlineAt !== undefined) yieldAt = maxWaitDeadlineAt;
+        if (waitGroup) {
+          const groupAt = waitGroup.getDeadlineAt();
+          yieldAt = yieldAt === null ? groupAt : Math.min(yieldAt, groupAt);
+        }
+        if (yieldAt !== null && hardDeadlineAt !== null && hardDeadlineAt - now > 15_000) {
+          yieldAt = Math.min(yieldAt, hardDeadlineAt - 15_000);
+        }
+        if (yieldAt !== null && (hardDeadlineAt === null || yieldAt < hardDeadlineAt)) {
+          const delay = yieldAt - now;
+          if (delay <= 0) {
+            cleanup();
+            resolveWait(hasImmediate() ? "ready" : "yielded");
+            return;
+          }
+          timer = setTimeout(() => {
+            cleanup();
+            resolveWait(hasImmediate() ? "ready" : "yielded");
+          }, Math.min(delay, 2_147_483_647));
+          timer.unref?.();
+        } else if (hardDeadlineAt !== null) {
+          const remaining = hardDeadlineAt - now;
+          timer = setTimeout(() => {
+            cleanup();
+            rejectWait(new BudgetExceededError("Identity deadline exceeded"));
+          }, Math.min(remaining, 2_147_483_647));
+          timer.unref?.();
+        }
+      };
+
+      this.v2WaitListeners.add(onChildEvent);
+      signal.addEventListener("abort", onAbort, { once: true });
+      unsubscribeGroup = waitGroup?.onDeadlineTightened(armTimer);
+      armTimer();
     });
   }
 
@@ -1293,82 +1402,142 @@ export class DefaultIthacaHarness implements IthacaHarness {
     invocationId: string,
     args: { action: BranchControlAction; branchId?: string; paths?: string[] },
     signal: AbortSignal,
+    waitGroup?: TurnBranchWaitGroup,
   ): Promise<ToolExecutionResult> {
     const identity = this.requireIdentity();
     const surface = this.requireSurface(parent.surfaceId);
     const clearance = surface.allowedScopes.filter(tag => parent.secrecyCeiling.includes(tag));
 
     if (args.action === "wait") {
+      const coalesceMs = this.branchWaitCoalesceMs();
+      const collectUndeliveredSiblingCards = (excludeId?: string): { lines: string[]; artifactRefs: string[]; taint: ScopeTag[] } => {
+        const latestIdentity = this.requireIdentity();
+        const latestClearance = surface.allowedScopes.filter(tag => parent.secrecyCeiling.includes(tag));
+        const lines: string[] = [];
+        const artifactRefs: string[] = [];
+        const taint = new Set<ScopeTag>();
+        for (const sib of this.directV2Children(parent)) {
+          if (sib.id === excludeId) continue;
+          if (waitGroup?.awaitedBranchIds.has(sib.id)) continue;
+          const sibOutcome = this.v2ChildOutcomes.get(sib.id);
+          if (!sibOutcome || this.isV2TerminalDelivered(parent, sib.id)) continue;
+          if (!this.policy.canFlow(sibOutcome.secrecy, latestClearance, latestIdentity.revokedScopes)) continue;
+          this.markV2TerminalDelivered(parent, sib.id);
+          lines.push(this.formatV2TerminalCard(parent, sibOutcome, false));
+          for (const tag of sibOutcome.secrecy) taint.add(tag);
+          if (sibOutcome.diffArtifactId && sibOutcome.stagedPaths.every(p => !isPathRevoked(p, latestIdentity.revokedScopes))) {
+            artifactRefs.push(sibOutcome.diffArtifactId);
+          }
+          if (sibOutcome.traceArtifactId) artifactRefs.push(sibOutcome.traceArtifactId);
+        }
+        return { lines, artifactRefs, taint: [...taint] };
+      };
+      const siblingRunningLines = (excludeId?: string) =>
+        this.directV2Children(parent)
+          .filter(sib => sib.id !== excludeId && this.isV2ChildRunning(sib))
+          .map(sib => this.formatV2RunningLine(parent, sib))
+          .filter((l): l is string => Boolean(l));
+
       if (args.branchId) {
         const target = this.requireBranch(args.branchId);
         if (target.parentBranchId !== parent.id || target.surfaceId !== parent.surfaceId ||
             !this.policy.canFlow(branchSecrecy(target), clearance, identity.revokedScopes)) {
           return { text: `Branch ${args.branchId} is unavailable.`, isError: true };
         }
-        const activeTask = this.activeBackgroundTasks.get(target.id);
-        if (activeTask) {
-          signal.throwIfAborted();
-          await new Promise<void>((resolveWait, rejectWait) => {
-            const onAbort = () => rejectWait(signal.reason instanceof Error ? signal.reason : new Error("Aborted"));
-            signal.addEventListener("abort", onAbort, { once: true });
-            void activeTask.finally(() => {
-              signal.removeEventListener("abort", onAbort);
-              resolveWait();
-            });
+        const waitStartedAt = Date.now();
+        if (this.isV2ChildRunning(target)) {
+          await this.waitForNextV2ChildEvent(parent, {
+            signal,
+            targetBranchId: target.id,
+            maxWaitDeadlineAt: waitStartedAt + this.branchWaitYieldMs,
+            waitGroup,
+            wakeOnAnomaly: true,
           });
         }
         signal.throwIfAborted();
         const refreshed = this.requireBranch(target.id);
-        const outcome = await this.ensureV2ChildOutcome(refreshed);
-        const latestIdentity = this.requireIdentity();
-        if (!this.policy.canFlow(outcome.secrecy, clearance, latestIdentity.revokedScopes)) {
-          throw new PolicyDeniedError("Branch report unavailable");
+        if (this.v2ChildOutcomes.has(target.id) || !this.isV2ChildRunning(refreshed)) {
+          waitGroup?.signalReady(coalesceMs);
+          const outcome = await this.ensureV2ChildOutcome(refreshed);
+          const latestIdentity = this.requireIdentity();
+          if (!this.policy.canFlow(outcome.secrecy, clearance, latestIdentity.revokedScopes)) {
+            throw new PolicyDeniedError("Branch report unavailable");
+          }
+          this.markV2TerminalDelivered(parent, outcome.branchId);
+          const artifactRefs = [
+            ...(outcome.diffArtifactId && outcome.stagedPaths.every(p => !isPathRevoked(p, latestIdentity.revokedScopes)) ? [outcome.diffArtifactId] : []),
+            ...(outcome.traceArtifactId ? [outcome.traceArtifactId] : []),
+          ];
+          return {
+            text: [this.formatV2TerminalCard(parent, outcome, true), ...siblingRunningLines(outcome.branchId)].join("\n"),
+            isError: false,
+            artifactRefs,
+            taintAdded: outcome.secrecy,
+          };
         }
-        this.markV2TerminalDelivered(parent, outcome.branchId);
-        const siblingLines = this.directV2Children(parent)
-          .filter(sib => sib.id !== outcome.branchId && sib.lifecycleStatus === "active" &&
-            (sib.runStatus === "running" || sib.runStatus === "queued" || this.activeBackgroundTasks.has(sib.id)))
-          .map(sib => this.formatV2RunningLine(parent, sib))
-          .filter((l): l is string => Boolean(l));
-        const artifactRefs = [
-          ...(outcome.diffArtifactId && outcome.stagedPaths.every(p => !isPathRevoked(p, latestIdentity.revokedScopes)) ? [outcome.diffArtifactId] : []),
-          ...(outcome.traceArtifactId ? [outcome.traceArtifactId] : []),
-        ];
+
+        // Still running: either target hit anomaly, sibling completed in batch waitGroup, or bounded yield expired.
+        const progress = this.v2ChildProgress.get(target.id);
+        const anomalyKey = `${parent.id}::${target.id}::${progress?.consecutiveToolErrors ?? 0}`;
+        const line = this.formatV2RunningLine(parent, refreshed) ?? `[branch ${target.id} running]`;
+        const extraSibs = collectUndeliveredSiblingCards(target.id);
+        const baseTaint = this.policy.unionScopes(branchSecrecy(refreshed), extraSibs.taint);
+        if (progress && progress.consecutiveToolErrors >= 2 && !this.v2AnomalyNotified.has(anomalyKey)) {
+          this.v2AnomalyNotified.add(anomalyKey);
+          waitGroup?.signalReady(coalesceMs);
+          return {
+            text: [
+              `${line} — ${progress.consecutiveToolErrors} consecutive tool errors observed (continue waiting or revoke with branch({ action: "revoke", branchId: "${target.id}" })).`,
+              ...extraSibs.lines,
+              ...siblingRunningLines(target.id),
+            ].join("\n"),
+            isError: false,
+            artifactRefs: extraSibs.artifactRefs,
+            taintAdded: baseTaint,
+          };
+        }
+        const waitedS = Math.max(1, Math.round((Date.now() - waitStartedAt) / 1000));
         return {
-          text: [this.formatV2TerminalCard(parent, outcome, true), ...siblingLines].join("\n"),
+          text: [
+            `${line} — still running after ${waitedS}s (continue waiting with branch({ action: "wait", branchId: "${target.id}" }), work in parallel, or stop and keep partial work with branch({ action: "revoke", branchId: "${target.id}" })).`,
+            ...extraSibs.lines,
+            ...siblingRunningLines(target.id),
+          ].join("\n"),
           isError: false,
-          artifactRefs,
-          taintAdded: outcome.secrecy,
+          artifactRefs: extraSibs.artifactRefs,
+          taintAdded: baseTaint,
         };
       }
 
-      // wait_any across direct v2 children
-      await this.waitForNextV2ChildEvent(parent, signal);
+      // wait_any across direct v2 children (bounded by branchWaitYieldMs)
+      const waitStartedAt = Date.now();
+      await this.waitForNextV2ChildEvent(parent, {
+        signal,
+        maxWaitDeadlineAt: waitStartedAt + this.branchWaitYieldMs,
+        waitGroup,
+        wakeOnAnomaly: true,
+      });
       signal.throwIfAborted();
       const children = this.directV2Children(parent);
-      const undelivered = children
+      const undeliveredAll = children
         .map(c => this.v2ChildOutcomes.get(c.id))
         .filter((o): o is V2ChildOutcome => Boolean(o) && !this.isV2TerminalDelivered(parent, o!.branchId));
-      const siblingRunningLines = (excludeId?: string) =>
-        this.directV2Children(parent)
-          .filter(sib => sib.id !== excludeId && sib.lifecycleStatus === "active" &&
-            (sib.runStatus === "running" || sib.runStatus === "queued" || this.activeBackgroundTasks.has(sib.id)))
-          .map(sib => this.formatV2RunningLine(parent, sib))
-          .filter((l): l is string => Boolean(l));
+      const undelivered = undeliveredAll.filter(o => !waitGroup?.awaitedBranchIds.has(o.branchId));
+      const selectedOutcome = undelivered[0] ?? undeliveredAll[0];
 
-      if (undelivered.length > 0) {
-        const first = undelivered[0]!;
-        this.markV2TerminalDelivered(parent, first.branchId);
+      if (selectedOutcome) {
+        waitGroup?.signalReady(coalesceMs);
+        this.markV2TerminalDelivered(parent, selectedOutcome.branchId);
         const latestIdentity = this.requireIdentity();
         const artifactRefs = [
-          ...(first.diffArtifactId && first.stagedPaths.every(p => !isPathRevoked(p, latestIdentity.revokedScopes)) ? [first.diffArtifactId] : []),
-          ...(first.traceArtifactId ? [first.traceArtifactId] : []),
+          ...(selectedOutcome.diffArtifactId && selectedOutcome.stagedPaths.every(p => !isPathRevoked(p, latestIdentity.revokedScopes)) ? [selectedOutcome.diffArtifactId] : []),
+          ...(selectedOutcome.traceArtifactId ? [selectedOutcome.traceArtifactId] : []),
         ];
         return {
-          text: [this.formatV2TerminalCard(parent, first, true), ...siblingRunningLines(first.branchId)].join("\n"),
+          text: [this.formatV2TerminalCard(parent, selectedOutcome, true), ...siblingRunningLines(selectedOutcome.branchId)].join("\n"),
           isError: false,
           artifactRefs,
-          taintAdded: first.secrecy,
+          taintAdded: selectedOutcome.secrecy,
         };
       }
 
@@ -1377,6 +1546,7 @@ export class DefaultIthacaHarness implements IthacaHarness {
         const anomalyKey = `${parent.id}::${child.id}::${progress?.consecutiveToolErrors ?? 0}`;
         if (progress && progress.consecutiveToolErrors >= 2 && !this.v2AnomalyNotified.has(anomalyKey)) {
           this.v2AnomalyNotified.add(anomalyKey);
+          waitGroup?.signalReady(coalesceMs);
           const line = this.formatV2RunningLine(parent, child) ?? `[branch ${child.id} running]`;
           return {
             text: [
@@ -1387,6 +1557,23 @@ export class DefaultIthacaHarness implements IthacaHarness {
             taintAdded: branchSecrecy(child),
           };
         }
+      }
+
+      const running = children.filter(c => this.isV2ChildRunning(c));
+      if (running.length > 0) {
+        const waitedS = Math.max(1, Math.round((Date.now() - waitStartedAt) / 1000));
+        const runningLines = running
+          .map(c => this.formatV2RunningLine(parent, c))
+          .filter((l): l is string => Boolean(l));
+        const taint = running.reduce<ScopeTag[]>((acc, c) => this.policy.unionScopes(acc, branchSecrecy(c)), []);
+        return {
+          text: [
+            ...runningLines,
+            `Still running after ${waitedS}s; continue working in parallel, call branch({ action: "wait" }) to check again, or branch({ action: "revoke", branchId: "..." }) to stop a branch and keep its partial work.`,
+          ].join("\n"),
+          isError: false,
+          taintAdded: taint,
+        };
       }
 
       return { text: "No active or unconsumed child branches.", isError: false };
@@ -2049,7 +2236,7 @@ export class DefaultIthacaHarness implements IthacaHarness {
     if (!lastUser || (lastUser.payload as { channel?: string }).channel !== "task") return false;
 
     if (this.forkSurface === "v2") {
-      await this.waitForNextV2ChildEvent(branch, signal);
+      await this.waitForNextV2ChildEvent(branch, { signal, wakeOnAnomaly: false });
       signal.throwIfAborted();
       const current = this.requireBranch(branch.id);
       if (current.lifecycleStatus !== "active") return false;
@@ -3808,8 +3995,39 @@ export class DefaultIthacaHarness implements IthacaHarness {
             await this.executeInvocation(branchId, inv, fencing, controller.signal, undefined, inv.id === lastGroupInvocationId);
           }
         } else {
-          for (const inv of opened.invocations) {
+          for (let i = 0; i < opened.invocations.length; i++) {
             controller.signal.throwIfAborted();
+            const inv = opened.invocations[i]!;
+            if (this.forkSurface === "v2" && inv.toolName === "branch" && inv.arguments.action === "wait") {
+              const waitBatch: ToolInvocationRecord[] = [inv];
+              while (i + 1 < opened.invocations.length) {
+                const next = opened.invocations[i + 1]!;
+                if (next.toolName === "branch" && next.arguments.action === "wait") {
+                  waitBatch.push(next);
+                  i++;
+                } else {
+                  break;
+                }
+              }
+              const awaitedIds = waitBatch
+                .map(w => (typeof w.arguments.branchId === "string" && w.arguments.branchId.trim() ? w.arguments.branchId : null))
+                .filter((id): id is string => id !== null);
+              const waitGroup = new TurnBranchWaitGroup(awaitedIds, this.branchWaitYieldMs);
+              await Promise.all(
+                waitBatch.map(wInv =>
+                  this.executeInvocation(
+                    branchId,
+                    wInv,
+                    fencing,
+                    controller.signal,
+                    undefined,
+                    wInv.id === lastGroupInvocationId,
+                    waitGroup,
+                  ),
+                ),
+              );
+              continue;
+            }
             if (inv.toolName === "write" || inv.toolName === "edit" || inv.toolName === "bash" || inv.toolName === "bash_session") {
               touchedHeavyWork = true;
             }
@@ -4043,6 +4261,7 @@ export class DefaultIthacaHarness implements IthacaHarness {
     signal: AbortSignal,
     forkGroup?: IsolatedForkGroup,
     emitGroupHud = true,
+    branchWaitGroup?: TurnBranchWaitGroup,
   ): Promise<void> {
     const branch = this.requireBranch(branchId);
     if (
@@ -4152,7 +4371,7 @@ export class DefaultIthacaHarness implements IthacaHarness {
           wrapCommand: (targetBranch, command, workspaceRoot) => this.shellWrap(targetBranch, command, workspaceRoot),
           readArtifact: id => this.readArtifact(branch, id),
           onBranchRequest: async (branchArgs) =>
-            this.handleBranchControlRequest(currentBranch, inv.id, branchArgs, signal),
+            this.handleBranchControlRequest(currentBranch, inv.id, branchArgs, signal, branchWaitGroup),
           onForkRequest: async ({ goal, scopePaths, deliverPaths, context, mode = "foreground" }) => {
             const requestedAt = Date.now();
             const parentUsage = this.modelUsageHistory.get(branch.id) ?? [];

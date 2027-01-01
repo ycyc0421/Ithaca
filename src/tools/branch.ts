@@ -35,7 +35,7 @@ export function createBranchTool(options: BranchToolOptions = {}) {
       action: {
         type: "string",
         enum: ["wait", "revoke", "apply"],
-        description: "wait: await next result; revoke: stop branch and preserve partial work; apply: commit staged files.",
+        description: "wait: await next result or bounded progress check-in; revoke: stop branch and preserve partial work; apply: commit staged files.",
       },
       branchId: {
         ...nonempty,

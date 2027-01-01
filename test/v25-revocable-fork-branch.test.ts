@@ -61,6 +61,7 @@ interface V2FixtureOptions {
   foregroundWriteMode?: "fork_only" | "auto_fold";
   extraBashDeny?: string[];
   maxTurns?: number;
+  branchWaitYieldMs?: number;
   softLimitTokens?: number;
   keepRecentTokens?: number;
   hardReserveTokens?: number;
@@ -153,6 +154,7 @@ function createV2Fixture(opts: V2FixtureOptions = {}) {
     workWorkspaceMode,
     forkSurface,
     proposalJoinMode,
+    ...(opts.branchWaitYieldMs !== undefined ? { branchWaitYieldMs: opts.branchWaitYieldMs } : {}),
     runBudgetLimit: budgetLimit,
     autoProposeBackground: true,
     autoCompactBackground: opts.autoCompactBackground ?? false,
@@ -971,5 +973,211 @@ describe("Ithaca v2.5 Revocable Fork + Branch Architecture", () => {
     const recovered = fx.store.recoverInterruptedRuns(fx.identity.id);
     assert.ok(recovered.interruptedBranches.some(b => b.id === deadQueuedId));
     assert.equal(fx.store.getBranch(deadQueuedId)!.runStatus, "interrupted");
+  });
+
+  it("coalesces multi-branch(wait) calls in one turn (Ord 71 deadlock regression) so fast completions wake slow siblings immediately", async () => {
+    const slowAStarted = deferred<void>();
+    const slowBEdited = deferred<void>();
+    const holdSlow = deferred<void>();
+    let waitTurnDurationMs = 0;
+
+    const fx = createV2Fixture({
+      workWorkspaceMode: "worktree_copy",
+      branchWaitYieldMs: 2_000, // coalesceMs = 500ms; must finish far below 2000ms!
+      handler: async (input) => {
+        if (input.branch.role === "work") {
+          const goal = input.branch.goal ?? "";
+          const ownResults = input.projected.context.messages.filter(m => m.role === "toolResult");
+          if (goal.startsWith("FAST:")) {
+            if (ownResults.length === 0) {
+              return assistantToolCalls([{ name: "write", id: "wf", arguments: { path: "src/fast.c", content: "int fast(void){return 42;}\n" } }]);
+            }
+            return assistantText("Fast optimization verified.");
+          }
+          if (goal.startsWith("SLOW_B:")) {
+            if (ownResults.length === 0) {
+              return assistantToolCalls([{ name: "write", id: "wsb", arguments: { path: "src/slow.c", content: "int partial(void){return 7;}\n" } }]);
+            }
+            slowBEdited.resolve();
+            await new Promise<void>((_, rej) => {
+              input.signal?.addEventListener("abort", () => rej(input.signal?.reason ?? new Error("aborted")), { once: true });
+              void holdSlow.promise;
+            });
+            return assistantText("never");
+          }
+          slowAStarted.resolve();
+          await new Promise<void>((_, rej) => {
+            input.signal?.addEventListener("abort", () => rej(input.signal?.reason ?? new Error("aborted")), { once: true });
+            void holdSlow.promise;
+          });
+          return assistantText("never");
+        }
+
+        const msgs = input.projected.context.messages;
+        const forks = msgs.filter(m => m.role === "toolResult" && m.toolName === "fork");
+        const branches = msgs.filter(m => m.role === "toolResult" && m.toolName === "branch");
+        if (forks.length === 0) {
+          return assistantToolCalls([
+            { name: "fork", id: "f_a", arguments: { goal: "SLOW_A: stall forever" } },
+            { name: "fork", id: "f_b", arguments: { goal: "SLOW_B: edit slow.c then stall" } },
+            { name: "fork", id: "f_c", arguments: { goal: "FAST: edit fast.c and finish" } },
+          ]);
+        }
+        const idA = JSON.stringify(forks[0]!.content).match(/br_[0-9a-zA-Z_-]+/)![0]!;
+        const idB = JSON.stringify(forks[1]!.content).match(/br_[0-9a-zA-Z_-]+/)![0]!;
+        const idC = JSON.stringify(forks[2]!.content).match(/br_[0-9a-zA-Z_-]+/)![0]!;
+
+        if (branches.length === 0) {
+          await Promise.all([slowAStarted.promise, slowBEdited.promise]);
+          waitTurnDurationMs = Date.now();
+          // Emit worst-case order [slowA, slowB, fastC] in ONE turn — previously deadlocked main until deadline!
+          return assistantToolCalls([
+            { name: "branch", id: "w_a", arguments: { action: "wait", branchId: idA } },
+            { name: "branch", id: "w_b", arguments: { action: "wait", branchId: idB } },
+            { name: "branch", id: "w_c", arguments: { action: "wait", branchId: idC } },
+          ]);
+        }
+        if (branches.length === 3) {
+          waitTurnDurationMs = Date.now() - waitTurnDurationMs;
+          const resA = JSON.stringify(branches[0]!.content);
+          const resB = JSON.stringify(branches[1]!.content);
+          const resC = JSON.stringify(branches[2]!.content);
+          assert.match(resA, /still running/);
+          assert.match(resB, /still running/);
+          assert.match(resB, /src\/slow\.c/);
+          assert.match(resC, /completed.*src\/fast\.c/);
+          // Immediately apply fastC and revoke both slow siblings cleanly!
+          return assistantToolCalls([
+            { name: "branch", id: "ap_c", arguments: { action: "apply", branchId: idC } },
+            { name: "branch", id: "rv_a", arguments: { action: "revoke", branchId: idA } },
+            { name: "branch", id: "rv_b", arguments: { action: "revoke", branchId: idB } },
+          ]);
+        }
+        return assistantText("Applied fast branch and revoked stalled siblings without deadlock.");
+      },
+    });
+
+    mkdirSync(join(fx.root, "src"), { recursive: true });
+    writeFileSync(join(fx.root, "src", "fast.c"), "int fast(void){return 0;}\n", "utf8");
+    writeFileSync(join(fx.root, "src", "slow.c"), "int slow(void){return 0;}\n", "utf8");
+
+    await fx.harness.submitUserMessage({ surfaceId: fx.privateSurface.id, text: "Run 3 parallel workers" });
+
+    assert.ok(waitTurnDurationMs < 1_500, `Expected multi-wait race to wake far below 2000ms yield limit, took ${waitTurnDurationMs}ms`);
+    assert.equal(readFileSync(join(fx.root, "src", "fast.c"), "utf8"), "int fast(void){return 42;}\n");
+    // Revoked slowB's partial work is salvaged into an open proposal while disk remains clean!
+    assert.equal(readFileSync(join(fx.root, "src", "slow.c"), "utf8"), "int slow(void){return 0;}\n");
+    const proposals = fx.store.listProposals(fx.identity.id);
+    assert.ok(proposals.some(p => p.items.some(it => it.patchDraft?.relativePath === "src/slow.c")));
+  });
+
+  it("bounds both wait_any and targeted branch(wait) with live check-ins and wakes targeted wait early on consecutive tool errors", async () => {
+    const slowReady = deferred<void>();
+    const holdSlow = deferred<void>();
+    const allowDoneSib = deferred<void>();
+
+    // Part 1: Bounded yield on both wait_any and targeted wait (plus surfacing an unawaited finished sibling!)
+    const fxYield = createV2Fixture({
+      workWorkspaceMode: "worktree_copy",
+      branchWaitYieldMs: 120,
+      handler: async (input) => {
+        if (input.branch.role === "work") {
+          const goal = input.branch.goal ?? "";
+          const ownResults = input.projected.context.messages.filter(m => m.role === "toolResult");
+          if (goal.startsWith("SIB:")) {
+            await allowDoneSib.promise;
+            return assistantText("Sibling finished quietly.");
+          }
+          if (ownResults.length === 0) {
+            return assistantToolCalls([{ name: "write", id: "w_long", arguments: { path: "work.txt", content: "wip\n" } }]);
+          }
+          slowReady.resolve();
+          await new Promise<void>((_, rej) => {
+            input.signal?.addEventListener("abort", () => rej(input.signal?.reason ?? new Error("aborted")), { once: true });
+            void holdSlow.promise;
+          });
+          return assistantText("never");
+        }
+
+        const msgs = input.projected.context.messages;
+        const forks = msgs.filter(m => m.role === "toolResult" && m.toolName === "fork");
+        const branches = msgs.filter(m => m.role === "toolResult" && m.toolName === "branch");
+        if (forks.length === 0) {
+          return assistantToolCalls([
+            { name: "fork", id: "f_long", arguments: { goal: "LONG: write work.txt then churn" } },
+            { name: "fork", id: "f_sib", arguments: { goal: "SIB: wait then finish" } },
+          ]);
+        }
+        const longId = JSON.stringify(forks[0]!.content).match(/br_[0-9a-zA-Z_-]+/)![0]!;
+        if (branches.length === 0) {
+          await slowReady.promise;
+          return assistantToolCalls([{ name: "branch", id: "w_any", arguments: { action: "wait" } }]);
+        }
+        if (branches.length === 1) {
+          const anyTxt = JSON.stringify(branches[0]!.content);
+          assert.match(anyTxt, /Still running after/);
+          assert.match(anyTxt, /work\.txt/);
+          // Release sibling while main calls targeted wait(longId) -> must yield at 120ms AND surface sibling completion!
+          allowDoneSib.resolve();
+          return assistantToolCalls([{ name: "branch", id: "w_target", arguments: { action: "wait", branchId: longId } }]);
+        }
+        if (branches.length === 2) {
+          const tgtTxt = JSON.stringify(branches[1]!.content);
+          assert.match(tgtTxt, /still running after/);
+          assert.match(tgtTxt, /Sibling finished quietly/);
+          return assistantToolCalls([{ name: "branch", id: "rv_long", arguments: { action: "revoke", branchId: longId } }]);
+        }
+        return assistantText("Bounded yields verified.");
+      },
+    });
+    writeFileSync(join(fxYield.root, "work.txt"), "orig\n", "utf8");
+    await fxYield.harness.submitUserMessage({ surfaceId: fxYield.privateSurface.id, text: "Test bounded branch wait" });
+
+    // Part 2: Targeted branch(wait, id) wakes immediately on >=2 consecutive tool errors without waiting 30s
+    const startErrWait = deferred<void>();
+    const holdErrChild = deferred<void>();
+    let errWaitElapsedMs = 0;
+
+    const fxErr = createV2Fixture({
+      workWorkspaceMode: "worktree_copy",
+      branchWaitYieldMs: 30_000,
+      handler: async (input) => {
+        if (input.branch.role === "work") {
+          const ownResults = input.projected.context.messages.filter(m => m.role === "toolResult");
+          if (ownResults.length === 0) {
+            await startErrWait.promise;
+            return assistantToolCalls([
+              { name: "read", id: "bad1", arguments: { path: "does_not_exist_1.txt" } },
+              { name: "read", id: "bad2", arguments: { path: "does_not_exist_2.txt" } },
+            ]);
+          }
+          await new Promise<void>((_, rej) => {
+            input.signal?.addEventListener("abort", () => rej(input.signal?.reason ?? new Error("aborted")), { once: true });
+            void holdErrChild.promise;
+          });
+          return assistantText("never");
+        }
+        const msgs = input.projected.context.messages;
+        const forks = msgs.filter(m => m.role === "toolResult" && m.toolName === "fork");
+        const branches = msgs.filter(m => m.role === "toolResult" && m.toolName === "branch");
+        if (forks.length === 0) {
+          return assistantToolCalls([{ name: "fork", id: "f_err", arguments: { goal: "Trigger consecutive errors" } }]);
+        }
+        const errId = JSON.stringify(forks[0]!.content).match(/br_[0-9a-zA-Z_-]+/)![0]!;
+        if (branches.length === 0) {
+          errWaitElapsedMs = Date.now();
+          setTimeout(() => startErrWait.resolve(), 15);
+          return assistantToolCalls([{ name: "branch", id: "w_err", arguments: { action: "wait", branchId: errId } }]);
+        }
+        if (branches.length === 1) {
+          errWaitElapsedMs = Date.now() - errWaitElapsedMs;
+          assert.match(JSON.stringify(branches[0]!.content), /2 consecutive tool errors observed/);
+          return assistantToolCalls([{ name: "branch", id: "rv_err", arguments: { action: "revoke", branchId: errId } }]);
+        }
+        return assistantText("Anomaly wakeup verified.");
+      },
+    });
+    await fxErr.harness.submitUserMessage({ surfaceId: fxErr.privateSurface.id, text: "Test targeted anomaly wakeup" });
+    assert.ok(errWaitElapsedMs < 5_000, `Expected anomaly wakeup far below 30s yield, took ${errWaitElapsedMs}ms`);
   });
 });
