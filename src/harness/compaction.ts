@@ -183,7 +183,19 @@ function turnPreview({ payload }: EventRecord) {
   else if ("revokedScopes" in payload) text = `revoked ${payload.revokedScopes.join(",")}`;
   else if ("note" in payload && typeof payload.note === "string") text = payload.note;
   else if ("detail" in payload && typeof payload.detail === "string") text = payload.detail;
-  else if ("message" in payload) text = payload.message.content.find(block => block.type === "text")?.text ?? "";
+  else if ("message" in payload) {
+    text = payload.message.content.find(block => block.type === "text")?.text ?? "";
+    if (!text) {
+      const calls = payload.message.content.flatMap(block => {
+        if (block.type !== "toolCall") return [];
+        const args = block.arguments as Record<string, unknown> | undefined;
+        const hint = args?.command ?? args?.path ?? args?.goal ?? args?.action ?? args?.sessionId ?? args?.branchId ?? "";
+        const hintStr = typeof hint === "string" ? hint.replace(/\s+/g, " ").trim().slice(0, 32) : "";
+        return [hintStr ? `${block.name}(${hintStr})` : block.name];
+      });
+      text = calls.join(", ");
+    }
+  }
   return JSON.stringify(text.slice(0, 64).toWellFormed()).replaceAll("<", "\\u003c");
 }
 

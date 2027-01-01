@@ -58,6 +58,29 @@ export function normalizeFileToolArgs(
   branchRoot: string,
   logicalWorkspaceRoot?: string | readonly string[] | null,
 ): { effectiveArgs: JsonObject; externalAbsolutePath?: string } {
+  if (toolName === "branch" && Array.isArray(args.paths)) {
+    const logicalRoots = collectLogicalRoots(logicalWorkspaceRoot, branchRoot);
+    const mappedPaths = args.paths.map((item) => {
+      if (typeof item !== "string") return item;
+      const trimmed = item.trim();
+      if (!trimmed) return item;
+      if (isAbsolute(trimmed)) {
+        const branchRel = relativeWithinRoot(trimmed, branchRoot);
+        if (branchRel !== undefined && branchRel !== ".") return branchRel;
+        for (const logicalRoot of logicalRoots) {
+          const logicalRel = relativeWithinRoot(trimmed, logicalRoot);
+          if (logicalRel !== undefined && logicalRel !== ".") return logicalRel;
+        }
+        return trimmed;
+      }
+      const stripped = trimmed.replace(/^(?:\.\/)+/, "").replace(/\/+$/, "");
+      if (!stripped || stripped === ".") return trimmed;
+      const segments = stripped.split("/");
+      if (segments.some(seg => !seg || seg === ".." || seg === ".")) return trimmed;
+      return stripped;
+    });
+    return { effectiveArgs: { ...args, paths: mappedPaths } };
+  }
   if (!FILE_PATH_TOOLS.has(toolName) || typeof args.path !== "string") {
     return { effectiveArgs: args };
   }

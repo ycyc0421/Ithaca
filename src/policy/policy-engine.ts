@@ -11,7 +11,7 @@ import type {
 } from "../contracts/types.ts";
 import { isPrivateAudience, matchesAudience } from "./audience.ts";
 import { hasRevokedCardPath } from "./passive-recall.ts";
-import { allowsCommand, allowsPath, artifactPathId, hasStaleShellAccess, intersectCapability, WORKSPACE_WRITE_DENY } from "./capabilities.ts";
+import { allowsCommand, allowsPath, artifactPathId, hasStaleShellAccess, intersectCapability, isPathRevoked, WORKSPACE_WRITE_DENY } from "./capabilities.ts";
 
 const kernelTools: Partial<Record<BranchRole, string[]>> = {
   distill: ["emit_digest", "inspect_artifact", "card_propose"],
@@ -177,6 +177,69 @@ export class DefaultPolicyEngine implements PolicyEngine {
           return allowed;
         }
         break;
+      case "branch": {
+        if (branch.role !== "main" && branch.role !== "work") break;
+        const action = args.action;
+        if (action !== "wait" && action !== "revoke" && action !== "apply") break;
+        const branchId = args.branchId;
+        if (branchId !== undefined && (typeof branchId !== "string" || !branchId.trim())) break;
+        if ((action === "revoke" || action === "apply") && !branchId) {
+          return { kind: "block", reason: `branch action "${action}" requires branchId` };
+        }
+        if (action !== "apply" && args.paths !== undefined) {
+          return { kind: "block", reason: `paths is only supported when action is "apply"` };
+        }
+        if (args.paths !== undefined) {
+          if (!Array.isArray(args.paths) || args.paths.length === 0) {
+            return { kind: "block", reason: "paths must be a non-empty array of workspace-relative file paths" };
+          }
+          const seen = new Set<string>();
+          for (const entry of args.paths) {
+            if (typeof entry !== "string" || !entry.trim() || entry.includes("*") || entry.includes("?") || entry.startsWith("/")) {
+              return { kind: "block", reason: `Invalid path in paths: ${String(entry)}` };
+            }
+            if (seen.has(entry)) {
+              return { kind: "block", reason: `Duplicate path in paths: ${entry}` };
+            }
+            seen.add(entry);
+          }
+        }
+        if (branchId) {
+          const target = input.targetBranch;
+          const clearance = input.surface.allowedScopes.filter(tag => branch.secrecyCeiling.includes(tag));
+          if (!target || target.branchId !== branchId || target.identityId !== identity.id ||
+              target.surfaceId !== input.surface.id || target.parentBranchId !== branch.id ||
+              !this.canFlow(target.secrecy, clearance, identity.revokedScopes)) {
+            return { kind: "block", reason: `Branch ${branchId} is unavailable or not a direct child of this branch` };
+          }
+        }
+        if (action === "apply") {
+          const nonPathRevocations = identity.revokedScopes.filter(tag => !tag.startsWith("path:"));
+          const commitRoots = this.intersectCapabilities(
+            identity.defaultCapabilities,
+            branch.capabilities,
+            { role: branch.role, workspaceMode: "direct", revokedScopes: nonPathRevocations },
+            false,
+          ).flatMap(cap => cap.kind === "commit.workspace" ? cap.roots : []);
+          if (!commitRoots.length) {
+            return { kind: "block", reason: "Workspace commit capability is required for branch apply" };
+          }
+          if (Array.isArray(args.paths)) {
+            const deny = [
+              ...WORKSPACE_WRITE_DENY,
+              ...[...identity.defaultCapabilities, ...branch.capabilities]
+                .flatMap(cap => cap.kind === "fs.read" ? cap.deny ?? [] : []),
+              ...revokedPaths,
+            ];
+            for (const entry of args.paths) {
+              if (!allowsPath(entry, commitRoots, deny) || isPathRevoked(entry, identity.revokedScopes)) {
+                return { kind: "block", reason: `Path is not permitted for apply: ${String(entry)}` };
+              }
+            }
+          }
+        }
+        return allowed;
+      }
       default:
         if (kernelTools[branch.role]?.includes(toolName)) return allowed;
     }

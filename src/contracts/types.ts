@@ -28,12 +28,24 @@ export type Capability =
 
 export type WorkspaceMode = "virtual_overlay" | "worktree_copy" | "git_worktree" | "direct";
 export type ShellSurface = "s1" | "s2" | "s3";
+export type ForkSurface = "v1" | "v2";
+export type BranchControlAction = "wait" | "revoke" | "apply";
 export type ShellStdinMode = "closed" | "pipe" | "tty";
 export type ShellSignalName = "SIGINT" | "SIGTERM" | "SIGKILL";
 export type BwrapMode = "auto" | "off";
 export type UnattendedExitPolicy = "none" | "advisory_audit" | "verified_audit";
 export type ForkContextMode = "inherit" | "fresh";
 export type WorktreeBackendKind = "git_worktree" | "worktree_copy";
+
+export interface BranchControlAuthSnapshot {
+  branchId: string;
+  identityId: string;
+  surfaceId: string;
+  parentBranchId: string | null;
+  secrecy: ScopeTag[];
+  lifecycleStatus: BranchLifecycleStatus;
+  runStatus: BranchRunStatus;
+}
 
 export interface ShellSessionAuthSnapshot {
   sessionId: string;
@@ -48,6 +60,10 @@ export interface ShellSessionAuthSnapshot {
 export interface WorktreeManifest {
   workspaceKey: string;
   hashes: Record<string, string>;
+  largeFileHashes?: Record<string, string | null>;
+  forkBaseline?: Record<string, { sha256: string | null; executable: boolean }>;
+  netChangesOnly?: boolean;
+  finalizing?: boolean;
   inheritedArtifacts: Record<string, string>;
   binary: string[];
   executable?: string[];
@@ -367,6 +383,7 @@ export type StatusEventPayload = { status: string; detail: string } | {
 
 export interface ForkContextPayload {
   contextMode?: ForkContextMode;
+  stagedMode?: boolean;
   deliverPaths?: string[];
   worktreeIsolated?: boolean;
   bwrapRemapped?: boolean;
@@ -537,6 +554,7 @@ export interface ProposalItem {
   cardDraft?: ProposalCardDraft;
   patchDraft?: ProposalPatchDraft;
   artifactRef?: string;
+  agentStaged?: boolean;
   decision: ProposalItemDecisionState;
   adoptedReceiptId: string | null;
   errorText?: string | null;

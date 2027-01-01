@@ -825,6 +825,97 @@ export class VirtualOverlayWorkspace implements WorkspaceView {
     return patches;
   }
 
+  applyPatchToOverlay(patch: ProposalPatchDraft): ReturnType<WorkspaceView["applyPatchToDisk"]> {
+    if (this.mode !== "virtual_overlay") return this.applyPatchToDisk(patch);
+    let currentHash: string | null = null;
+    let currentExec = false;
+    try {
+      const { rel } = this.writeTarget(patch.relativePath, patch.operation !== "delete");
+      const existing = this.overlay[rel];
+      let base: OverlayEntry;
+      if (existing) {
+        currentHash = existing.deleted ? null : (existing.stagedArtifactId !== null ? existing.stagedSha256 : existing.baseSha256);
+        currentExec = !existing.deleted && (existing.executable ?? existing.baseExecutable ?? false);
+        base = {
+          baseSha256: existing.baseSha256,
+          baseArtifactId: existing.baseArtifactId,
+          ...(existing.binary !== undefined ? { binary: existing.binary } : {}),
+          ...(existing.baseExecutable !== undefined ? { baseExecutable: existing.baseExecutable } : {}),
+          stagedArtifactId: null,
+          stagedSha256: null,
+          deleted: false,
+        };
+      } else {
+        const diskBytes = this.readPatchBase(rel);
+        currentHash = diskBytes === null ? null : sha256Hex(diskBytes);
+        currentExec = diskBytes !== null && (lstatSync(join(this.rootDir, rel)).mode & 0o111) !== 0;
+        base = {
+          ...this.baseline(rel, diskBytes),
+          ...(diskBytes !== null ? { baseExecutable: currentExec } : {}),
+        };
+      }
+      const satisfied = currentHash === patch.targetSha256 &&
+        (currentHash === null || patch.executable === undefined || currentExec === patch.executable);
+      if (satisfied) {
+        return { outcome: "already_satisfied", beforeSha256: currentHash, afterSha256: currentHash };
+      }
+      const matchesBase = currentHash === patch.baseSha256 &&
+        (currentHash === null || patch.baseExecutable === undefined || currentExec === patch.baseExecutable);
+      if (!matchesBase) {
+        return {
+          outcome: "conflict",
+          beforeSha256: currentHash,
+          afterSha256: currentHash,
+          errorText: "File changed in target workspace since fork baseline",
+        };
+      }
+      if (patch.operation === "delete") {
+        this.overlay[rel] = { ...base, stagedArtifactId: null, stagedSha256: null, deleted: true };
+        return { outcome: "accepted", beforeSha256: currentHash, afterSha256: null };
+      }
+      if (!patch.stagedArtifactId || !patch.targetSha256) {
+        return { outcome: "error", beforeSha256: currentHash, afterSha256: currentHash, errorText: "Missing staged artifact" };
+      }
+      const store = this.options.artifactStore;
+      let nextArtifactId = patch.stagedArtifactId;
+      if (store?.readArtifactBytes) {
+        const raw = store.readArtifactBytes(patch.stagedArtifactId);
+        if (!raw || sha256Hex(raw) !== patch.targetSha256) {
+          return { outcome: "error", beforeSha256: currentHash, afterSha256: currentHash, errorText: "Invalid staged artifact" };
+        }
+        if (this.options.identityId && this.options.branchId) {
+          nextArtifactId = store.createArtifact({
+            identityId: this.options.identityId,
+            branchId: this.options.branchId,
+            kind: "staged_file",
+            path: rel,
+            content: patch.binary ? raw : raw.toString("utf8"),
+            secrecy: this.options.secrecy ?? [],
+            evidenceKind: "tool_observation",
+          }).id;
+        }
+      } else {
+        this.load(patch.stagedArtifactId, patch.targetSha256);
+      }
+      this.overlay[rel] = {
+        ...base,
+        binary: Boolean(patch.binary),
+        ...(patch.executable !== undefined ? { executable: patch.executable } : {}),
+        stagedArtifactId: nextArtifactId,
+        stagedSha256: patch.targetSha256,
+        deleted: false,
+      };
+      return { outcome: "accepted", beforeSha256: currentHash, afterSha256: patch.targetSha256 };
+    } catch (error) {
+      return {
+        outcome: "error",
+        beforeSha256: currentHash,
+        afterSha256: currentHash,
+        errorText: error instanceof Error ? error.message : String(error),
+      };
+    }
+  }
+
   applyPatchToDisk(patch: ProposalPatchDraft): ReturnType<WorkspaceView["applyPatchToDisk"]> {
     const { path } = this.writeTarget(patch.relativePath, false);
     let beforeSha256: string | null = null;

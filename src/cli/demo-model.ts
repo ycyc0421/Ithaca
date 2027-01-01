@@ -135,8 +135,23 @@ export function createDemoModelDriver(workspaceRoot: string | null): ScriptedMod
     if (lower.includes("queue") || lower.includes("代码") || lower.includes("查") || lower.includes("bench")) {
       const tools = input.projected.context.tools?.map((t) => t.name) ?? [];
       if (tools.includes("fork")) {
+        const forkTool = input.projected.context.tools?.find((t) => t.name === "fork");
+        const hasMode = Boolean(
+          forkTool &&
+          typeof forkTool.parameters === "object" &&
+          forkTool.parameters !== null &&
+          "properties" in forkTool.parameters &&
+          forkTool.parameters.properties &&
+          typeof forkTool.parameters.properties === "object" &&
+          "mode" in forkTool.parameters.properties,
+        );
         return assistantToolCalls([
-          { name: "fork", arguments: { goal: "Inspect queue.json and benchmark 4-way concurrency", mode: "background" } },
+          {
+            name: "fork",
+            arguments: hasMode
+              ? { goal: "Inspect queue.json and benchmark 4-way concurrency", mode: "background" }
+              : { goal: "Inspect queue.json and benchmark 4-way concurrency" },
+          },
         ]);
       }
       return assistantToolCalls([{ name: "read", arguments: { path: "queue.json" } }]);

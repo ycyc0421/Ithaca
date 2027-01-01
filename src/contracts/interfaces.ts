@@ -16,6 +16,8 @@ import type {
   AnchorRecoverability,
   ArtifactKind,
   ArtifactRecord,
+  BranchControlAction,
+  BranchControlAuthSnapshot,
   BranchLifecycleStatus,
   BranchProjectionInput,
   BranchRecord,
@@ -31,6 +33,7 @@ import type {
   EvidenceRequirement,
   ForkContextPayload,
   ForkContextMode,
+  ForkSurface,
   IdentityConfig,
   IdentityRecord,
   InboxDeliveryKind,
@@ -209,6 +212,7 @@ export interface CompleteToolInvocationInput {
 
 export interface CreateBranchFromAnchorInput {
   contextMode?: ForkContextMode;
+  initialRunStatus?: "idle" | "queued";
   id?: string;
   identityId: string;
   surfaceId: string;
@@ -424,6 +428,7 @@ export interface IthacaStore {
   // Inbox (Steer / Follow-up / Fault Delivery)
   enqueueInbox(input: EnqueueInboxInput): InboxItemRecord;
   listQueuedInbox(branchId: string): InboxItemRecord[];
+  cancelQueuedInboxByPrefix?(targetBranchId: string, idempotencyPrefix: string): number;
   drainInboxAtBoundary(
     branchId: string,
     kinds?: InboxDeliveryKind[],
@@ -442,6 +447,7 @@ export interface IthacaStore {
   joinProposal(request: JoinRequest, options?: {
     workspaceKey?: string;
     automatic?: boolean;
+    keepConflictsPending?: boolean;
     validatePersonalEvidence?: (item: ProposalItem, proposal: ProposalRecord) => void;
     patchApplicator?: PatchApplicator;
   }): { receipt: ReceiptRecord; proposal: ProposalRecord; replay: boolean };
@@ -531,6 +537,7 @@ export interface PolicyEngine {
 
   authorizeToolCall(input: {
     shellSession?: ShellSessionAuthSnapshot;
+    targetBranch?: BranchControlAuthSnapshot;
     branch: BranchRecord;
     identity: IdentityRecord;
     surface: SurfaceRecord;
@@ -649,6 +656,12 @@ export interface WorkspaceView {
   editFile(relativePath: string, oldText: string, newText: string): WorkspaceWriteResult;
   getOverlay(): WorkspaceOverlayMap;
   buildPendingPatchDrafts(): ProposalPatchDraft[];
+  applyPatchToOverlay?(patch: ProposalPatchDraft): {
+    outcome: "accepted" | "already_satisfied" | "conflict" | "error";
+    beforeSha256: string | null;
+    afterSha256: string | null;
+    errorText?: string | null;
+  };
   applyPatchToDisk(patch: ProposalPatchDraft): {
     outcome: "accepted" | "already_satisfied" | "conflict" | "error";
     beforeSha256: string | null;
@@ -670,12 +683,18 @@ export interface ToolRuntimeContext {
   signal?: AbortSignal;
   processManager?: ProcessManager;
   shellSurface?: ShellSurface;
+  forkSurface?: ForkSurface;
   defaultYieldMs?: number;
   enableScratch?: boolean;
   deadlineAt?: number | null;
   shellWorkspaceRoot?: (branch: BranchRecord, workspace?: "branch" | "scratch") => string;
   wrapCommand?: (branch: BranchRecord, command: string, workspaceRoot: string) => { file: string; argsPrefix: string[] } | undefined;
   readArtifact?: (id: string) => { content: string; secrecy: ScopeTag[] };
+  onBranchRequest?: (args: {
+    action: BranchControlAction;
+    branchId?: string;
+    paths?: string[];
+  }) => Promise<ToolExecutionResult>;
   onForkRequest?: (args: {
     goal: string;
     scopePaths?: string[];
