@@ -40,12 +40,35 @@ function variantGuidance(variant: ForkPromptVariant, mode?: WorkWorkspaceMode): 
   return guidance;
 }
 
+function v2VariantGuidance(variant: ForkPromptVariant, mode?: WorkWorkspaceMode): string[] {
+  const guidance: string[] = [];
+  if (variant === "a_baseline" || variant === "b_unrestricted") return guidance;
+  guidance.push(
+    "The branch already inherits your conversation history and live files—specify only the branch goal and what to verify or return, without restating background.",
+  );
+  if (variant === "c1_inherit") return guidance;
+  guidance.push(
+    "The inherited prompt prefix reuses cache, and all intermediate tool calls and verbose outputs stay out of your context—only a concise terminal card and staged diff return.",
+  );
+  if (variant === "c2_cost") return guidance;
+  guidance.push(
+    "Use it for focused profiling, testing an alternative hypothesis or risky edit without dirtying your workspace, or independently verifying a result.",
+  );
+  if (variant === "d_lightweight") return guidance;
+  if (mode !== "direct") {
+    guidance.push(
+      "Launch one or more branches asynchronously while continuing independent work; use branch(wait) when ready, branch(revoke) early if a direction is superseded or stuck (keeping partial edits and findings), and branch(apply) only for verified improvements.",
+    );
+  }
+  return guidance;
+}
+
 export function forkPromptGuidance(
   variant: ForkPromptVariant,
   mode?: WorkWorkspaceMode,
   surface: ForkSurface = "v1",
 ): string {
-  if (surface === "v2") return "";
+  if (surface === "v2") return v2VariantGuidance(variant, mode).join(" ");
   return variantGuidance(variant, mode).join(" ");
 }
 
@@ -59,19 +82,28 @@ export function forkDescription(options: {
 }): string {
   const surface = options.forkSurface ?? "v1";
   if (surface === "v2") {
+    const extra = options.location === "tool" ? v2VariantGuidance(options.variant, options.mode).join(" ") : "";
     if (options.mode === "direct") {
-      return "Run a branch synchronously from your current context in your live workspace. File edits and commands apply in place.";
+      return ["Run a branch synchronously from your current context in your live workspace. File edits and commands apply in place.", extra]
+        .filter(Boolean)
+        .join(" ");
     }
     if (options.mode === "virtual_overlay") {
       const delivery = options.canCommitWorkspace === false
         ? "Its report and staged file changes are saved for review."
         : "Its report and file changes stay staged for you to inspect or apply with branch.";
-      return `Start a branch from your current context in an isolated file overlay without shell execution. It can inspect and edit files while you continue. ${delivery} Revoking it preserves partial work.`;
+      return [
+        `Start a branch from your current context in an isolated file overlay without shell execution. It can inspect and edit files while you continue. ${delivery} Revoking it preserves partial work.`,
+        extra,
+      ].filter(Boolean).join(" ");
     }
     const delivery = options.canCommitWorkspace === false
       ? "Its report and staged file changes are saved for review."
       : "Its report and file changes stay staged for you to inspect or apply with branch.";
-    return `Start a branch from your current context in an isolated workspace. It can investigate, edit files, and run checks while you continue. ${delivery} Revoking it preserves partial work.`;
+    return [
+      `Start a branch from your current context in an isolated workspace. It can investigate, edit files, and run checks while you continue. ${delivery} Revoking it preserves partial work.`,
+      extra,
+    ].filter(Boolean).join(" ");
   }
   const common = "Run a sub-task on a separate branch starting from a copy of your current context; only its final report returns, keeping its tool calls and output out of your context.";
   const baseline = options.variant === "a_baseline"

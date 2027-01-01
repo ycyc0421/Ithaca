@@ -181,6 +181,43 @@ describe("Ithaca v2.5 Revocable Fork + Branch Architecture", () => {
     const forkSchema = forkTool.parameters as { properties: Record<string, unknown>; required: string[] };
     assert.deepEqual(Object.keys(forkSchema.properties), ["goal"]);
     assert.deepEqual(forkSchema.required, ["goal"]);
+    assert.doesNotMatch(forkTool.description, /reuses cache/);
+
+    // Graded v2 prompt variants (V2-B bare vs V2-C cache/context ROI vs V2-E parallel working + revoke/apply)
+    const regC = createToolRegistry({
+      forkSurface: "v2",
+      workWorkspaceMode: "worktree_copy",
+      forkPromptVariant: "c2_cost",
+      forkPromptLocation: "tool",
+    });
+    const descC = regC.getToolsForBranch({
+      role: "main",
+      capabilities: fx.mainBranch.capabilities,
+      forkMode: "model_assisted",
+      depth: 0,
+      workspaceMode: "direct",
+    }).find(t => t.name === "fork")!.description;
+    assert.match(descC, /reuses cache/);
+    assert.match(descC, /stay out of your context/);
+    assert.doesNotMatch(descC, /branch\(revoke\) early/);
+
+    const regE = createToolRegistry({
+      forkSurface: "v2",
+      workWorkspaceMode: "worktree_copy",
+      forkPromptVariant: "e_parallel",
+      forkPromptLocation: "tool",
+    });
+    const descE = regE.getToolsForBranch({
+      role: "main",
+      capabilities: fx.mainBranch.capabilities,
+      forkMode: "model_assisted",
+      depth: 0,
+      workspaceMode: "direct",
+    }).find(t => t.name === "fork")!.description;
+    assert.match(descE, /reuses cache/);
+    assert.match(descE, /risky edit without dirtying your workspace/);
+    assert.match(descE, /branch\(revoke\) early/);
+    assert.match(descE, /branch\(apply\) only for verified improvements/);
 
     const branchTool = projected.context.tools!.find(t => t.name === "branch")!;
     const branchSchema = branchTool.parameters as { properties: Record<string, unknown>; required: string[] };
