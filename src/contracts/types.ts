@@ -64,6 +64,8 @@ export interface WorktreeManifest {
   forkBaseline?: Record<string, { sha256: string | null; executable: boolean }>;
   netChangesOnly?: boolean;
   finalizing?: boolean;
+  /** A failed harvest/publication left the only copy of edits on disk. */
+  salvageFailed?: boolean;
   inheritedArtifacts: Record<string, string>;
   binary: string[];
   executable?: string[];

@@ -66,6 +66,7 @@ interface V2FixtureOptions {
   keepRecentTokens?: number;
   hardReserveTokens?: number;
   autoCompactBackground?: boolean;
+  autoDistillBackground?: boolean;
   handler?: (input: ModelCallInput) => Promise<AssistantMessage> | AssistantMessage;
 }
 
@@ -157,6 +158,7 @@ function createV2Fixture(opts: V2FixtureOptions = {}) {
     ...(opts.branchWaitYieldMs !== undefined ? { branchWaitYieldMs: opts.branchWaitYieldMs } : {}),
     runBudgetLimit: budgetLimit,
     autoProposeBackground: true,
+    autoDistillBackground: opts.autoDistillBackground,
     autoCompactBackground: opts.autoCompactBackground ?? false,
   });
 
@@ -181,11 +183,17 @@ describe("Ithaca v2.5 Revocable Fork + Branch Architecture", () => {
 
     const forkTool = projected.context.tools!.find(t => t.name === "fork")!;
     const forkSchema = forkTool.parameters as { properties: Record<string, unknown>; required: string[] };
-    assert.deepEqual(Object.keys(forkSchema.properties), ["goal"]);
+    assert.deepEqual(Object.keys(forkSchema.properties), ["goal", "context"]);
+    assert.deepEqual((forkSchema.properties.context as { enum: string[] }).enum, ["inherit", "fresh"]);
     assert.deepEqual(forkSchema.required, ["goal"]);
-    assert.doesNotMatch(forkTool.description, /reuses cache/);
+    assert.match(forkTool.description, /asynchronous.*workspace snapshot/);
+    assert.match(forkTool.description, /inherits prior conversation by default.*fresh/);
+    assert.match(forkTool.description, /separate tool transcript.*shares the run budget/);
+    assert.match(forkTool.description, /caching may reduce input cost/);
+    assert.match(forkTool.description, /only when applied/);
+    assert.doesNotMatch(forkTool.description, /reuses cache|without dirtying/);
 
-    // Graded v2 prompt variants (V2-B bare vs V2-C cache/context ROI vs V2-E parallel working + revoke/apply)
+    // CLI variants retain their names without promising a cache hit or free work.
     const regC = createToolRegistry({
       forkSurface: "v2",
       workWorkspaceMode: "worktree_copy",
@@ -199,9 +207,9 @@ describe("Ithaca v2.5 Revocable Fork + Branch Architecture", () => {
       depth: 0,
       workspaceMode: "direct",
     }).find(t => t.name === "fork")!.description;
-    assert.match(descC, /reuses cache/);
-    assert.match(descC, /stay out of your context/);
-    assert.doesNotMatch(descC, /branch\(revoke\) early/);
+    assert.match(descC, /shared run budget/);
+    assert.match(descC, /caching may reduce input cost/);
+    assert.doesNotMatch(descC, /reuses cache/);
 
     const regE = createToolRegistry({
       forkSurface: "v2",
@@ -216,15 +224,14 @@ describe("Ithaca v2.5 Revocable Fork + Branch Architecture", () => {
       depth: 0,
       workspaceMode: "direct",
     }).find(t => t.name === "fork")!.description;
-    assert.match(descE, /reuses cache/);
-    assert.match(descE, /risky edit without dirtying your workspace/);
-    assert.match(descE, /branch\(revoke\) early/);
-    assert.match(descE, /branch\(apply\) only for verified improvements/);
+    assert.match(descE, /run concurrently/);
+    assert.match(descE, /revoke a branch and collect partial work/);
 
     const branchTool = projected.context.tools!.find(t => t.name === "branch")!;
     const branchSchema = branchTool.parameters as { properties: Record<string, unknown>; required: string[] };
     assert.deepEqual(Object.keys(branchSchema.properties).sort(), ["action", "branchId", "paths"]);
     assert.deepEqual(branchSchema.required, ["action"]);
+    assert.deepEqual((branchSchema.properties.action as { enum: string[] }).enum, ["wait", "revoke", "apply"]);
 
     // Policy checks for branch control calls
     type AuthInput = Parameters<typeof fx.policy.authorizeToolCall>[0];
@@ -278,6 +285,327 @@ describe("Ithaca v2.5 Revocable Fork + Branch Architecture", () => {
       ),
       "block",
     );
+  });
+
+  it("projects only supported actions for review-only, direct and overlay workspaces", () => {
+    const fx = createV2Fixture({ proposalJoinMode: "review" });
+    const tools = fx.harness.project(fx.mainBranch.id).context.tools!;
+    const branch = tools.find(t => t.name === "branch")!;
+    const schema = branch.parameters as { properties: { action: { enum: string[] }; paths?: unknown } };
+    assert.deepEqual(schema.properties.action.enum, ["wait", "revoke"]);
+    assert.equal(schema.properties.paths, undefined);
+    assert.doesNotMatch(JSON.stringify(branch), /apply/i);
+    assert.match(tools.find(t => t.name === "fork")!.description, /review only/);
+    fx.harness.setProposalJoinMode("auto_clean");
+    const unlocked = fx.harness.project(fx.mainBranch.id).context.tools!.find(t => t.name === "branch")!;
+    assert.match(JSON.stringify(unlocked.parameters), /"apply"/);
+    fx.harness.setProposalJoinMode("review");
+    assert.doesNotMatch(JSON.stringify(fx.harness.project(fx.mainBranch.id).context.tools!.find(t => t.name === "branch")), /apply/i);
+
+    const direct = createV2Fixture({ workWorkspaceMode: "direct" });
+    const directTools = direct.harness.project(direct.mainBranch.id).context.tools!;
+    assert.ok(!directTools.some(t => t.name === "branch"));
+    const directDesc = directTools.find(t => t.name === "fork")!.description;
+    assert.match(directDesc, /synchronously.*live workspace.*in place/);
+    assert.doesNotMatch(directDesc, /staged|asynchronous|snapshot/);
+
+    const overlay = createV2Fixture({ workWorkspaceMode: "virtual_overlay" });
+    const overlayDesc = overlay.harness.project(overlay.mainBranch.id).context.tools!.find(t => t.name === "fork")!.description;
+    assert.match(overlayDesc, /isolated file overlay without shell execution/);
+  });
+
+  it("fork(context: fresh) omits prior messages but inherits the live workspace snapshot and IFC taint", async () => {
+    const fx = createV2Fixture({ foregroundWorkspaceMode: "virtual_overlay" });
+    fx.model.enqueueForRole("main",
+      assistantToolCalls([{ name: "write", arguments: { path: "draft.txt", content: "overlay revision" } }]),
+      assistantToolCalls([
+        { name: "fork", arguments: { goal: "Read the draft", context: "fresh" } },
+        { name: "fork", arguments: { goal: "Compare the draft" } },
+      ]),
+      assistantText("Await reports."), assistantText("Received."), assistantText("Done."),
+    );
+    fx.model.enqueueForRole("work",
+      assistantToolCalls([{ name: "read", arguments: { path: "draft.txt" } }]),
+      assistantText("Read the draft."), assistantText("Compared."),
+    );
+    await fx.harness.submitUserMessage({ surfaceId: fx.privateSurface.id, text: "PARENT_HISTORY_SENTINEL", channel: "task" });
+    const calls = fx.model.capturedCalls.filter(c => c.branch.role === "work");
+    const fresh = calls.filter(c => c.branch.goal === "Read the draft");
+    const inherited = calls.find(c => c.branch.goal === "Compare the draft")!;
+    assert.match(JSON.stringify(inherited.projected.context.messages), /PARENT_HISTORY_SENTINEL/);
+    assert.doesNotMatch(JSON.stringify(fresh.map(c => c.projected.context.messages)), /PARENT_HISTORY_SENTINEL/);
+    assert.ok(fresh[0]!.branch.taint.length);
+    assert.deepEqual(fresh[0]!.branch.taint, inherited.branch.taint);
+    assert.deepEqual(fresh[0]!.branch.taint, fx.privateSurface.allowedScopes);
+    assert.match(JSON.stringify(fresh[1]!.projected.context.messages.at(-1)), /overlay revision/);
+  });
+
+  for (const delivery of ["wait", "task"] as const) {
+    it(`delivers B exactly once after a mixed A-completed/B-running ${delivery} card`, async () => {
+      const allowA = deferred();
+      const allowB = deferred();
+      const fx = createV2Fixture();
+      const waitOrFinish = () => delivery === "wait"
+        ? assistantToolCalls([{ name: "branch", arguments: { action: "wait" } }])
+        : assistantText("Provisional answer");
+      fx.model.enqueueForRole("work",
+        async () => { await allowA.promise; return assistantText("A_REPORT"); },
+        async () => { await allowB.promise; return assistantText("B_REPORT"); },
+      );
+      fx.model.enqueueForRole("main",
+        assistantToolCalls([
+          { name: "fork", arguments: { goal: "Inspect A" } },
+          { name: "fork", arguments: { goal: "Inspect B" } },
+        ]),
+        () => { allowA.resolve(); return waitOrFinish(); },
+        input => {
+          const first = JSON.stringify(input.projected.context.messages.at(-1));
+          allowB.resolve();
+          assert.match(first, /\[branch br_[\w-]+ completed .*goal: Inspect A.*A_REPORT.*\[branch br_[\w-]+ running/);
+          return waitOrFinish();
+        },
+        assistantText("Both reports received"),
+      );
+      const result = await fx.harness.submitUserMessage({
+        surfaceId: fx.privateSurface.id, text: "Inspect two branches",
+        channel: delivery === "task" ? "task" : "interactive",
+      });
+      await fx.harness.waitForBackgroundWork();
+      assert.match(JSON.stringify(result.assistantEvent?.payload), /Both reports received/);
+      const events = fx.store.getAncestry(fx.store.getBranch(fx.mainBranch.id)!.headEventId!);
+      const deliveries = events.filter(e => e.kind === (delivery === "task" ? "status" : "tool_result"));
+      const text = JSON.stringify(deliveries.map(e => e.payload));
+      assert.equal(text.match(/A_REPORT/g)?.length, 1);
+      assert.equal(text.match(/B_REPORT/g)?.length, 1);
+      assert.match(text, /completed .*goal: Inspect B.*B_REPORT/);
+    });
+  }
+
+  it("wakes unattended waiters on failed publication and protects the only copy of child edits across recovery", async () => {
+    const fx = createV2Fixture();
+    const finish = deferred();
+    let attempts = 0;
+    fx.store.createProposal = () => {
+      attempts++;
+      throw new Error("Simulated publication failure");
+    };
+    fx.model.enqueueForRole("work",
+      assistantToolCalls([{ name: "write", arguments: { path: "lost.txt", content: "not lost" } }]),
+      async () => { await finish.promise; return assistantText("Edited."); },
+    );
+    fx.model.enqueueForRole("main",
+      assistantToolCalls([{ name: "fork", arguments: { goal: "Edit lost.txt" } }]),
+      () => { finish.resolve(); return assistantText("Waiting for edits."); },
+      input => {
+        const notice = JSON.stringify(input.projected.context.messages.at(-1));
+        assert.match(notice, /\[branch br_[\w-]+ failed .*finalization failed/);
+        return assistantToolCalls([{ name: "branch", arguments: { action: "wait", branchId: notice.match(/br_[\w-]+/)![0]! } }]);
+      },
+      input => {
+        assert.match(JSON.stringify(input.projected.context.messages.at(-1)), /finalization failed/);
+        return assistantText("Publication failed.");
+      },
+    );
+    const result = await fx.harness.submitUserMessage({ surfaceId: fx.privateSurface.id, text: "Edit", channel: "task" });
+    assert.match(JSON.stringify(result.assistantEvent?.payload), /Publication failed/);
+    await fx.harness.waitForBackgroundWork();
+    const child = fx.store.listBranches(fx.identity.id, { role: "work" })[0]!;
+    assert.equal(attempts, 1);
+    assert.equal(child.lifecycleStatus, "cancelled");
+    assert.equal(fx.store.listProposals(fx.identity.id).length, 0);
+    assert.equal(readFileSync(join(child.workspaceRef!, "lost.txt"), "utf8"), "not lost");
+    fx.store.close();
+    const reopened = openSqliteStore(fx.paths.dbPath, { blobDir: fx.paths.blobDir });
+    cleanups.push(() => reopened.close());
+    assert.ok(!reopened.listAbandonedWorktrees(fx.identity.id).some(b => b.id === child.id));
+  });
+
+  for (const failure of ["error", "interrupt"] as const) {
+    it(`stops and salvages active subtrees before returning from unattended parent ${failure}`, async () => {
+      const started = deferred();
+      const fx = createV2Fixture();
+      const hold = async (input: ModelCallInput) => {
+        if (input.branch.goal === "Nested edit") started.resolve();
+        await new Promise<void>(resolve => input.signal!.addEventListener("abort", () => resolve(), { once: true }));
+        return assistantText("Unexpected completion");
+      };
+      fx.model.enqueueForRole("work",
+        assistantToolCalls([{ name: "fork", arguments: { goal: "Nested edit" } }]),
+        assistantToolCalls([{ name: "write", arguments: { path: "partial", content: "nested" } }]),
+        hold, hold,
+      );
+      fx.model.enqueueForRole("main",
+        assistantToolCalls([{ name: "fork", arguments: { goal: "Outer work" } }]),
+        async input => {
+          await started.promise;
+          if (failure === "error") throw new Error("Main model unavailable");
+          fx.harness.abortActiveTurn(input.branch.id);
+          return assistantText("Interrupted");
+        },
+      );
+      const run = fx.harness.submitUserMessage({ surfaceId: fx.privateSurface.id, text: "Delegate", channel: "task" });
+      if (failure === "error") await assert.rejects(run, /Main model unavailable/);
+      else assert.equal((await run).assistantEvent, null);
+      const children = fx.store.listBranches(fx.identity.id, { role: "work" });
+      assert.equal(children.length, 2);
+      for (const child of children) {
+        assert.equal(child.lifecycleStatus, "cancelled");
+        assert.equal(child.runStatus, "idle");
+        assert.equal(existsSync(child.workspaceRef!), false);
+      }
+      const nested = children.find(c => c.goal === "Nested edit")!;
+      const proposals = fx.store.listProposals(fx.identity.id, { branchId: nested.id });
+      assert.equal(proposals.length, 1);
+      assert.equal(proposals[0]!.items[0]!.patchDraft?.relativePath, "partial");
+      await fx.harness.waitForBackgroundWork();
+    });
+  }
+
+  it("saves isolated foreground budget/deadline edits for review without auto-joining, even under auto_clean", async () => {
+    for (const mode of ["git_worktree", "worktree_copy"] as const) {
+      const fx = createV2Fixture({ foregroundWorkspaceMode: mode, maxTurns: mode === "git_worktree" ? 1 : 3 });
+      fx.model.enqueueForRole("main",
+        assistantToolCalls([{ name: "write", arguments: { path: "partial.txt", content: "foreground edits" } }]),
+        input => {
+          fx.harness.abortActiveTurn(input.branch.id, new BudgetExceededError("Identity deadline exceeded"));
+          return assistantText("Too late.");
+        },
+      );
+      await assert.rejects(
+        fx.harness.submitUserMessage({ surfaceId: fx.privateSurface.id, text: "Edit foreground", channel: "task" }),
+        BudgetExceededError,
+      );
+      assert.equal(existsSync(join(fx.root, "partial.txt")), false);
+      const proposals = fx.store.listProposals(fx.identity.id, { branchId: fx.mainBranch.id });
+      assert.equal(proposals.length, 1);
+      assert.equal(proposals[0]!.status, "open");
+      const item = proposals[0]!.items[0]!;
+      assert.equal(item.decision, "pending");
+      assert.equal(item.patchDraft?.relativePath, "partial.txt");
+      assert.equal(fx.store.readArtifactContent(item.patchDraft!.stagedArtifactId!), "foreground edits");
+    }
+  });
+
+  it("does not turn a failed foreground salvage into an abandoned orphan or mask the budget error", async () => {
+    const fx = createV2Fixture({ foregroundWorkspaceMode: "worktree_copy", maxTurns: 1 });
+    fx.store.createProposal = () => { throw new Error("Publication unavailable"); };
+    fx.model.enqueueForRole("main", assistantToolCalls([{ name: "write", arguments: { path: "partial.txt", content: "recover me" } }]));
+    await assert.rejects(fx.harness.submitUserMessage({ surfaceId: fx.privateSurface.id, text: "Edit" }), BudgetExceededError);
+    const branch = fx.store.getBranch(fx.mainBranch.id)!;
+    fx.store.close();
+    const reopened = openSqliteStore(fx.paths.dbPath, { blobDir: fx.paths.blobDir });
+    cleanups.push(() => reopened.close());
+    assert.ok(!reopened.listAbandonedWorktrees(fx.identity.id).some(b => b.id === branch.id));
+    assert.equal(readFileSync(join(branch.workspaceRef!, "partial.txt"), "utf8"), "recover me");
+  });
+
+  it("packages staged patches when review distillation fails, before deleting the worker copy", async () => {
+    const fx = createV2Fixture({ proposalJoinMode: "review", autoDistillBackground: true });
+    fx.model.enqueueForRole("work",
+      assistantToolCalls([{ name: "write", arguments: { path: "review.txt", content: "proposal body" } }]),
+      assistantText("Ready for review."),
+    );
+    fx.model.enqueueForRole("distill", assistantText("invalid distillation"));
+    fx.model.enqueueForRole("main",
+      assistantToolCalls([{ name: "fork", arguments: { goal: "Review change" } }]),
+      assistantText("Provisional answer."), assistantText("Done."),
+    );
+    await fx.harness.submitUserMessage({ surfaceId: fx.privateSurface.id, text: "Delegate", channel: "task" });
+    await fx.harness.waitForBackgroundWork();
+    assert.ok(fx.model.capturedCalls.some(call => call.role === "distill"));
+    const child = fx.store.listBranches(fx.identity.id, { role: "work" })[0]!;
+    const proposals = fx.store.listProposals(fx.identity.id, { branchId: child.id });
+    assert.equal(proposals.length, 1);
+    assert.equal(proposals[0]!.status, "open");
+    const patch = proposals[0]!.items.find(i => i.kind === "patch")!.patchDraft!;
+    assert.equal(fx.store.readArtifactContent(patch.stagedArtifactId!), "proposal body");
+    assert.equal(existsSync(child.workspaceRef!), false);
+    assert.equal(existsSync(join(fx.root, "review.txt")), false);
+  });
+
+  it("processes a steer queued during a worker's final model call before publishing its report", async () => {
+    const fx = createV2Fixture();
+    fx.model.enqueueForRole("main",
+      assistantToolCalls([{ name: "fork", arguments: { goal: "Report status" } }]),
+      assistantText("Provisional."), assistantText("Done."),
+    );
+    fx.model.enqueueForRole("work",
+      input => {
+        const source = fx.store.getAncestry(input.branch.headEventId!).findLast(e => e.kind === "user")!;
+        fx.harness.steer(input.branch.id, source.id, "Include the extra check");
+        return assistantText("Too early.");
+      },
+      input => {
+        assert.match(JSON.stringify(input.projected.context.messages.at(-1)), /Steer update.*extra check/);
+        return assistantText("Extra check completed.");
+      },
+    );
+    await fx.harness.submitUserMessage({ surfaceId: fx.privateSurface.id, text: "Delegate", channel: "task" });
+    const lastMain = fx.model.capturedCalls.findLast(call => call.branch.role === "main")!;
+    const messages = JSON.stringify(lastMain.projected.context.messages);
+    assert.match(messages, /report: Extra check completed/);
+    assert.doesNotMatch(messages, /Too early/);
+  });
+
+  it("delivers a yielded command's late exit and unread output once before accepting a task answer", async () => {
+    const fx = createV2Fixture();
+    fx.model.enqueueForRole("main",
+      assistantToolCalls([{ name: "bash", arguments: { command: "sleep 0.1; printf late-failure; exit 7", yieldMs: 0 } }]),
+      async input => {
+        assert.match(JSON.stringify(input.projected.context.messages.at(-1)), /sessionId: sh_/);
+        await new Promise(resolve => setTimeout(resolve, 350));
+        return assistantText("Checks passed.");
+      },
+      input => {
+        assert.match(JSON.stringify(input.projected.context.messages.at(-1)), /session sh_.* exited 7.*artifact:ar_/i);
+        return assistantText("Check failed.");
+      },
+    );
+    const result = await fx.harness.submitUserMessage({ surfaceId: fx.privateSurface.id, text: "Run checks", channel: "task" });
+    assert.match(JSON.stringify(result.assistantEvent?.payload), /Check failed/);
+    const notices = fx.store.getAncestry(result.assistantEvent!.id)
+      .filter(e => e.kind === "status" && "status" in e.payload && e.payload.status === "shell_exit");
+    assert.equal(notices.length, 1);
+    assert.equal(fx.store.readArtifactContent(notices[0]!.artifactRefs[0]!), "late-failure");
+  });
+
+  it("provides complete text diffs, bounded binary/huge entries, and a short single-line goal label", async () => {
+    for (const mode of ["worktree_copy", "virtual_overlay"] as const) {
+      const fx = createV2Fixture({ workWorkspaceMode: mode });
+      const before = Array.from({ length: 15 }, (_, i) => `old ${i}`).join("\n") + "\n";
+      const longLine = "long".repeat(80);
+      const after = before.replaceAll("old", "new") + longLine + "\n";
+      writeFileSync(join(fx.root, "change.txt"), before);
+      fx.model.enqueueForRole("work",
+        input => {
+          if (mode === "worktree_copy") {
+            writeFileSync(join(input.branch.workspaceRef!, "data.bin"), Buffer.from([0, 255, 1]));
+            writeFileSync(join(input.branch.workspaceRef!, "large.txt"), "huge".repeat(100_000));
+          }
+          return assistantToolCalls([{ name: "write", arguments: { path: "change.txt", content: after } }]);
+        },
+        assistantText("Finished edits."),
+      );
+      fx.model.enqueueForRole("main",
+        assistantToolCalls([{ name: "fork", arguments: { goal: "Update\n  change.txt " + "word ".repeat(40) + "HIDDEN_TAIL" } }]),
+        assistantText("Provisional."), assistantText("Done."),
+      );
+      await fx.harness.submitUserMessage({ surfaceId: fx.privateSurface.id, text: "Edit", channel: "task" });
+      const last = fx.model.capturedCalls.findLast(c => c.branch.role === "main")!;
+      const card = JSON.stringify(last.projected.context.messages.at(-1));
+      assert.match(card, /goal: Update change\.txt .{1,60}…/);
+      assert.doesNotMatch(card, /HIDDEN_TAIL/);
+      const diffId = card.match(/diff: artifact:(ar_[\w-]+)/)![1]!;
+      const text = fx.store.readArtifactContent(diffId)!;
+      assert.match(text, /--- a\/change\.txt\n\+\+\+ b\/change\.txt/);
+      assert.match(text, /-old 14\n/);
+      assert.ok(text.includes("+new 14\n+" + longLine));
+      if (mode === "worktree_copy") {
+        assert.match(text, /binary create data\.bin/);
+        assert.match(text, /large\.txt.*\n.*too large/);
+        assert.ok(text.length < 4096);
+      }
+    }
   });
 
   it("supports N thinking + M working with fast mid-flight revoke, visible-only stream delta salvage, zero disk leak, and selective file cherry-pick", async () => {
@@ -573,6 +901,32 @@ describe("Ithaca v2.5 Revocable Fork + Branch Architecture", () => {
     }
   });
 
+  it("piggybacks a repeated-tool-error anomaly once while the child is still running", async () => {
+    const stalled = deferred();
+    const finish = deferred();
+    const fx = createV2Fixture();
+    writeFileSync(join(fx.root, "ok"), "ok");
+    fx.model.enqueueForRole("work",
+      assistantToolCalls([
+        { name: "read", arguments: { path: "missing-1" } },
+        { name: "read", arguments: { path: "missing-2" } },
+      ]),
+      async () => { stalled.resolve(); await finish.promise; return assistantText("Worker finished."); },
+    );
+    const check = () => assistantToolCalls([{ name: "read", arguments: { path: "ok" } }]);
+    fx.model.enqueueForRole("main",
+      assistantToolCalls([{ name: "fork", arguments: { goal: "Check files" } }]),
+      async () => { await stalled.promise; return check(); },
+      check(),
+      async () => { finish.resolve(); await fx.harness.waitForBackgroundWork(); return check(); },
+      assistantText("Done."),
+    );
+    const result = await fx.harness.submitUserMessage({ surfaceId: fx.privateSurface.id, text: "Check progress" });
+    const messages = JSON.stringify(fx.store.getAncestry(result.assistantEvent!.id).map(e => e.payload));
+    assert.equal(messages.match(/2 consecutive tool errors observed/g)?.length, 1);
+    assert.equal(messages.match(/Worker finished\./g)?.length, 1);
+  });
+
   it("piggybacks at most one merged HUD block per tool group, preserves byte-for-byte historical KV message prefix, and hides agentStaged proposals from LettersPage", async () => {
     const childTurn1Done = deferred<void>();
     const allowChildFinish = deferred<void>();
@@ -599,7 +953,7 @@ describe("Ithaca v2.5 Revocable Fork + Branch Architecture", () => {
         }
         if (mainTurnSnapshots.length === 2) {
           await childTurn1Done.promise;
-          // Fire TWO tools in one group -> HUD notice must appear ONLY on the final tool result of the group!
+          // Ordinary progress should not piggyback on either tool.
           return assistantToolCalls([
             { name: "read", id: "m_r1", arguments: { path: "hud.txt" } },
             { name: "read", id: "m_r2", arguments: { path: "hud.txt" } },
@@ -635,7 +989,7 @@ describe("Ithaca v2.5 Revocable Fork + Branch Architecture", () => {
       assert.deepEqual(next.slice(0, prev.length), prev, `Turn ${i} -> ${i + 1} mutated historical message prefix!`);
     }
 
-    // Verify r1 did NOT receive HUD, while r2 (last tool in group) DID receive running HUD, and r3 received completed HUD!
+    // Routine progress is silent, but the compact terminal card still arrives automatically.
     const mainEvents = fx.store.getAncestry(fx.store.getBranch(fx.mainBranch.id)!.headEventId!);
     const results = mainEvents
       .filter(e => e.kind === "tool_result")
@@ -644,7 +998,7 @@ describe("Ithaca v2.5 Revocable Fork + Branch Architecture", () => {
     const r2 = JSON.stringify(results.find(r => r.toolCallId === "m_r2")!.content);
     const r3 = JSON.stringify(results.find(r => r.toolCallId === "m_r3")!.content);
     assert.doesNotMatch(r1, /\[branch br_/);
-    assert.match(r2, /\[branch br_[^\]]+ running .*modified: hud\.txt/);
+    assert.doesNotMatch(r2, /\[branch br_/);
     assert.match(r3, /\[branch br_[^\]]+ completed .*1 staged file\(s\): hud\.txt/);
 
     // DeskService LettersPage openProposalCount stays 0 for agentStaged proposals (zero UI toast spam)!

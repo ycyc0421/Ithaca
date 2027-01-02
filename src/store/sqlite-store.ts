@@ -689,10 +689,10 @@ export class SqliteIthacaStore implements IthacaStore {
       WHERE identity_id = ? AND worktree_owner IS NOT NULL`).all(identityId);
     return rows.filter(row => {
       const alive = ownerAlive(String(row.worktree_owner));
-      if (alive && row.worktree_manifest_json) {
+      if (row.worktree_manifest_json) {
         try {
           const manifest = JSON.parse(String(row.worktree_manifest_json)) as WorktreeManifest;
-          if (manifest.finalizing) return false;
+          if (manifest.salvageFailed || (alive && manifest.finalizing)) return false;
         } catch {
           // Ignore malformed manifest JSON during recovery scan.
         }

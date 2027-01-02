@@ -15,13 +15,12 @@ export interface BranchToolOptions {
 }
 
 export function branchDescription(options: BranchToolOptions = {}): string {
-  if (options.canCommitWorkspace === false) {
-    return "Wait for a branch or stop it while keeping partial work. Omit branchId when waiting for any branch.";
-  }
-  return "Wait for a branch, stop it while keeping partial work, or apply its staged files to your workspace. Omit branchId when waiting for any branch. Omit paths to apply all remaining staged files.";
+  const apply = options.canCommitWorkspace === false ? "" : " Apply staged changes to your workspace.";
+  return "Wait for a result or progress update, or revoke a branch and collect partial work." + apply;
 }
 
 export function createBranchTool(options: BranchToolOptions = {}) {
+  const canApply = options.canCommitWorkspace !== false;
   const nonEmptyPaths = {
     type: "array",
     items: nonempty,
@@ -34,14 +33,13 @@ export function createBranchTool(options: BranchToolOptions = {}) {
     parameters: parameters({
       action: {
         type: "string",
-        enum: ["wait", "revoke", "apply"],
-        description: "wait: await next result or bounded progress check-in; revoke: stop branch and preserve partial work; apply: commit staged files.",
+        enum: canApply ? ["wait", "revoke", "apply"] : ["wait", "revoke"],
       },
       branchId: {
         ...nonempty,
-        description: "Target branch ID (required for revoke and apply; omit on wait to await any active child branch).",
+        description: "Omit to wait for any child. Required for other actions.",
       },
-      paths: nonEmptyPaths,
+      ...(canApply ? { paths: nonEmptyPaths } : {}),
     }, ["action"]),
   }, false, async (args, ctx) => {
     if (!ctx.onBranchRequest) throw new Error("Branch control is unavailable.");

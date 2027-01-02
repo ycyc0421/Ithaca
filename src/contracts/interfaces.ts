@@ -739,6 +739,8 @@ export interface ToolRegistry {
     workspaceMode?: WorkspaceMode;
     forkMode: IdentityConfig["forkMode"];
     depth: number;
+    /** Current harness policy, including live join-mode changes. */
+    reviewOnly?: boolean;
     disableOptionalFork?: boolean;
   }): Tool[];
   getDefinition(toolName: string): ToolDefinition | null;

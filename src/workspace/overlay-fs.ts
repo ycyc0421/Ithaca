@@ -68,9 +68,20 @@ function atomicWrite(path: string, content: string | Buffer, canReplace?: () => 
   }
 }
 
-export function diffPreview(rel: string, base: string | null, target: string | null): string {
-  const oldLines = base?.split("\n") ?? [];
-  const newLines = target?.split("\n") ?? [];
+export function diffPreview(rel: string, base: string | null, target: string | null, mode: "preview" | "full" = "preview"): string {
+  const full = mode === "full";
+  // Keep proposal previews small. Inspection artifacts retain entire changed lines,
+  // including the distinction between a final newline and an unterminated line.
+  function lines(text: string | null) {
+    if (text === null || (full && !text)) return [];
+    if (!full) return text.split("\n");
+    const parts = text.split("\n");
+    if (text.endsWith("\n")) parts.pop();
+    else parts[parts.length - 1] += "\n\\ No newline at end of file";
+    return parts;
+  }
+  const oldLines = lines(base);
+  const newLines = lines(target);
   let start = 0;
   while (start < oldLines.length && oldLines[start] === newLines[start]) start++;
   let endOld = oldLines.length;
@@ -79,16 +90,19 @@ export function diffPreview(rel: string, base: string | null, target: string | n
     endOld--;
     endNew--;
   }
+  const range = (end: number) => `${full && start === end ? start : start + 1},${end - start}`;
   const preview = [
     `--- ${base === null ? "/dev/null" : "a/" + rel}`,
     `+++ ${target === null ? "/dev/null" : "b/" + rel}`,
-    `@@ -${start + 1},${endOld - start} +${start + 1},${endNew - start} @@`,
+    `@@ -${range(endOld)} +${range(endNew)} @@`,
   ];
   function append(lines: string[], end: number, prefix: string) {
-    for (const line of lines.slice(start, Math.min(end, start + 8))) {
-      preview.push(prefix + (line.length > 160 ? line.slice(0, 160) + "…" : line));
+    const stop = full ? end : Math.min(end, start + 8);
+    for (let i = start; i < stop; i++) {
+      const line = lines[i]!;
+      preview.push(prefix + (!full && line.length > 160 ? line.slice(0, 160) + "…" : line));
     }
-    if (end - start > 8) preview.push("…");
+    if (stop < end) preview.push("…");
   }
   append(oldLines, endOld, "-");
   append(newLines, endNew, "+");
@@ -259,12 +273,13 @@ export class VirtualOverlayWorkspace implements WorkspaceView {
 
   // A patch path names one regular file. Reject redirected paths and special
   // files before reading bytes, including FIFOs that would block the harness.
-  readPatchBase(input: string): Buffer | null {
+  readPatchBase(input: string, maxBytes = Infinity): Buffer | null {
     const { path, rel } = this.writeTarget(input, false);
     if (rel !== input) throw new PolicyDeniedError(`Non-canonical patch path: ${input}`);
     const stat = lstatSync(path, { throwIfNoEntry: false });
     if (!stat) return null;
     if (!stat.isFile()) throw new PolicyDeniedError(`Invalid patch target: ${input}`);
+    if (stat.size > maxBytes) throw new RangeError(`Patch base exceeds ${maxBytes} bytes`);
     return readDisk(path);
   }
 
