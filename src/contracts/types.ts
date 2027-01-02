@@ -26,7 +26,24 @@ export type Capability =
       autoApprove: boolean;
     };
 
-export type WorkspaceMode = "virtual_overlay" | "worktree_copy" | "direct";
+export type WorkspaceMode = "virtual_overlay" | "worktree_copy" | "git_worktree" | "direct";
+export type ShellSurface = "s1" | "s2" | "s3";
+export type ShellStdinMode = "closed" | "pipe" | "tty";
+export type ShellSignalName = "SIGINT" | "SIGTERM" | "SIGKILL";
+export type BwrapMode = "auto" | "off";
+export type UnattendedExitPolicy = "none" | "advisory_audit" | "verified_audit";
+export type ForkContextMode = "inherit" | "fresh";
+export type WorktreeBackendKind = "git_worktree" | "worktree_copy";
+
+export interface ShellSessionAuthSnapshot {
+  sessionId: string;
+  identityId: string;
+  surfaceId: string;
+  branchId: string;
+  executionGeneration: number;
+  command: string;
+  stdinMode: ShellStdinMode;
+}
 
 export interface WorktreeManifest {
   workspaceKey: string;
@@ -34,6 +51,11 @@ export interface WorktreeManifest {
   inheritedArtifacts: Record<string, string>;
   binary: string[];
   executable?: string[];
+  backend?: WorktreeBackendKind;
+  baseCommit?: string | null;
+  stats?: Record<string, { size: number; mtimeMs: number; mode: number }>;
+  deliverPaths?: string[];
+  parentFingerprint?: Record<string, string>;
 }
 
 export interface FilePatchMetadata {
@@ -256,6 +278,7 @@ export type EventKind =
   | "fork_context";
 
 export interface UserEventPayload {
+  channel?: "interactive" | "task";
   quoted?: boolean;
   isSynthetic?: boolean;
   workspaceKey?: string;
@@ -335,19 +358,24 @@ export interface RevocationPayload {
   reason?: string;
 }
 
-export interface StatusEventPayload {
+export type StatusEventPayload = { status: string; detail: string } | {
   branchId: string;
   goal: string | null;
   status: string;
   note: string;
-}
+};
 
 export interface ForkContextPayload {
+  contextMode?: ForkContextMode;
+  deliverPaths?: string[];
+  worktreeIsolated?: boolean;
+  bwrapRemapped?: boolean;
   recentUntrustedTokens?: string[];
   userConstraints?: string[];
   workspaceBaseline?: Record<string, string>;
   goal: string;
   workInstructions?: string;
+  workMode?: "direct" | "isolated";
   injectedCardIds: string[];
   injectedCardSnippets: Array<{
     cardId: string;
@@ -508,6 +536,7 @@ export interface ProposalItem {
   scopeTags: ScopeTag[];
   cardDraft?: ProposalCardDraft;
   patchDraft?: ProposalPatchDraft;
+  artifactRef?: string;
   decision: ProposalItemDecisionState;
   adoptedReceiptId: string | null;
   errorText?: string | null;
@@ -636,6 +665,7 @@ export interface ProjectionCapabilities {
 
 export interface BranchProjectionInput {
   nowMs?: number;
+  systemGuidance?: string;
   workspaceKey?: string;
   workspaceBaseline?: Record<string, string>;
   removedCardIds?: string[];

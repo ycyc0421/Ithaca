@@ -146,7 +146,7 @@ export async function runTuiApp(harness: DefaultIthacaHarness, state: CliSession
     quitting = true;
     unsubscribe();
     tui.stop();
-    harness.store.close();
+    void harness.reapAllShellSessions().finally(() => harness.store.close());
   };
 
   const ensureStreamWidget = (branchId: string) => {
@@ -167,7 +167,14 @@ export async function runTuiApp(harness: DefaultIthacaHarness, state: CliSession
       }
       case "assistant_stream": {
         if (!event.isForeground || harness.store.getSurface(state.activeSurfaceId)?.foregroundBranchId !== event.branchId) return;
-        if (event.kind === "thinking_delta" && event.delta) {
+        if (event.kind === "reset") {
+          if (streamState?.branchId === event.branchId) {
+            streamState.text = "";
+            streamState.thinkingChars = 0;
+            streamState.markdown.setText("");
+          }
+          lastNotice = "retrying… (Esc to interrupt)";
+        } else if (event.kind === "thinking_delta" && event.delta) {
           const chars = (streamState?.thinkingChars ?? 0) + event.delta.length;
           if (streamState) streamState.thinkingChars = chars;
           lastNotice = `thinking… (${chars} chars · Esc to interrupt)`;
@@ -440,5 +447,6 @@ export async function runPlainRepl(harness: DefaultIthacaHarness, state: CliSess
   rl.close();
   await harness.waitForBackgroundWork();
   unsubscribe();
+  await harness.reapAllShellSessions();
   harness.store.close();
 }

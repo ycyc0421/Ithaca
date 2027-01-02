@@ -18,11 +18,11 @@ import {
   newId,
   openSqliteStore,
   PiAiModelDriver,
-  ScriptedModelDriver,
   type Capability,
   type IdentityConfig,
   type SqliteIthacaStore,
 } from "../src/index.ts";
+import { CompactionFixtureDriver } from "./compaction-fixtures.ts";
 
 const cleanupDirs: string[] = [];
 const openStores: SqliteIthacaStore[] = [];
@@ -56,7 +56,7 @@ function setupEnv(overrides?: {
   const policy = createPolicyEngine();
   const projector = createProjector(policy);
   const tools = createToolRegistry();
-  const model = new ScriptedModelDriver();
+  const model = new CompactionFixtureDriver();
 
   const defaultCapabilities: Capability[] = overrides?.defaultCapabilities ?? [
     { kind: "fs.read", roots: ["."] },
@@ -255,6 +255,9 @@ describe("Ithaca M1 Full Acceptance Matrix (T01–T14 + §01 Walkthrough)", () =
     assert.notEqual(foregroundRes.branchId, mainBranch.id);
 
     const b2Call = model.capturedCalls.find((c) => c.branch.id === foregroundRes.branchId)!;
+    // A split foreground has its own lifetime and no budget parent.
+    assert.equal(b2Call.branch.parentBranchId, null);
+    assert.equal(b2Call.sessionId, foregroundRes.branchId);
     const b2Json = JSON.stringify(b2Call.projected.context.messages);
     assert.doesNotMatch(b2Json, /call_A|call_B|synthetic/);
     assert.match(b2Json, /talk about rollback right now/);
@@ -772,7 +775,7 @@ describe("Ithaca M1 Full Acceptance Matrix (T01–T14 + §01 Walkthrough)", () =
     const compactCall = model.capturedCalls.at(-1)!;
     assert.equal(compactCall.projected.suffixOnly, true);
     assert.equal(compactCall.projected.prefixDigest, beforeCompact.prefixDigest);
-    assert.equal(compactCall.projected.toolChoice, beforeCompact.toolChoice);
+    assert.equal(compactCall.projected.toolChoice, "none");
 
     // Split back to anchor1 -> new foreground has NO dirty checkpoint from E2!
     const split = harness.split({
@@ -810,7 +813,7 @@ describe("Ithaca M1 Full Acceptance Matrix (T01–T14 + §01 Walkthrough)", () =
   });
 
   it("T14: nested forks share root budget; cancelling one child does not wipe sibling reservations", async () => {
-    const { harness, model, store, privateSurface, mainBranch } = setupEnv({ maxTokens: 1000 });
+    const { harness, model, store, privateSurface, mainBranch } = setupEnv({ maxTokens: 2000 });
     model.enqueueForBranch(mainBranch.id, assistantText("Ok"));
     await harness.submitUserMessage({ surfaceId: privateSurface.id, text: "Start" });
     const anchor = harness.anchor(mainBranch.id);
@@ -818,18 +821,18 @@ describe("Ithaca M1 Full Acceptance Matrix (T01–T14 + §01 Walkthrough)", () =
     const w1 = harness.fork(anchor.id, { goal: "Child 1" });
     const w2 = harness.fork(anchor.id, { goal: "Child 2" });
 
-    store.reserveBudget(w1.id, 400);
-    store.reserveBudget(w2.id, 400);
-    // Combined reserved (800) + used (~10) + 300 > 1000 -> BudgetExceededError!
+    store.reserveBudget(w1.id, 900);
+    store.reserveBudget(w2.id, 900);
+    // Combined reserved (1800) + 300 exceeds the 2000 token root budget.
     assert.throws(() => store.reserveBudget(w2.id, 300), BudgetExceededError);
 
-    // Cancelling w1 releases ONLY w1's 400, preserving w2's 400 on mainBranch & identity!
+    // Cancelling w1 releases only its reservation, preserving w2's 900.
     harness.cancel(w1.id, "Cancel child 1");
-    assert.equal(store.getBranch(mainBranch.id)!.budgetReservedTokens, 400);
-    assert.equal(store.getBranch(w2.id)!.budgetReservedTokens, 400);
-    // Now 300 fits cleanly (400 + 300 <= 1000)!
+    assert.equal(store.getBranch(mainBranch.id)!.budgetReservedTokens, 900);
+    assert.equal(store.getBranch(w2.id)!.budgetReservedTokens, 900);
+    // Now 300 fits cleanly (900 + 300 <= 2000).
     store.reserveBudget(w2.id, 300);
-    assert.equal(store.getBranch(mainBranch.id)!.budgetReservedTokens, 700);
+    assert.equal(store.getBranch(mainBranch.id)!.budgetReservedTokens, 1200);
   });
 
   it("Weak-model harness_driven mode hides fork from Main AND offline PiAiModelDriver works E2E via fauxProvider", async () => {

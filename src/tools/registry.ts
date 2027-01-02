@@ -1,8 +1,8 @@
 import type { Tool } from "@earendil-works/pi-ai";
-import type { ForegroundWriteMode } from "../config/config.ts";
+import type { ForkPromptLocation, ForkPromptVariant, ForegroundWriteMode, WorkWorkspaceMode } from "../config/config.ts";
 import type { ToolDefinition, ToolRegistry } from "../contracts/interfaces.ts";
-import { codingTools } from "./coding.ts";
-import { forkTool } from "./fork.ts";
+import { createCodingTools, type CodingToolOptions } from "./coding.ts";
+import { createForkTool, forkDescription } from "./fork.ts";
 import { kernelTools } from "./kernel.ts";
 
 const kernelRoles = {
@@ -12,17 +12,39 @@ const kernelRoles = {
   audit: ["inspect_artifact", "read_card"],
 };
 
-type RegistryOptions = { foregroundWriteMode?: ForegroundWriteMode };
+type RegistryOptions = CodingToolOptions & {
+  foregroundWriteMode?: ForegroundWriteMode;
+  workWorkspaceMode?: WorkWorkspaceMode;
+  forkPromptVariant?: ForkPromptVariant;
+  forkPromptLocation?: ForkPromptLocation;
+  disableOptionalFork?: boolean;
+};
 
 export class DefaultToolRegistry implements ToolRegistry {
   private readonly foregroundWriteMode: ForegroundWriteMode;
-  private readonly definitions = new Map(
-    [...codingTools, forkTool, ...kernelTools].map(definition => [definition.tool.name, definition]),
-  );
+  private readonly workWorkspaceMode?: WorkWorkspaceMode;
+  private readonly definitions: Map<string, ToolDefinition>;
+  private readonly shellSurface: "s1" | "s2" | "s3";
+  private readonly disableOptionalFork: boolean;
+  private readonly forkPromptVariant: ForkPromptVariant;
+  private readonly forkPromptLocation: ForkPromptLocation;
 
   constructor(options: RegistryOptions = {}) {
     // Preserve capability-based projection for callers without a loaded config.
+    this.workWorkspaceMode = options.workWorkspaceMode;
     this.foregroundWriteMode = options.foregroundWriteMode ?? "auto_fold";
+    this.shellSurface = options.shellSurface ?? "s1";
+    this.disableOptionalFork = options.disableOptionalFork ?? false;
+    this.forkPromptVariant = options.forkPromptVariant ?? "a_baseline";
+    this.forkPromptLocation = options.forkPromptLocation ?? "tool";
+    const fork = createForkTool({
+      workWorkspaceMode: this.workWorkspaceMode,
+      variant: this.forkPromptVariant,
+      location: this.forkPromptLocation,
+    });
+    this.definitions = new Map(
+      [...createCodingTools(options), fork, ...kernelTools].map(definition => [definition.tool.name, definition]),
+    );
   }
 
   getDefinition(toolName: string): ToolDefinition | null {
@@ -35,18 +57,40 @@ export class DefaultToolRegistry implements ToolRegistry {
     if (role === "main" || role === "work") {
       names = [];
       const kinds = new Set(capabilities.map(cap => cap.kind));
-      if (kinds.has("fs.read")) names.push("read", "ls", "find", "grep");
+      const exposeMutationAndExec = role === "work" || this.foregroundWriteMode === "auto_fold";
+      const exposeBash = exposeMutationAndExec && input.workspaceMode !== "virtual_overlay" && kinds.has("exec.bash");
+      const shellAvailable = exposeBash && capabilities.some(cap =>
+        cap.kind === "exec.bash" && cap.network && !cap.allow && !cap.deny?.length);
+      if (kinds.has("fs.read")) {
+        names.push("read");
+        if (!shellAvailable) names.push("ls", "find", "grep");
+      }
       // Keep the parent grants available for intersection when forking work.
-      if (role === "work" || this.foregroundWriteMode === "auto_fold") {
-        if (kinds.has("fs.write")) names.push("write", "edit");
-        if (kinds.has("exec.bash")) names.push("bash");
+      if (exposeMutationAndExec && kinds.has("fs.write")) names.push("write", "edit");
+      if (exposeBash) {
+        names.push("bash");
+        if (this.shellSurface === "s3") names.push("bash_session");
       }
       const canFork = capabilities.some(cap => cap.kind === "branch.fork" && cap.maxDepth > 0);
-      if (canFork && (role === "work" || forkMode === "model_assisted")) names.push("fork");
+      const suppressOptionalFork = this.disableOptionalFork && role === "main" &&
+        this.foregroundWriteMode !== "fork_only" && exposeMutationAndExec;
+      if (!suppressOptionalFork && canFork && (role === "work" || forkMode === "model_assisted")) names.push("fork");
     } else {
       names = kernelRoles[role];
     }
-    return names.map(name => this.definitions.get(name)!.tool);
+    return names.map(name => {
+      const tool = this.definitions.get(name)!.tool;
+      if (name === "fork") {
+        const canActDirectly = names.includes("write") || names.includes("bash");
+        return { ...tool, description: forkDescription({
+          canActDirectly,
+          mode: this.workWorkspaceMode,
+          variant: this.forkPromptVariant,
+          location: this.forkPromptLocation,
+        }) };
+      }
+      return tool;
+    });
   }
 }
 

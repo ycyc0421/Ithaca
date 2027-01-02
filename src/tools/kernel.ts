@@ -113,7 +113,10 @@ const emitCompact = defineTool<JsonObject>({
   name: "emit_compact", description: "Submit a checkpoint summary.",
   parameters: parameters({
     summary: nonempty, activeConstraints: strings, openQuestions: strings, coveredThroughEventId: nonempty,
-  }, ["summary", "activeConstraints", "openQuestions"]),
+    folds: { type: "array", minItems: 1, items: parameters({
+      fromTurn: positive, toTurn: positive, summary: nonempty,
+    }, ["fromTurn", "toTurn", "summary"]) },
+  }, ["summary", "activeConstraints", "openQuestions", "folds"]),
 }, false, args => ({ text: JSON.stringify(args), isError: false }));
 
 export const kernelTools = [inspectArtifact, readCard, searchHistory, emitDigest, emitCompact];

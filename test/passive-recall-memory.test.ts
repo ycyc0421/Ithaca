@@ -1,3 +1,4 @@
+import { CompactionFixtureDriver } from "./compaction-fixtures.ts";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -8,7 +9,7 @@ import { normalizeContext } from "@earendil-works/pi-ai/utils/transcript";
 import {
   assistantText, assistantToolCalls, createHarness, createPolicyEngine, createProjector, createToolRegistry,
   estimateTokens, estimateWireTokens, openSqliteStore,
-  recentMemoryWindow, scanUncompactedUserConstraints, ScriptedModelDriver, selectPassiveRecallCards,
+  recentMemoryWindow, scanUncompactedUserConstraints, selectPassiveRecallCards,
   verifyAutoFactClaim,
   type AutoFactInput, type CheckpointEventPayload, type EventRecord, type ForkContextPayload,
   type HarnessEvent, type MemoryCardRecord, type ProjectedModelRequest, type SqliteIthacaStore,
@@ -58,7 +59,7 @@ function setup() {
   });
   const policy = createPolicyEngine();
   const projector = createProjector(policy);
-  const model = new ScriptedModelDriver(() => assistantText("Done."));
+  const model = new CompactionFixtureDriver(() => assistantText("Done."));
   const identityId = identity.id;
   const harness = createHarness({
     identityId, workspaceRoot: root, store, policy, projector, tools: createToolRegistry(), model,
@@ -366,6 +367,7 @@ test("README taint follows arbitrary terms across checkpoint and fork for three 
 
 test("compact backfills open-ended personal and project claims, then pages them in on demand", async () => {
   const { send, branch, harness, store, model, identityId, root, notices } = setup();
+  await send("Start the session.");
   const result = await send("另外，" + email.quote + "。" + readme.quote + "。");
   const evidence = result.assistantEvent!.parentEventId;
   assert.deepEqual(store.listMemoryCards(identityId), []);
@@ -378,7 +380,7 @@ test("compact backfills open-ended personal and project claims, then pages them 
   ]);
   assert.deepEqual((checkpoint.payload as CheckpointEventPayload).derivedFromCardIds, cards.map(card => card.id));
   assert.equal(notices.length, 2);
-  assert.equal(model.capturedCalls.length, 2);
+  assert.equal(model.capturedCalls.length, 3);
   const prompt = model.capturedCalls.at(-1)!.projected.context.messages.at(-1)!.content;
   assert.match(String(prompt), /memoryCandidates.*"key".*"title".*"quote"/);
   assert.doesNotMatch(String(prompt), /"body"/);
@@ -494,6 +496,38 @@ test("only latest user has Zone 2, stable through tools and compact, stripped fo
   assert.doesNotMatch(JSON.stringify(model.capturedCalls.at(-1)!.projected.context), /memory_retraction/);
 });
 
+test("fork preserves the user memory index and recall and appends only new goal recall", async () => {
+  const { store, identityId, surface, fact, send, model, root } = setup();
+  store.createMemoryCard({
+    identityId, scope: "project", title: "Storage", body: "References", status: "active",
+    audienceId: surface.id, evidenceKind: "user_confirmation", evidenceRefs: [], secrecy: [],
+  });
+  const parentCard = fact("regression");
+  const goalCard = fact("packaging");
+  writeFileSync(join(root, "file"), "observed");
+  const read = assistantToolCalls([{ name: "read", arguments: { path: "file" } }]);
+  model.enqueueForRole("main", read, assistantToolCalls([{ name: "fork", arguments: {
+    goal: "Run regression and packaging",
+  } }]), assistantText("done"));
+  model.enqueueForRole("work", read, assistantText("built"));
+  await send("Run regression");
+  const parent = model.capturedCalls[1]!.projected;
+  assert.match(String(parent.context.messages[0]!.content), /<memory_index>/);
+  assert.deepEqual(parent.recalledCardIds, [parentCard.id]);
+  assert.match(JSON.stringify(parent.context.messages[1]), /recalled_context.*Use regression/);
+  const workers = model.capturedCalls.filter(call => call.branch.role === "work");
+  assert.equal(workers.length, 2);
+  for (const { projected } of workers) {
+    const boundary = parent.context.messages.length;
+    assert.equal(JSON.stringify(projected.context.messages.slice(0, boundary)), JSON.stringify(parent.context.messages));
+    assert.deepEqual(projected.recalledCardIds, [parentCard.id, goalCard.id]);
+    const context = projected.context.messages[boundary]!;
+    assert.ok(Array.isArray(context.content));
+    assert.match(JSON.stringify(context.content[1]), /recalled_context.*Use packaging/);
+    assert.doesNotMatch(JSON.stringify(context.content[1]), /Use regression/);
+  }
+});
+
 test("explicit pinned header stays capped while recalled secrecy reaches branch, tools and assistant", async () => {
   const { store, identityId, harness, branch, model, fact, append, root } = setup();
   for (let i = 0; i < 8; i++) {
@@ -546,9 +580,9 @@ test("pi-ai Anthropic compact preserves the last foreground wire prefix in all e
     });
     const response = await stream.result();
     assert.ok(body, response.errorMessage);
-    const { messages, ...settings } = body;
+    const { messages, tool_choice, ...settings } = body;
     assert.ok(settings.tools?.length);
-    assert.equal(settings.tool_choice, undefined);
+    assert.deepEqual(tool_choice, request.suffixOnly ? { type: "none" } : undefined);
     // The SDK moves the cache breakpoint to the new last user message.
     // Compare every role and content block independently of that marker.
     const blocks = messages.flatMap(({ role, content }) => {
@@ -649,8 +683,8 @@ test("second connection revoking a card or policy after projection prevents disp
   }
 });
 
-test("work receives live facts after anchoring, no static snippets, accepted receipts stay scoped", async () => {
-  const { harness, branch, send, append, view, store, identityId, root } = setup();
+test("work receives live facts after anchoring, no static snippets, conclusion-only receipts create no facts", async () => {
+  const { harness, branch, send, append, view, store, identityId } = setup();
   await send("Start");
   const anchor = harness.anchor(branch.id);
   function remember(quote: string) {
@@ -679,10 +713,7 @@ test("work receives live facts after anchoring, no static snippets, accepted rec
   const { receipt } = harness.join(request);
   harness.join(request);
   const receipts = store.listMemoryCards(identityId).filter(card => card.originReceiptId === receipt.id);
-  assert.equal(receipts.length, 1);
-  assert.equal(receipts[0]?.workspaceKey, root);
-  assert.equal(receipts[0]?.evidenceKind, "execution_receipt");
-  assert.equal(receipts[0]?.memoryTier, "auto_fact");
+  assert.deepEqual(receipts, []);
 });
 
 test("sliced handoffs scan only related authorized uncompacted owner constraints within 120 tokens", () => {

@@ -1,6 +1,6 @@
 import { isUtf8 } from "node:buffer";
 import {
-  accessSync, closeSync, constants, fchmodSync, fsyncSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync,
+  accessSync, closeSync, constants, fchmodSync, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync,
   realpathSync, renameSync, statSync, unlinkSync, writeFileSync,
 } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
@@ -8,7 +8,7 @@ import { newId, sha256Hex } from "../contracts/ids.ts";
 import { allowsPath, WORKSPACE_WRITE_DENY } from "../policy/capabilities.ts";
 import { PolicyDeniedError } from "../contracts/interfaces.ts";
 import type {
-  IthacaStore, WorkspaceFindResult, WorkspaceGrepMatch, WorkspaceGrepResult,
+  IthacaStore, WorkspaceFindResult, WorkspaceGrepMatch, WorkspaceGrepResult, WorkspaceImage,
   WorkspaceListEntry, WorkspaceListResult, WorkspaceReadResult, WorkspaceView, WorkspaceWriteResult,
 } from "../contracts/interfaces.ts";
 import type {
@@ -18,6 +18,8 @@ import type {
 export interface WorkspaceOptions {
   mode: WorkspaceMode;
   rootDir: string;
+  /** One authorized direct-mode file, never a root for traversal or patch application. */
+  externalFile?: string;
   overlay?: WorkspaceOverlayMap;
   artifactStore?: Pick<IthacaStore, "createArtifact" | "readArtifactContent"> & Partial<Pick<IthacaStore, "readArtifactBytes">>;
   identityId?: string;
@@ -140,6 +142,17 @@ function matchesFileGlob(relPath: string, pattern: string): boolean {
   return re.test(base) || re.test(relPath);
 }
 
+const maxImageBytes = 10 * 1024 * 1024;
+
+function imageType(bytes: Buffer): WorkspaceImage["mimeType"] | null {
+  if (bytes.toString("latin1", 0, 8) === "\x89PNG\r\n\x1a\n") return "image/png";
+  if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return "image/jpeg";
+  const gif = bytes.toString("latin1", 0, 6);
+  if (gif === "GIF87a" || gif === "GIF89a") return "image/gif";
+  if (bytes.toString("latin1", 0, 4) === "RIFF" && bytes.toString("latin1", 8, 12) === "WEBP") return "image/webp";
+  return null;
+}
+
 function isLikelyBinary(bytes: Buffer): boolean {
   const checkLen = Math.min(bytes.length, 8192);
   for (let i = 0; i < checkLen; i++) {
@@ -193,6 +206,13 @@ export class VirtualOverlayWorkspace implements WorkspaceView {
   private resolvePath(input: string, allowLinks = true) {
     const deny = () => new PolicyDeniedError(`Unsafe workspace path: ${input}`);
     if (realpathSync(this.rootDir) !== this.rootDir) throw deny();
+    if (allowLinks && this.mode === "direct" && input === this.options.externalFile && isAbsolute(input)) {
+      const path = resolve(input);
+      for (let current = path; current !== dirname(current); current = dirname(current)) {
+        if (lstatSync(current, { throwIfNoEntry: false })?.isSymbolicLink()) throw deny();
+      }
+      return { path, rel: path };
+    }
     const withinRoot = (path: string) => {
       const rel = relative(this.rootDir, path);
       if (!rel || isAbsolute(rel) || rel === ".." || rel.startsWith(".." + sep)) throw deny();
@@ -218,6 +238,7 @@ export class VirtualOverlayWorkspace implements WorkspaceView {
 
   private writeTarget(input: string, allowLinks: boolean) {
     const target = this.resolvePath(input, allowLinks);
+    if (isAbsolute(target.rel)) return target;
     if (!allowsPath(toPosix(target.rel), ["."], WORKSPACE_WRITE_DENY) ||
         !allowsPath(toPosix(relative(this.rootDir, resolve(this.rootDir, input))), ["."], WORKSPACE_WRITE_DENY)) {
       throw new PolicyDeniedError(`Protected workspace path: ${input}`);
@@ -669,18 +690,63 @@ export class VirtualOverlayWorkspace implements WorkspaceView {
     return { matches, truncated, filesSearched };
   }
 
-  readFile(relativePath: string): WorkspaceReadResult {
+  private readTarget(relativePath: string, filterPath?: (path: string) => boolean) {
     const { path, rel } = this.resolvePath(relativePath);
-    const virtual = this.mode === "virtual_overlay";
-    const entry = virtual ? this.overlay[rel] : undefined;
+    const readable = isAbsolute(rel)
+      ? rel === this.options.externalFile && (!filterPath || filterPath("."))
+      : filterPath?.(relativePath) && filterPath(toPosix(rel));
+    if (filterPath && !readable) {
+      throw new PolicyDeniedError(`Read denied: ${relativePath}`);
+    }
+    const entry = this.mode === "virtual_overlay" ? this.overlay[rel] : undefined;
     if (entry?.deleted) {
       throw Object.assign(new Error(`ENOENT: no such file, '${rel}'`), { code: "ENOENT" });
     }
+    return { path, rel, entry };
+  }
+
+  private stagedBytes(id: string, hash: string | null) {
+    const raw = this.options.artifactStore?.readArtifactBytes?.(id);
+    if (!raw || sha256Hex(raw) !== hash) throw new Error(`Artifact hash mismatch: ${id}`);
+    return raw;
+  }
+
+  readImageFile(relativePath: string, filterPath?: (path: string) => boolean): WorkspaceImage | null {
+    const { path, rel, entry } = this.readTarget(relativePath, filterPath);
+    const checkSize = (size: number) => {
+      if (size > maxImageBytes) throw new Error(`Image ${rel} exceeds the 10 MiB limit.`);
+    };
+    let bytes: Buffer;
+    const id = entry?.stagedArtifactId ?? entry?.baseArtifactId;
+    if (entry && id) {
+      const hash = entry.stagedArtifactId ? entry.stagedSha256 : entry.baseSha256;
+      bytes = entry.binary ? this.stagedBytes(id, hash) : Buffer.from(this.load(id, hash));
+    } else {
+      // Probe just the signature before allocating a full image or falling back to text.
+      const fd = openSync(path, "r");
+      try {
+        const header = Buffer.alloc(12);
+        const count = readSync(fd, header, 0, header.length, 0);
+        if (!imageType(header.subarray(0, count))) return null;
+        checkSize(fstatSync(fd).size);
+        bytes = readFileSync(fd);
+      } finally {
+        closeSync(fd);
+      }
+    }
+    const mimeType = imageType(bytes);
+    if (!mimeType) return null;
+    checkSize(bytes.length);
+    if (this.mode === "virtual_overlay" && !entry) this.overlay[rel] = this.baseline(rel, bytes);
+    return { relativePath: toPosix(rel), mimeType, byteLength: bytes.length, base64Data: bytes.toString("base64") };
+  }
+
+  readFile(relativePath: string, filterPath?: (path: string) => boolean): WorkspaceReadResult {
+    const { path, rel, entry } = this.readTarget(relativePath, filterPath);
     if (entry?.binary && entry.stagedArtifactId !== null) {
       const sha256 = entry.stagedSha256;
       if (sha256 === null) throw new Error(`Missing workspace hash for ${rel}`);
-      const raw = this.options.artifactStore?.readArtifactBytes?.(entry.stagedArtifactId);
-      if (!raw || sha256Hex(raw) !== sha256) throw new Error(`Artifact hash mismatch: ${entry.stagedArtifactId}`);
+      const raw = this.stagedBytes(entry.stagedArtifactId, sha256);
       return {
         content: `[binary file: ${raw.length} bytes, sha256 ${sha256}]`,
         sha256,
@@ -697,7 +763,7 @@ export class VirtualOverlayWorkspace implements WorkspaceView {
       return { content, sha256, byteLength: Buffer.byteLength(content), fromOverlay: staged };
     }
     const bytes = readFileSync(path);
-    if (virtual && !entry) this.overlay[rel] = this.baseline(rel, bytes);
+    if (this.mode === "virtual_overlay" && !entry) this.overlay[rel] = this.baseline(rel, bytes);
     return {
       content: bytes.toString("utf8"), sha256: sha256Hex(bytes),
       byteLength: bytes.length, fromOverlay: false,
