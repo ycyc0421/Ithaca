@@ -24,7 +24,7 @@ function sandbox() {
   const paths = resolveIthacaPaths({ env, workspaceRoot: root });
   ensureIthacaHome(paths);
   const cli = (...args: string[]) => spawnSync(process.execPath,
-    ["src/cli/main.ts", "--workspace", root, ...args], { env, encoding: "utf8", timeout: 15000 });
+    ["src/cli/main.ts", "--fork-surface", "v1", "--workspace", root, ...args], { env, encoding: "utf8", timeout: 15000 });
   return { root, paths, base, cli };
 }
 
@@ -282,7 +282,7 @@ test("review regressions: chmod +x respects 0600->0700 privacy, binary overlay n
   }));
   const errOut = join(base, "err-result.json");
   const exitCode = await new Promise<number | null>((resolve) => {
-    const proc = spawn(process.execPath, ["src/cli/main.ts", "--workspace", root, "--task", "Trigger background failure", "--result-json", errOut], {
+    const proc = spawn(process.execPath, ["src/cli/main.ts", "--fork-surface", "v1", "--workspace", root, "--task", "Trigger background failure", "--result-json", errOut], {
       env: { ITHACA_HOME: paths.homeDir, HOME: base, PATH: process.env.PATH },
       stdio: "ignore",
     });

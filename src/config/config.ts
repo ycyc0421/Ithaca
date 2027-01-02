@@ -5,6 +5,7 @@ import type {
   BudgetLimits,
   Capability,
   ForkMode,
+  ForkSurface,
   IdentityConfig,
   ModelRef,
   ReasoningEffort,
@@ -15,7 +16,7 @@ import type {
 } from "../contracts/types.ts";
 import type { IthacaPaths } from "./paths.ts";
 
-export type { ReasoningEffort };
+export type { ForkSurface, ReasoningEffort };
 export type CompactionPolicy = IdentityConfig["compaction"];
 export type ProposalJoinMode = "auto_clean" | "review";
 export type WorkWorkspaceMode = WorkspaceMode;
@@ -75,6 +76,7 @@ export interface IthacaUserConfig {
   foregroundWorkspaceMode?: WorkspaceMode;
   workWorkspaceMode?: WorkWorkspaceMode;
   shellSurface?: ShellSurface;
+  forkSurface?: ForkSurface;
   defaultYieldMs?: number;
   enableScratch?: boolean;
   bwrapMode?: BwrapMode;
@@ -111,6 +113,7 @@ export interface LoadedIthacaConfig {
   foregroundWorkspaceMode: WorkspaceMode;
   workWorkspaceMode: WorkWorkspaceMode;
   shellSurface: ShellSurface;
+  forkSurface: ForkSurface;
   defaultYieldMs: number;
   enableScratch: boolean;
   bwrapMode: BwrapMode;
@@ -169,7 +172,7 @@ const VALID_APIS = new Set<CustomProviderApi>([
 // reasoningEffort raises per-call spend, so like budgets it stays a personal (global) choice.
 const PROJECT_RESTRICTED_KEYS = new Set([
   "providers", "name", "systemPrompt", "memoryNotices", "reasoningEffort",
-  "bwrapMode", "shellSurface", "defaultYieldMs", "enableScratch", "unattendedExitPolicy",
+  "bwrapMode", "shellSurface", "forkSurface", "defaultYieldMs", "enableScratch", "unattendedExitPolicy",
   "forkPromptVariant", "forkPromptLocation", "disableOptionalFork",
 ]);
 
@@ -295,6 +298,12 @@ function validateUserConfig(raw: Record<string, unknown>, filePath: string): Ith
       throw new Error('Config field "shellSurface" in ' + filePath + ' must be s1, s2, or s3.');
     }
     out.shellSurface = raw.shellSurface;
+  }
+  if (raw.forkSurface !== undefined) {
+    if (raw.forkSurface !== "v1" && raw.forkSurface !== "v2") {
+      throw new Error('Config field "forkSurface" in ' + filePath + ' must be v1 or v2.');
+    }
+    out.forkSurface = raw.forkSurface;
   }
   if (raw.defaultYieldMs !== undefined) {
     if (typeof raw.defaultYieldMs !== "number" || !Number.isSafeInteger(raw.defaultYieldMs) || raw.defaultYieldMs < 0) {
@@ -555,6 +564,7 @@ export function loadIthacaConfig(opts: {
   cliForegroundWorkspaceMode?: WorkspaceMode;
   cliWorkWorkspaceMode?: WorkspaceMode;
   cliShellSurface?: ShellSurface;
+  cliForkSurface?: ForkSurface;
   cliDefaultYieldMs?: number;
   cliEnableScratch?: boolean;
   cliBwrapMode?: BwrapMode;
@@ -713,6 +723,7 @@ export function loadIthacaConfig(opts: {
     foregroundWorkspaceMode,
     workWorkspaceMode,
     shellSurface: opts.cliShellSurface ?? globalCfg.shellSurface ?? "s1",
+    forkSurface: opts.cliForkSurface ?? globalCfg.forkSurface ?? "v2",
     defaultYieldMs: opts.cliDefaultYieldMs ?? globalCfg.defaultYieldMs ?? 30_000,
     enableScratch: opts.cliEnableScratch ?? globalCfg.enableScratch ?? false,
     bwrapMode: opts.cliBwrapMode ?? globalCfg.bwrapMode ?? "off",

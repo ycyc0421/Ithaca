@@ -1,6 +1,9 @@
 import type { Tool } from "@earendil-works/pi-ai";
-import type { ForkPromptLocation, ForkPromptVariant, ForegroundWriteMode, WorkWorkspaceMode } from "../config/config.ts";
+import type {
+  ForkPromptLocation, ForkPromptVariant, ForkSurface, ForegroundWriteMode, ProposalJoinMode, WorkWorkspaceMode,
+} from "../config/config.ts";
 import type { ToolDefinition, ToolRegistry } from "../contracts/interfaces.ts";
+import { branchDescription, createBranchTool } from "./branch.ts";
 import { createCodingTools, type CodingToolOptions } from "./coding.ts";
 import { createForkTool, forkDescription } from "./fork.ts";
 import { kernelTools } from "./kernel.ts";
@@ -15,6 +18,8 @@ const kernelRoles = {
 type RegistryOptions = CodingToolOptions & {
   foregroundWriteMode?: ForegroundWriteMode;
   workWorkspaceMode?: WorkWorkspaceMode;
+  forkSurface?: ForkSurface;
+  proposalJoinMode?: ProposalJoinMode;
   forkPromptVariant?: ForkPromptVariant;
   forkPromptLocation?: ForkPromptLocation;
   disableOptionalFork?: boolean;
@@ -25,6 +30,8 @@ export class DefaultToolRegistry implements ToolRegistry {
   private readonly workWorkspaceMode?: WorkWorkspaceMode;
   private readonly definitions: Map<string, ToolDefinition>;
   private readonly shellSurface: "s1" | "s2" | "s3";
+  private readonly forkSurface: ForkSurface;
+  private readonly proposalJoinMode: ProposalJoinMode;
   private readonly disableOptionalFork: boolean;
   private readonly forkPromptVariant: ForkPromptVariant;
   private readonly forkPromptLocation: ForkPromptLocation;
@@ -34,16 +41,22 @@ export class DefaultToolRegistry implements ToolRegistry {
     this.workWorkspaceMode = options.workWorkspaceMode;
     this.foregroundWriteMode = options.foregroundWriteMode ?? "auto_fold";
     this.shellSurface = options.shellSurface ?? "s1";
+    this.forkSurface = options.forkSurface ?? "v1";
+    this.proposalJoinMode = options.proposalJoinMode ?? "auto_clean";
     this.disableOptionalFork = options.disableOptionalFork ?? false;
     this.forkPromptVariant = options.forkPromptVariant ?? "a_baseline";
     this.forkPromptLocation = options.forkPromptLocation ?? "tool";
     const fork = createForkTool({
+      forkSurface: this.forkSurface,
       workWorkspaceMode: this.workWorkspaceMode,
       variant: this.forkPromptVariant,
       location: this.forkPromptLocation,
     });
+    const branch = createBranchTool({
+      workWorkspaceMode: this.workWorkspaceMode,
+    });
     this.definitions = new Map(
-      [...createCodingTools(options), fork, ...kernelTools].map(definition => [definition.tool.name, definition]),
+      [...createCodingTools(options), fork, branch, ...kernelTools].map(definition => [definition.tool.name, definition]),
     );
   }
 
@@ -54,6 +67,8 @@ export class DefaultToolRegistry implements ToolRegistry {
   getToolsForBranch(input: Parameters<ToolRegistry["getToolsForBranch"]>[0]): Tool[] {
     const { role, capabilities, forkMode } = input;
     let names: string[];
+    const canCommitWorkspace = (this.proposalJoinMode !== "review" || input.workspaceMode !== "direct") &&
+      capabilities.some(cap => cap.kind === "commit.workspace");
     if (role === "main" || role === "work") {
       names = [];
       const kinds = new Set(capabilities.map(cap => cap.kind));
@@ -74,7 +89,12 @@ export class DefaultToolRegistry implements ToolRegistry {
       const canFork = capabilities.some(cap => cap.kind === "branch.fork" && cap.maxDepth > 0);
       const suppressOptionalFork = this.disableOptionalFork && role === "main" &&
         this.foregroundWriteMode !== "fork_only" && exposeMutationAndExec;
-      if (!suppressOptionalFork && canFork && (role === "work" || forkMode === "model_assisted")) names.push("fork");
+      if (!suppressOptionalFork && canFork && (role === "work" || forkMode === "model_assisted")) {
+        names.push("fork");
+        if (this.forkSurface === "v2" && this.workWorkspaceMode !== "direct") {
+          names.push("branch");
+        }
+      }
     } else {
       names = kernelRoles[role];
     }
@@ -83,10 +103,18 @@ export class DefaultToolRegistry implements ToolRegistry {
       if (name === "fork") {
         const canActDirectly = names.includes("write") || names.includes("bash");
         return { ...tool, description: forkDescription({
+          forkSurface: this.forkSurface,
           canActDirectly,
+          canCommitWorkspace,
           mode: this.workWorkspaceMode,
           variant: this.forkPromptVariant,
           location: this.forkPromptLocation,
+        }) };
+      }
+      if (name === "branch") {
+        return { ...tool, description: branchDescription({
+          workWorkspaceMode: this.workWorkspaceMode,
+          canCommitWorkspace,
         }) };
       }
       return tool;

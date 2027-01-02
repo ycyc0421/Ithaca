@@ -19,6 +19,7 @@ import {
   type ProposalJoinMode,
   type ForkPromptVariant,
   type ForkPromptLocation,
+  type ForkSurface,
 } from "../config/index.ts";
 import { createHarness, type DefaultIthacaHarness, type HarnessEvent } from "../harness/index.ts";
 import type { BwrapMode, ShellSurface, UnattendedExitPolicy } from "../contracts/types.ts";
@@ -48,6 +49,7 @@ interface CliFlags {
   foregroundWrite?: ForegroundWriteMode;
   joinMode?: ProposalJoinMode;
   shellSurface?: ShellSurface;
+  forkSurface?: ForkSurface;
   defaultYieldMs?: number;
   enableScratch: boolean;
   bwrapMode?: BwrapMode;
@@ -96,6 +98,7 @@ function parseArgs(argv: string[]): CliFlags {
     else if (arg === "--foreground-write") flags.foregroundWrite = option(arg, argv[++i], ["fork_only", "auto_fold"]);
     else if (arg === "--join-mode") flags.joinMode = option(arg, argv[++i], ["auto_clean", "review"]);
     else if (arg === "--shell-surface") flags.shellSurface = option(arg, argv[++i], ["s1", "s2", "s3"]);
+    else if (arg === "--fork-surface") flags.forkSurface = option(arg, argv[++i], ["v1", "v2"]);
     else if (arg === "--default-yield-ms") flags.defaultYieldMs = Number(option(arg, argv[++i]));
     else if (arg === "--enable-scratch") flags.enableScratch = true;
     else if (arg === "--bwrap") flags.bwrapMode = option(arg, argv[++i], ["auto", "off"]);
@@ -139,6 +142,7 @@ function parseArgs(argv: string[]): CliFlags {
           "  --join-mode <mode>        auto_clean | review",
           "  --fork-mode <mode>        model_assisted (default) | harness_driven",
           "  --shell-surface <s1|s2|s3>  Select the shell interaction schema",
+          "  --fork-surface <v1|v2>    Select the fork interaction schema (default: v2)",
           "  --default-yield-ms <n>    Default shell observation window",
           "  --enable-scratch          Enable branch-leased scratch workspaces",
           "  --bwrap <auto|off>        Wrap isolated shell sessions with bubblewrap",
@@ -242,7 +246,7 @@ async function runTask(
   }
   activity.openProposals = harness.store.listProposals(state.identityId, {
     surfaceId: state.activeSurfaceId, status: "open",
-  }).length;
+  }).filter(proposal => !(proposal.items.length > 0 && proposal.items.every(item => item.agentStaged))).length;
   const usage = {
     inputUncachedTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, totalInputTokens: 0,
     outputTokens: 0, reasoningTokens: 0, costUsd: null as number | null, modelCalls: calls.length,
@@ -256,8 +260,11 @@ async function runTask(
     if (call.costUsd != null) usage.costUsd = (usage.costUsd ?? 0) + call.costUsd;
   }
   usage.totalInputTokens = usage.inputUncachedTokens + usage.cacheReadTokens + usage.cacheWriteTokens;
-  const firstBranchError = activity.branchErrors[0];
-  const effectiveError = error ?? (firstBranchError ? `${firstBranchError.branchId}: ${firstBranchError.message}` : undefined);
+  const foregroundBranchId = harness.store.getSurface(state.activeSurfaceId)?.foregroundBranchId;
+  const fatalBranchError = activity.branchErrors.find(entry =>
+    !completed || entry.branchId === foregroundBranchId || state.config.forkSurface === "v1",
+  );
+  const effectiveError = error ?? (fatalBranchError ? `${fatalBranchError.branchId}: ${fatalBranchError.message}` : undefined);
   const backgroundBudgetExceeded = !budgetExceeded && activity.branchErrors.some(
     entry => /deadline exceeded|budget exceeded|turn limit .* exceeded/i.test(entry.message),
   );
@@ -301,10 +308,11 @@ async function runTask(
       runMeta: {
         gitSha, cliArgs, foregroundWorkspaceMode: state.config.foregroundWorkspaceMode,
         workWorkspaceMode: harness.workWorkspaceMode, proposalJoinMode: harness.getProposalJoinMode(),
-        shellSurface: state.config.shellSurface, defaultYieldMs: state.config.defaultYieldMs, enableScratch: state.config.enableScratch,
+        shellSurface: state.config.shellSurface, forkSurface: state.config.forkSurface, defaultYieldMs: state.config.defaultYieldMs, enableScratch: state.config.enableScratch,
         bwrapMode: state.config.bwrapMode, unattendedExitPolicy: state.config.unattendedExitPolicy,
         forkPromptVariant: state.config.forkPromptVariant, forkPromptLocation: state.config.forkPromptLocation,
         disableOptionalFork: state.config.disableOptionalFork, forkVisible: visibleTools.includes("fork"),
+        branchVisible: visibleTools.includes("branch"),
         redactedSystemPrompt: redact(projected?.context.systemPrompt ?? state.config.systemPrompt), visibleTools,
       },
     };
@@ -356,6 +364,7 @@ async function main(): Promise<void> {
     cliWorkWorkspaceMode: flags.workMode,
     cliForegroundWorkspaceMode: flags.foregroundMode,
     cliShellSurface: flags.shellSurface,
+    cliForkSurface: flags.forkSurface,
     cliDefaultYieldMs: flags.defaultYieldMs,
     cliEnableScratch: flags.enableScratch ? true : undefined,
     cliBwrapMode: flags.bwrapMode,
@@ -436,10 +445,13 @@ async function main(): Promise<void> {
   const policy = createPolicyEngine();
   const projector = createProjector(policy);
   const workWorkspaceMode = (flags.demo || fallbackRoot) && !flags.workMode ? "virtual_overlay" : loadedConfig.workWorkspaceMode;
+  const effectiveJoinMode = (flags.demo || fallbackRoot) && !flags.joinMode ? "review" : loadedConfig.proposalJoinMode;
   const tools = createToolRegistry({
     foregroundWriteMode: loadedConfig.foregroundWriteMode,
     workWorkspaceMode,
     shellSurface: loadedConfig.shellSurface,
+    forkSurface: loadedConfig.forkSurface,
+    proposalJoinMode: effectiveJoinMode,
     defaultYieldMs: loadedConfig.defaultYieldMs,
     enableScratch: loadedConfig.enableScratch,
     forkPromptVariant: loadedConfig.forkPromptVariant,
@@ -463,13 +475,14 @@ async function main(): Promise<void> {
     runBudgetLimit: loadedConfig.budgetLimit,
     workWorkspaceMode,
     shellSurface: loadedConfig.shellSurface,
+    forkSurface: loadedConfig.forkSurface,
     defaultYieldMs: loadedConfig.defaultYieldMs,
     enableScratch: loadedConfig.enableScratch,
     bwrapMode: loadedConfig.bwrapMode,
     unattendedExitPolicy: loadedConfig.unattendedExitPolicy,
     forkPromptVariant: loadedConfig.forkPromptVariant,
     forkPromptLocation: loadedConfig.forkPromptLocation,
-    proposalJoinMode: (flags.demo || fallbackRoot) && !flags.joinMode ? "review" : loadedConfig.proposalJoinMode,
+    proposalJoinMode: effectiveJoinMode,
     autoProposeBackground: true,
     autoDistillBackground: loadedConfig.autoDistillBackground,
     autoCompactBackground: loadedConfig.autoCompactBackground,

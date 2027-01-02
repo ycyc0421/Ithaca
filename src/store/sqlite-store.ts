@@ -80,6 +80,7 @@ type PatchResult = ReturnType<PatchApplicator["applyPatch"]>;
 // its base and target hashes. The original selections preserve edits and IFC.
 interface JoinIntent {
   automatic?: boolean;
+  keepConflictsPending?: boolean;
   requestId: string;
   fingerprint: string;
   receiptId: string;
@@ -149,6 +150,7 @@ type BranchSeed = Pick<
       | "overlay"
       | "taint"
       | "depth"
+      | "runStatus"
     >
   >;
 
@@ -598,6 +600,8 @@ export class SqliteIthacaStore implements IthacaStore {
       budget_limit_json: JSON.stringify(seed.budgetLimit),
       budget_used_json: JSON.stringify(emptyUsage),
       depth: seed.depth ?? 0,
+      run_status: seed.runStatus ?? "idle",
+      active_run_id: seed.runStatus === "queued" ? `queued:${this.owner}` : null,
       created_at: now,
       updated_at: now,
     });
@@ -626,7 +630,7 @@ export class SqliteIthacaStore implements IthacaStore {
   acquireRunLease(branchId: string) {
     return this.withImmediateTx(() => {
       const current = this.require("branches", branchId);
-      if (current.lifecycleStatus !== "active" || !["idle", "interrupted"].includes(current.runStatus)) {
+      if (current.lifecycleStatus !== "active" || !["idle", "queued", "interrupted"].includes(current.runStatus)) {
         throw new RequestConflictError(`Cannot acquire lease on ${current.lifecycleStatus} ${current.runStatus} branch ${branchId}`);
       }
       const runId = `${newId("rn")}:${this.owner}`;
@@ -681,11 +685,22 @@ export class SqliteIthacaStore implements IthacaStore {
   }
 
   listAbandonedWorktrees(identityId: string) {
-    const rows = this.db.prepare(`SELECT id, worktree_owner, lifecycle_status, run_status FROM branches
+    const rows = this.db.prepare(`SELECT id, worktree_owner, worktree_manifest_json, lifecycle_status, run_status FROM branches
       WHERE identity_id = ? AND worktree_owner IS NOT NULL`).all(identityId);
-    return rows.filter(row => row.lifecycle_status !== "active" || row.run_status === "interrupted" ||
-      (row.run_status !== "running" && row.run_status !== "suspended" && !ownerAlive(String(row.worktree_owner))))
-      .map(row => this.require("branches", String(row.id)));
+    return rows.filter(row => {
+      const alive = ownerAlive(String(row.worktree_owner));
+      if (alive && row.worktree_manifest_json) {
+        try {
+          const manifest = JSON.parse(String(row.worktree_manifest_json)) as WorktreeManifest;
+          if (manifest.finalizing) return false;
+        } catch {
+          // Ignore malformed manifest JSON during recovery scan.
+        }
+      }
+      return row.lifecycle_status !== "active" || row.run_status === "interrupted" ||
+        (row.run_status !== "running" && row.run_status !== "suspended" && row.run_status !== "queued" && !alive) ||
+        (row.run_status === "queued" && !alive);
+    }).map(row => this.require("branches", String(row.id)));
   }
 
   clearWorktree(branchId: string) {
@@ -765,13 +780,19 @@ export class SqliteIthacaStore implements IthacaStore {
     return this.withImmediateTx(() => {
       const branches = this.rows(
         "branches",
-        `identity_id = ? AND (run_status IN ('running', 'suspended') OR
+        `identity_id = ? AND (run_status IN ('running', 'suspended', 'queued') OR
           (run_status = 'interrupted' AND EXISTS (
             SELECT 1 FROM tool_invocations WHERE branch_id = branches.id AND result_event_id IS NULL
           ))) ORDER BY depth DESC`,
         identityId,
       ).filter(branch => {
         const owner = branch.activeRunId?.split(":").slice(1).join(":");
+        if (branch.runStatus === "queued") {
+          const row = this.db.prepare("SELECT worktree_owner FROM branches WHERE id = ?").get(branch.id);
+          const wtOwner = row?.worktree_owner ? String(row.worktree_owner) : null;
+          const effectiveOwner = owner || wtOwner;
+          return !effectiveOwner || !ownerAlive(effectiveOwner);
+        }
         // An explicit recover on the owning connection can abandon its own
         // suspended tool group. Startup on another connection cannot.
         if (owner === this.owner && branch.runStatus === "suspended") {
@@ -1156,6 +1177,7 @@ export class SqliteIthacaStore implements IthacaStore {
       }
       const child = this.insertBranch({
         ...input,
+        runStatus: input.initialRunStatus ?? "idle",
         parentBranchId: parent.id,
         originAnchorId: anchor.id,
         depth: parent.depth + 1,
@@ -1502,6 +1524,13 @@ export class SqliteIthacaStore implements IthacaStore {
     return this.rows("inbox", "target_branch_id = ? AND status = 'queued' ORDER BY created_at, rowid", branchId);
   }
 
+  cancelQueuedInboxByPrefix(targetBranchId: string, idempotencyPrefix: string): number {
+    const result = this.db.prepare(
+      "UPDATE inbox SET status = 'cancelled' WHERE target_branch_id = ? AND status = 'queued' AND idempotency_key IS NOT NULL AND substr(idempotency_key, 1, ?) = ?",
+    ).run(targetBranchId, idempotencyPrefix.length, idempotencyPrefix);
+    return Number(result.changes ?? 0);
+  }
+
   drainInboxAtBoundary(branchId: string, kinds?: InboxDeliveryKind[]) {
     return this.withImmediateTx(() => {
       this.requireBoundary(branchId);
@@ -1736,6 +1765,7 @@ export class SqliteIthacaStore implements IthacaStore {
       }
       const intent: JoinIntent = {
         automatic: options.automatic,
+        keepConflictsPending: options.keepConflictsPending,
         requestId, fingerprint, owner, receiptId: newId("rc"), targetBranchId: targetId,
         targetWorkspaceRoot: "workspaceKey" in options ? options.workspaceKey ?? null :
           target.workspaceRef ? resolve(target.workspaceRef) : null,
@@ -1893,7 +1923,8 @@ export class SqliteIthacaStore implements IthacaStore {
       if (result) {
         Object.assign(decision, result);
         item.errorText = result.errorText ?? null;
-        item.decision = result.outcome === "error" || (intent.automatic && result.outcome === "conflict")
+        item.decision = result.outcome === "error" ||
+          ((intent.automatic || intent.keepConflictsPending) && result.outcome === "conflict")
           ? "pending" : result.outcome;
       }
       const adopted = decision.outcome === "accepted" || decision.outcome === "already_satisfied";

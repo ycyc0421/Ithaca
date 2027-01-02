@@ -151,7 +151,8 @@ function matchesGlob(value: string, pattern: string): boolean {
 export function isPathRevoked(path: string | null, revokedScopes: string[]): boolean {
   if (!path) return false;
   const denied = revokedScopes.filter(scope => scope.startsWith("path:")).map(scope => scope.slice(5));
-  return denied.length > 0 && !allowsPath(path, [".", "/"], denied);
+  if (!denied.length) return false;
+  return path.split("\n").some(entry => entry.length > 0 && !allowsPath(entry, [".", "/"], denied));
 }
 
 export function allowsPath(path: unknown, roots: string[], deny: string[]): boolean {

@@ -140,6 +140,8 @@ export class DeskService {
         foregroundWriteMode: config.foregroundWriteMode,
         workWorkspaceMode: demo ? "virtual_overlay" : config.workWorkspaceMode,
         shellSurface: config.shellSurface,
+        forkSurface: config.forkSurface,
+        proposalJoinMode: demo ? "review" : config.proposalJoinMode,
         defaultYieldMs: config.defaultYieldMs,
         enableScratch: config.enableScratch,
         forkPromptVariant: config.forkPromptVariant,
@@ -157,6 +159,7 @@ export class DeskService {
       autoCompactBackground: config.autoCompactBackground,
       workWorkspaceMode: demo ? "virtual_overlay" : config.workWorkspaceMode,
       shellSurface: config.shellSurface,
+      forkSurface: config.forkSurface,
       defaultYieldMs: config.defaultYieldMs,
       enableScratch: config.enableScratch,
       bwrapMode: config.bwrapMode,
@@ -337,7 +340,10 @@ export class DeskService {
     };
   }
 
-  private visibleProposal(surface: SurfaceRecord, proposal: ProposalRecord) {
+  private visibleProposal(surface: SurfaceRecord, proposal: ProposalRecord, includeAgentStaged = false) {
+    if (!includeAgentStaged && proposal.items.length > 0 && proposal.items.every(item => item.agentStaged)) {
+      return false;
+    }
     const { revokedScopes } = this.store.getIdentity(this.identityId)!;
     const scopes = this.policy.unionScopes(proposal.secrecy, ...proposal.items.map(item => item.scopeTags));
     return this.policy.canFlow(scopes, surface.allowedScopes, revokedScopes) &&
@@ -350,7 +356,7 @@ export class DeskService {
     const origins = new Map(this.store.listSurfaces(this.identityId).map(desk => [desk.id, desk]));
     return this.store.listProposals(this.identityId, filter).flatMap(proposal => {
       const origin = origins.get(proposal.surfaceId);
-      if (!origin || !sharesInbox(surface, origin) || !this.visibleProposal(surface, proposal)) return [];
+      if (!origin || !sharesInbox(surface, origin) || !this.visibleProposal(surface, proposal, all)) return [];
       return [{ ...proposal, deskTitle: deskTitle(origin), workspaceRoot: origin.workspaceRoot }];
     });
   }

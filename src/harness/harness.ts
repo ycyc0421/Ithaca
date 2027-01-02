@@ -20,8 +20,8 @@ import { isContextOverflow } from "../model/pi-ai-driver.ts";
 import { discoverSkills } from "./skills.ts";
 import type { AssistantMessage, ImageContent, JsonObject, Message, ToolCall } from "@earendil-works/pi-ai";
 import { estimateTokens, estimateWireTokens, newId, sha256Hex } from "../contracts/ids.ts";
-import type { ForkPromptLocation, ForkPromptVariant, ProposalJoinMode, WorkWorkspaceMode } from "../config/config.ts";
-import type { BwrapMode, UnattendedExitPolicy } from "../contracts/types.ts";
+import type { ForkPromptLocation, ForkPromptVariant, ForkSurface, ProposalJoinMode, WorkWorkspaceMode } from "../config/config.ts";
+import type { BranchControlAction, BranchControlAuthSnapshot, BwrapMode, UnattendedExitPolicy } from "../contracts/types.ts";
 import { allowsCommand, allowsPath, hasStaleShellAccess, intersectCapability, isPathRevoked } from "../policy/capabilities.ts";
 import { ProcessManager } from "../runtime/process-manager.ts";
 import {
@@ -42,6 +42,7 @@ import {
   type SplitForegroundInput,
   type SplitForegroundResult,
   type SubmitUserMessageInput,
+  type ToolExecutionResult,
   type ToolRegistry,
   type ToolRuntimeContext,
   type WorkspaceView,
@@ -77,11 +78,11 @@ import type {
   WorkspaceOverlayMap,
 } from "../contracts/types.ts";
 import {
-  allocateWorktree, createWorkspaceView, harvestWorktree, materializeWorktree, removeResolvedPatches,
+  allocateWorktree, createWorkspaceView, diffPreview, harvestWorktree, materializeWorktree, removeResolvedPatches,
   removeWorktree, removeWorktreeDirectory, selectWorktreeBaseDir, workspaceDeny,
   materializeIsolatedWorktree, harvestIsolatedWorktree, captureWorkspaceFingerprint, detectWorkspaceEscape,
-  probeBwrapSupport, buildBwrapWrap, isIsolatedWorktree, LARGE_FILE_THRESHOLD_BYTES, type WorktreeBackendManifest,
-  workspaceReadDeny,
+  probeBwrapSupport, buildBwrapWrap, isIsolatedWorktree, LARGE_FILE_THRESHOLD_BYTES, reapIsolatedWorktreeProcesses,
+  type WorktreeBackendManifest, workspaceReadDeny,
 } from "../workspace/index.ts";
 import {
   buildCompactInstruction,
@@ -214,7 +215,9 @@ export interface HarnessOptions {
   proposalJoinMode?: ProposalJoinMode;
   workWorkspaceMode?: WorkWorkspaceMode;
   shellSurface?: "s1" | "s2" | "s3";
+  forkSurface?: ForkSurface;
   defaultYieldMs?: number;
+  branchWaitYieldMs?: number;
   enableScratch?: boolean;
   bwrapMode?: BwrapMode;
   unattendedExitPolicy?: UnattendedExitPolicy;
@@ -250,6 +253,31 @@ interface PreparedCompaction {
   expectedPolicyVersion: number;
   keptEvents: number;
 }
+
+interface V2ChildProgress {
+  startedAt: number;
+  turnsCompleted: number;
+  modifiedFiles: Set<string>;
+  lastToolSummary: string | null;
+  consecutiveToolErrors: number;
+  version: number;
+}
+
+interface V2ChildOutcome {
+  branchId: string;
+  parentBranchId: string | null;
+  status: "completed" | "revoked" | "failed";
+  turns: number;
+  elapsedMs: number;
+  summary: string;
+  proposalId: string | null;
+  stagedPaths: string[];
+  diffArtifactId?: string;
+  traceArtifactId?: string;
+  secrecy: ScopeTag[];
+}
+
+const STREAM_TEXT_RING_MAX_CHARS = 16_384;
 
 function defaultBudgetForChild(parent: BudgetLimits, override?: Partial<BudgetLimits>): BudgetLimits {
   const clamp = (p: number, req?: number) => (req === undefined ? p : Math.min(p, req));
@@ -373,6 +401,41 @@ class IsolatedForkGroup {
   }
 }
 
+class TurnBranchWaitGroup {
+  readonly awaitedBranchIds: ReadonlySet<string>;
+  private deadlineAt: number;
+  private readonly listeners = new Set<() => void>();
+  private tightened = false;
+
+  constructor(awaitedBranchIds: Iterable<string>, yieldMs: number) {
+    this.awaitedBranchIds = new Set(awaitedBranchIds);
+    this.deadlineAt = Date.now() + yieldMs;
+  }
+
+  getDeadlineAt(): number {
+    return this.deadlineAt;
+  }
+
+  signalReady(coalesceMs: number): void {
+    if (this.tightened) return;
+    this.tightened = true;
+    const nextDeadline = Date.now() + coalesceMs;
+    if (nextDeadline < this.deadlineAt) {
+      this.deadlineAt = nextDeadline;
+      for (const listener of [...this.listeners]) {
+        listener();
+      }
+    }
+  }
+
+  onDeadlineTightened(listener: () => void): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+}
+
 export class DefaultIthacaHarness implements IthacaHarness {
   readonly store: IthacaStore;
   readonly policy: PolicyEngine;
@@ -419,7 +482,9 @@ export class DefaultIthacaHarness implements IthacaHarness {
   private readonly autoCompactOnIdle: boolean;
   private readonly processManager: ProcessManager;
   private readonly shellSurface: "s1" | "s2" | "s3";
+  private readonly forkSurface: ForkSurface;
   private readonly defaultYieldMs: number;
+  private readonly branchWaitYieldMs: number;
   private readonly enableScratch: boolean;
   private readonly bwrapMode: BwrapMode;
   private readonly unattendedExitPolicy: UnattendedExitPolicy;
@@ -437,6 +502,22 @@ export class DefaultIthacaHarness implements IthacaHarness {
   private readonly pendingForkConsumption = new Map<string, string[]>();
   private readonly shellStats = { totalBashCalls: 0, yieldedSessions: 0, continuations: 0, reapedSessions: 0, revokedSessions: 0 };
   private readonly yieldedSessionIds = new Set<string>();
+  private readonly v2ManagedChildren = new Set<string>();
+  private readonly v2InitialOverlays = new Map<string, WorkspaceOverlayMap>();
+  private readonly v2ChildProgress = new Map<string, V2ChildProgress>();
+  private readonly v2ChildOutcomes = new Map<string, V2ChildOutcome>();
+  private readonly v2DeliveredTerminals = new Set<string>();
+  private readonly parentHudCursors = new Map<string, Map<string, number>>();
+  private readonly v2AnomalyNotified = new Set<string>();
+  private readonly v2WaitListeners = new Set<(parentBranchId: string) => void>();
+  private readonly childRunRawPromises = new Map<string, Promise<EventRecord | null>>();
+  private readonly branchFinalizers = new Map<string, Promise<V2ChildOutcome>>();
+  private readonly streamTextBuffers = new Map<string, string>();
+  private readonly compactionCooldowns = new Map<string, {
+    consecutiveFailures: number;
+    skipUntilRound: number;
+    skipUntilTokens: number;
+  }>();
 
   constructor(options: HarnessOptions) {
     this.identityId = options.identityId;
@@ -459,7 +540,9 @@ export class DefaultIthacaHarness implements IthacaHarness {
     this.autoCompactBackground = options.autoCompactBackground ?? false;
     this.autoCompactOnIdle = options.autoCompactOnIdle ?? this.autoCompactBackground;
     this.shellSurface = options.shellSurface ?? "s1";
+    this.forkSurface = options.forkSurface ?? "v1";
     this.defaultYieldMs = options.defaultYieldMs ?? 30_000;
+    this.branchWaitYieldMs = Math.max(10, Math.floor(options.branchWaitYieldMs ?? 60_000));
     this.enableScratch = options.enableScratch ?? false;
     this.bwrapMode = options.bwrapMode ?? "off";
     this.unattendedExitPolicy = options.unattendedExitPolicy ?? "none";
@@ -591,12 +674,1113 @@ export class DefaultIthacaHarness implements IthacaHarness {
     return scratchDir;
   }
 
+  private notifyV2ParentWaiters(parentBranchId: string | null): void {
+    if (!parentBranchId) return;
+    for (const listener of [...this.v2WaitListeners]) {
+      try {
+        listener(parentBranchId);
+      } catch {
+        // Ignore waiter listener errors.
+      }
+    }
+  }
+
+  private isV2ModelChild(branch: BranchRecord): boolean {
+    if (this.v2ManagedChildren.has(branch.id)) return true;
+    if (branch.role !== "work" || !branch.parentBranchId) return false;
+    const manifest = this.store.getWorktreeManifest(branch.id);
+    if (manifest?.netChangesOnly) return true;
+    if (!branch.headEventId) return false;
+    const forkEvent = this.store.getAncestry(branch.headEventId).findLast(event => event.kind === "fork_context");
+    return Boolean((forkEvent?.payload as ForkContextPayload | undefined)?.stagedMode);
+  }
+
+  private collectBranchSubtree(rootBranchId: string): BranchRecord[] {
+    const all = this.store.listBranches(this.identityId);
+    const childrenByParent = new Map<string, BranchRecord[]>();
+    for (const item of all) {
+      if (!item.parentBranchId) continue;
+      const list = childrenByParent.get(item.parentBranchId) ?? [];
+      list.push(item);
+      childrenByParent.set(item.parentBranchId, list);
+    }
+    const ordered: BranchRecord[] = [];
+    const visit = (id: string) => {
+      for (const child of childrenByParent.get(id) ?? []) visit(child.id);
+      const self = this.store.getBranch(id);
+      if (self) ordered.push(self);
+    };
+    visit(rootBranchId);
+    return ordered;
+  }
+
+  private workPatchesForV2Child(branch: BranchRecord): ProposalPatchDraft[] {
+    if (!this.workspaceRoot || branch.workspaceMode === "direct" || !branch.capabilities.some(cap => cap.kind === "fs.write")) {
+      return [];
+    }
+    if (isIsolatedWorktree(branch.workspaceMode)) {
+      const manifest = this.store.getWorktreeManifest(branch.id);
+      if (!manifest || !branch.workspaceRef || !existsSync(branch.workspaceRef)) return [];
+      const startedAt = Date.now();
+      const patches = harvestIsolatedWorktree(
+        { ...this.worktreeOptions(branch), netChangesOnly: true },
+        manifest as WorktreeBackendManifest,
+      );
+      const telemetry = this.workspaceTelemetry.get(branch.id);
+      if (telemetry) telemetry.harvestDurationMs += Date.now() - startedAt;
+      return patches;
+    }
+    // virtual_overlay: compute net child edits relative to parent's fork-time overlay snapshot.
+    const initialOverlay = this.v2InitialOverlays.get(branch.id) ??
+      (branch.originAnchorId ? this.store.getAnchor(branch.originAnchorId)?.overlaySnapshot : undefined) ?? {};
+    const liveOverlay = this.usesSessionOverlay(branch) ? (this.sessionOverlays.get(branch.id) ?? {}) : branch.overlay;
+    const { capabilities, deny } = this.worktreeOptions(branch);
+    const writeRoots = capabilities.flatMap(cap => cap.kind === "fs.write" ? cap.roots : []);
+    const patches: ProposalPatchDraft[] = [];
+    for (const [rel, entry] of Object.entries(liveOverlay)) {
+      if (!allowsPath(rel, writeRoots, deny)) continue;
+      const baseEntry = Object.hasOwn(initialOverlay, rel) ? initialOverlay[rel] : undefined;
+      const forkSha = baseEntry
+        ? (baseEntry.deleted ? null : (baseEntry.stagedArtifactId ? baseEntry.stagedSha256 : baseEntry.baseSha256))
+        : entry.baseSha256;
+      const forkExec = baseEntry
+        ? (!baseEntry.deleted && (baseEntry.executable ?? baseEntry.baseExecutable ?? false))
+        : (entry.baseExecutable ?? false);
+      const childSha = entry.deleted ? null : (entry.stagedArtifactId ? entry.stagedSha256 : entry.baseSha256);
+      const childExec = !entry.deleted && (entry.executable ?? entry.baseExecutable ?? false);
+      if (!entry.deleted && !entry.stagedArtifactId) continue;
+      if (childSha === forkSha && (childSha === null || childExec === forkExec)) continue;
+      const operation = entry.deleted ? "delete" : (forkSha === null ? "create" : "modify");
+      const baseText = !entry.binary && forkSha !== null
+        ? (baseEntry?.stagedArtifactId ? this.store.readArtifactContent(baseEntry.stagedArtifactId)
+          : entry.baseArtifactId ? this.store.readArtifactContent(entry.baseArtifactId) : null)
+        : null;
+      const targetText = entry.deleted || entry.binary || !entry.stagedArtifactId
+        ? null
+        : this.store.readArtifactContent(entry.stagedArtifactId);
+      patches.push({
+        relativePath: rel,
+        operation,
+        baseSha256: forkSha,
+        targetSha256: childSha,
+        stagedArtifactId: entry.deleted ? null : entry.stagedArtifactId,
+        binary: entry.binary,
+        ...(forkSha !== null ? { baseExecutable: forkExec } : {}),
+        ...(entry.executable !== undefined ? { executable: entry.executable } : {}),
+        diffPreview: entry.binary
+          ? `binary ${operation} ${rel}`
+          : forkSha && baseText === null
+            ? `${operation} ${rel} (baseline ${forkSha})`
+            : diffPreview(rel, baseText, targetText),
+      });
+    }
+    return patches.sort((a, b) => (a.relativePath < b.relativePath ? -1 : a.relativePath > b.relativePath ? 1 : 0));
+  }
+
+  private buildV2DiagnosticSummary(
+    branch: BranchRecord,
+    reason: "completed" | "revoked" | "failed",
+    partialStreamText: string | undefined,
+    errorText?: string,
+  ): { summary: string; traceArtifactId?: string; secrecy: ScopeTag[] } {
+    const secrecy = branchSecrecy(branch);
+    const ancestry = branch.headEventId ? this.store.getAncestry(branch.headEventId) : [];
+    const originAnchor = branch.originAnchorId ? this.store.getAnchor(branch.originAnchorId) : null;
+    const originIdx = originAnchor ? ancestry.findIndex(e => e.id === originAnchor.eventId) : -1;
+    const branchEvents = originIdx >= 0 ? ancestry.slice(originIdx + 1) : ancestry;
+    const assistantTexts: string[] = [];
+    const toolNotes: string[] = [];
+    let lastAssistantEventId: string | null = null;
+    for (const ev of branchEvents) {
+      if (ev.kind === "assistant") {
+        lastAssistantEventId = ev.id;
+        const msg = (ev.payload as { message: AssistantMessage }).message;
+        const txt = extractAssistantText(msg);
+        if (txt) assistantTexts.push(txt);
+      } else if (ev.kind === "tool_result") {
+        const msg = (ev.payload as { message: { toolName: string; isError?: boolean; content?: Array<{ type: string; text?: string }> } }).message;
+        const snippet = (msg.content?.find(c => c.type === "text")?.text ?? "").replace(/\s+/g, " ").trim().slice(0, 140);
+        toolNotes.push(`${msg.toolName} (${msg.isError ? "error" : "ok"}): ${snippet || "(no output)"}`);
+      }
+    }
+    if (reason === "completed") {
+      const fullText = assistantTexts.at(-1) ?? "";
+      if (fullText.length <= 18_000) return { summary: fullText || "(completed with empty report)", secrecy };
+      const traceArtifactId = this.store.createArtifact({
+        identityId: this.identityId,
+        branchId: branch.id,
+        eventId: lastAssistantEventId,
+        kind: "diagnostic",
+        content: fullText,
+        secrecy,
+        evidenceKind: "model_inference",
+      }).id;
+      const head = fullText.slice(0, 12_000).replace(/[\uD800-\uDBFF]$/, "");
+      const tail = fullText.slice(-6_000).replace(/^[\uDC00-\uDFFF]/, "");
+      return { summary: `${head}\n…\n${tail}\n[full report: artifact:${traceArtifactId}]`, traceArtifactId, secrecy };
+    }
+    const sections: string[] = [];
+    if (reason === "revoked") sections.push(`Branch ${branch.id} revoked.`);
+    else sections.push(`Branch ${branch.id} failed${errorText ? `: ${errorText}` : "."}`);
+    if (assistantTexts.length) sections.push(`Last completed assistant output:\n${assistantTexts.at(-1)!}`);
+    if (partialStreamText?.trim()) sections.push(`In-flight visible text before stop:\n${partialStreamText.trim()}`);
+    if (toolNotes.length) sections.push(`Recent tool observations:\n${toolNotes.slice(-5).map(n => `- ${n}`).join("\n")}`);
+    const fullTrace = sections.join("\n\n");
+    const traceArtifactId = this.store.createArtifact({
+      identityId: this.identityId,
+      branchId: branch.id,
+      eventId: branch.headEventId,
+      kind: "diagnostic",
+      content: fullTrace,
+      secrecy,
+      evidenceKind: "execution_receipt",
+    }).id;
+    const inline = fullTrace.length <= 2_400
+      ? fullTrace
+      : `${fullTrace.slice(0, 2_200).replace(/[\uD800-\uDBFF]$/, "")}\n… [partial trace: artifact:${traceArtifactId}]`;
+    return { summary: inline, traceArtifactId, secrecy };
+  }
+
+  private finalizeV2ChildBranch(
+    branchId: string,
+    reason: "completed" | "revoked" | "failed",
+    errorText?: string,
+  ): Promise<V2ChildOutcome> {
+    const existing = this.branchFinalizers.get(branchId);
+    if (existing) return existing;
+    const promise = (async (): Promise<V2ChildOutcome> => {
+      const subtree = this.collectBranchSubtree(branchId);
+      const rootChild = this.requireBranch(branchId);
+      const partialStreamText = this.streamTextBuffers.get(branchId);
+      this.streamTextBuffers.delete(branchId);
+
+      // 1. Durable finalization claim on active worktrees + immediate abort across entire subtree.
+      for (const node of subtree) {
+        this.cancelBranchCompaction(node.id, reason === "revoked" ? "branch_revoked" : "branch_finalizing");
+        this.suffixControllers.get(node.id)?.controller.abort(new Error(`Branch ${reason}`));
+        this.abortControllers.get(node.id)?.abort(new Error(`Branch ${reason}`));
+        if (node.lifecycleStatus === "active" && isIsolatedWorktree(node.workspaceMode)) {
+          const manifest = this.store.getWorktreeManifest(node.id);
+          if (manifest && !manifest.finalizing) {
+            try {
+              this.store.saveWorktreeManifest(node.id, { ...manifest, finalizing: true });
+            } catch {
+              // Branch already left active state.
+            }
+          }
+        }
+      }
+
+      // 2. Quiesce all running shell sessions, detached worktree writers, and in-flight runBranch loops.
+      for (const node of subtree) {
+        await this.reapBranchSessions(node.id);
+        if (isIsolatedWorktree(node.workspaceMode) && node.workspaceRef) {
+          reapIsolatedWorktreeProcesses(node.workspaceRef);
+        }
+        const rawRun = this.childRunRawPromises.get(node.id);
+        if (rawRun) {
+          await rawRun.catch(() => null);
+        }
+        await this.reapBranchSessions(node.id);
+        if (isIsolatedWorktree(node.workspaceMode) && node.workspaceRef) {
+          reapIsolatedWorktreeProcesses(node.workspaceRef);
+        }
+      }
+
+      this.recordWorkspaceEscape(branchId);
+
+      // 3. Harvest authorized net changes & deterministic cognitive trace BEFORE worktree deletion.
+      const refreshedChild = this.requireBranch(branchId);
+      const patches = this.workPatchesForV2Child(refreshedChild);
+      const diag = this.buildV2DiagnosticSummary(refreshedChild, reason, partialStreamText, errorText);
+      const identity = this.requireIdentity();
+      let proposal: ProposalRecord | null = null;
+      let diffArtifactId: string | undefined;
+
+      if (patches.length > 0 && refreshedChild.headEventId) {
+        const diffBlocks = patches.map(patch => `--- ${patch.operation} ${patch.relativePath} ---\n${patch.diffPreview}`);
+        diffArtifactId = this.store.createArtifact({
+          identityId: this.identityId,
+          branchId,
+          eventId: refreshedChild.headEventId,
+          kind: "patch_diff",
+          path: patches.map(p => p.relativePath).join("\n"),
+          content: diffBlocks.join("\n\n"),
+          secrecy: diag.secrecy,
+          evidenceKind: "tool_observation",
+        }).id;
+      }
+
+      if (this.proposalJoinMode === "review" && reason === "completed" && this.autoDistillBackground) {
+        try {
+          proposal = await this.distill(branchId);
+        } catch {
+          proposal = null;
+        }
+      } else if (this.proposalJoinMode === "review" && reason === "completed" && this.autoProposeBackground) {
+        proposal = this.packageWorkProposal(refreshedChild, patches);
+      } else if (patches.length > 0 && refreshedChild.headEventId) {
+        const agentStaged = this.proposalJoinMode !== "review";
+        const items: ProposalItem[] = patches.map(patchDraft => ({
+          itemId: newId("pi"),
+          kind: "patch",
+          evidenceKind: "tool_observation",
+          summary: `${patchDraft.operation} ${patchDraft.relativePath}`,
+          evidenceRefs: [refreshedChild.headEventId!],
+          scopeTags: diag.secrecy,
+          patchDraft,
+          agentStaged,
+          decision: "pending",
+          adoptedReceiptId: null,
+        }));
+        proposal = this.store.createProposal({
+          identityId: this.identityId,
+          surfaceId: refreshedChild.surfaceId,
+          branchId,
+          sourceHeadEventId: refreshedChild.headEventId,
+          policyVersion: identity.policyVersion,
+          summary: conciseSummary(diag.summary || refreshedChild.goal || `Staged changes from ${branchId}`),
+          items,
+          secrecy: diag.secrecy,
+        });
+        if (!agentStaged) {
+          this.emit({
+            type: "proposal_created",
+            surfaceId: proposal.surfaceId,
+            autoJoin: false,
+            proposalId: proposal.id,
+            branchId: proposal.branchId,
+            summary: proposal.summary,
+            itemCount: proposal.items.length,
+          });
+        }
+      }
+
+      // 4. Transition descendant & child lifecycles in SQLite and cancel stale inbox items.
+      for (const node of subtree) {
+        if (node.id === branchId) continue;
+        const latestNode = this.store.getBranch(node.id);
+        if (latestNode && latestNode.lifecycleStatus === "active") {
+          this.store.cancelBranch(node.id, "Ancestor branch terminated");
+        }
+        if (latestNode && isIsolatedWorktree(latestNode.workspaceMode)) {
+          removeWorktree(this.requireBranch(node.id), this.store);
+        }
+      }
+
+      const preCancelChild = this.requireBranch(branchId);
+      if (reason === "revoked" || reason === "failed") {
+        if (preCancelChild.lifecycleStatus === "active") {
+          this.store.cancelBranch(
+            branchId,
+            reason === "revoked" ? "Branch revoked by parent" : (errorText ?? "Branch failed"),
+          );
+        }
+      }
+      if (rootChild.parentBranchId) {
+        this.store.cancelQueuedInboxByPrefix?.(rootChild.parentBranchId, `background:${branchId}:`);
+      }
+
+      // 5. Reclaim disk worktree immediately (clearWorktree retains manifest in SQLite while open proposal exists).
+      const finalChild = this.requireBranch(branchId);
+      if (isIsolatedWorktree(finalChild.workspaceMode)) {
+        removeWorktree(finalChild, this.store);
+      }
+
+      const progress = this.v2ChildProgress.get(branchId);
+      const startedAt = progress?.startedAt ?? rootChild.createdAt;
+      const elapsedMs = Math.max(0, Date.now() - startedAt);
+      const turns = finalChild.budgetUsed.turns;
+      const stagedPaths = patches.map(p => p.relativePath);
+      const outcome: V2ChildOutcome = {
+        branchId,
+        parentBranchId: rootChild.parentBranchId,
+        status: reason,
+        turns,
+        elapsedMs,
+        summary: diag.summary,
+        proposalId: proposal?.id ?? null,
+        stagedPaths,
+        ...(diffArtifactId ? { diffArtifactId } : {}),
+        ...(diag.traceArtifactId ? { traceArtifactId: diag.traceArtifactId } : {}),
+        secrecy: diag.secrecy,
+      };
+      this.v2ChildOutcomes.set(branchId, outcome);
+      const trace = this.forkTraces.get(branchId);
+      if (trace) {
+        if (trace.parentWait.completedAt === null) trace.parentWait.completedAt = Date.now();
+        trace.publication.reportChars = outcome.summary.length;
+        trace.publication.proposalId = outcome.proposalId;
+        trace.publication.patchDraftCount = stagedPaths.length;
+        trace.publication.joinStatus = proposal?.status ?? null;
+      }
+      this.notifyV2ParentWaiters(rootChild.parentBranchId);
+      return outcome;
+    })();
+    this.branchFinalizers.set(branchId, promise);
+    return promise;
+  }
+
+  private async ensureV2ChildOutcome(child: BranchRecord): Promise<V2ChildOutcome> {
+    const cached = this.v2ChildOutcomes.get(child.id);
+    if (cached) return cached;
+    const inflight = this.branchFinalizers.get(child.id);
+    if (inflight) return inflight;
+    if (child.lifecycleStatus === "active" && (child.runStatus === "running" || child.runStatus === "queued" || child.runStatus === "suspended")) {
+      return this.finalizeV2ChildBranch(child.id, "completed");
+    }
+    const proposals = this.store.listProposals(this.identityId, { branchId: child.id });
+    const latestProposal = proposals.at(-1) ?? null;
+    const stagedPaths = latestProposal
+      ? latestProposal.items.flatMap(it => it.kind === "patch" && it.patchDraft && it.decision === "pending" ? [it.patchDraft.relativePath] : [])
+      : [];
+    const status: V2ChildOutcome["status"] = child.lifecycleStatus === "cancelled" ? "revoked" : "completed";
+    const diag = this.buildV2DiagnosticSummary(child, status, undefined);
+    const outcome: V2ChildOutcome = {
+      branchId: child.id,
+      parentBranchId: child.parentBranchId,
+      status,
+      turns: child.budgetUsed.turns,
+      elapsedMs: Math.max(0, child.updatedAt - child.createdAt),
+      summary: diag.summary,
+      proposalId: latestProposal?.id ?? null,
+      stagedPaths,
+      ...(diag.traceArtifactId ? { traceArtifactId: diag.traceArtifactId } : {}),
+      secrecy: diag.secrecy,
+    };
+    this.v2ChildOutcomes.set(child.id, outcome);
+    return outcome;
+  }
+
+  private launchV2ChildWork(branchId: string): Promise<void> {
+    const existing = this.activeBackgroundTasks.get(branchId);
+    if (existing) return existing;
+    const child = this.requireBranch(branchId);
+    this.v2ChildProgress.set(branchId, {
+      startedAt: Date.now(),
+      turnsCompleted: 0,
+      modifiedFiles: new Set(),
+      lastToolSummary: null,
+      consecutiveToolErrors: 0,
+      version: 0,
+    });
+    const task = (async () => {
+      let runError: unknown;
+      let answer: EventRecord | null = null;
+      const rawPromise = this.runBranch(branchId);
+      this.childRunRawPromises.set(branchId, rawPromise);
+      try {
+        answer = await rawPromise;
+      } catch (error) {
+        runError = error;
+      } finally {
+        this.childRunRawPromises.delete(branchId);
+      }
+      try {
+        if (!this.branchFinalizers.has(branchId)) {
+          const latest = this.store.getBranch(branchId);
+          if (latest?.lifecycleStatus === "cancelled") {
+            await this.finalizeV2ChildBranch(branchId, "revoked");
+          } else if (runError) {
+            const msg = runError instanceof Error ? runError.message : String(runError);
+            await this.finalizeV2ChildBranch(branchId, "failed", msg);
+          } else if (!answer || (answer.payload as { message: AssistantMessage }).message.stopReason === "toolUse") {
+            await this.finalizeV2ChildBranch(branchId, "failed", "Branch stopped with incomplete tool calls");
+          } else {
+            await this.finalizeV2ChildBranch(branchId, "completed");
+          }
+        } else {
+          await this.branchFinalizers.get(branchId);
+        }
+        // In interactive mode, if parent is currently idle and outcome hasn't been delivered yet,
+        // enqueue a background notification (cancelled automatically if consumed via branch(wait) or HUD).
+        const outcome = this.v2ChildOutcomes.get(branchId);
+        const parent = outcome?.parentBranchId ? this.store.getBranch(outcome.parentBranchId) : null;
+        if (outcome && parent && parent.lifecycleStatus === "active" && parent.runStatus === "idle" &&
+            !this.isUnattendedTask(parent) && !this.isV2TerminalDelivered(parent, branchId)) {
+          const identity = this.requireIdentity();
+          const surface = this.requireSurface(parent.surfaceId);
+          const clearance = surface.allowedScopes.filter(tag => parent.secrecyCeiling.includes(tag));
+          if (this.policy.canFlow(outcome.secrecy, clearance, identity.revokedScopes)) {
+            this.store.enqueueInbox({
+              identityId: this.identityId,
+              targetBranchId: parent.id,
+              deliveryKind: "fault_result",
+              sourceEventId: this.store.getBranch(branchId)?.headEventId ?? null,
+              secrecy: outcome.secrecy,
+              payload: {
+                status: "background_completed",
+                detail: this.formatV2TerminalCard(parent, outcome, false),
+              },
+              idempotencyKey: `background:${branchId}:terminal`,
+            });
+          }
+        }
+      } finally {
+        this.activeBackgroundTasks.delete(branchId);
+      }
+    })();
+    this.activeBackgroundTasks.set(branchId, task);
+    return task;
+  }
+
+  private v2TerminalKey(parentId: string, childId: string): string {
+    return `${parentId}::${childId}`;
+  }
+
+  private isV2TerminalDelivered(parent: BranchRecord, childId: string): boolean {
+    if (this.v2DeliveredTerminals.has(this.v2TerminalKey(parent.id, childId))) return true;
+    if (!parent.headEventId) return false;
+    const marker = `[branch ${childId} `;
+    for (const ev of this.store.getAncestry(parent.headEventId)) {
+      if (ev.branchId !== parent.id) continue;
+      if (ev.kind === "tool_result") {
+        const msg = (ev.payload as { message: { content?: Array<{ type: string; text?: string }> } }).message;
+        if (msg.content?.some(b => b.type === "text" && b.text?.includes(marker) &&
+            /\[branch [^\]]+ (?:completed|revoked|failed)\b/.test(b.text))) {
+          this.v2DeliveredTerminals.add(this.v2TerminalKey(parent.id, childId));
+          return true;
+        }
+      } else if (ev.kind === "status") {
+        const detail = "detail" in ev.payload ? ev.payload.detail : "";
+        if (detail.includes(marker)) {
+          this.v2DeliveredTerminals.add(this.v2TerminalKey(parent.id, childId));
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  private markV2TerminalDelivered(parent: BranchRecord, childId: string): void {
+    this.v2DeliveredTerminals.add(this.v2TerminalKey(parent.id, childId));
+    this.store.cancelQueuedInboxByPrefix?.(parent.id, `background:${childId}:`);
+    const trace = this.forkTraces.get(childId);
+    if (trace && trace.parentWait.deliveredAt === null) trace.parentWait.deliveredAt = Date.now();
+    const pending = this.pendingForkConsumption.get(parent.id) ?? [];
+    if (!pending.includes(childId)) {
+      pending.push(childId);
+      this.pendingForkConsumption.set(parent.id, pending);
+    }
+  }
+
+  private filterVisiblePathsForBranch(branch: BranchRecord, paths: Iterable<string>): string[] {
+    const identity = this.requireIdentity();
+    const { capabilities } = this.worktreeOptions(branch);
+    const readCaps = capabilities.filter((c): c is Extract<Capability, { kind: "fs.read" }> => c.kind === "fs.read");
+    const out: string[] = [];
+    for (const rel of paths) {
+      if (isPathRevoked(rel, identity.revokedScopes)) continue;
+      if (!readCaps.some(cap => allowsPath(rel, cap.roots, cap.deny ?? []))) continue;
+      out.push(rel);
+    }
+    return out;
+  }
+
+  private formatV2RunningLine(parent: BranchRecord, child: BranchRecord): string | null {
+    const progress = this.v2ChildProgress.get(child.id);
+    const elapsedS = Math.max(0, Math.round((Date.now() - (progress?.startedAt ?? child.createdAt)) / 1000));
+    const turns = progress?.turnsCompleted ?? child.budgetUsed.turns;
+    const files = this.filterVisiblePathsForBranch(parent, progress?.modifiedFiles ?? []);
+    const filesPart = files.length > 0
+      ? ` · modified: ${files.slice(0, 4).join(", ")}${files.length > 4 ? ` (+${files.length - 4})` : ""}`
+      : "";
+    const toolPart = progress?.lastToolSummary ? ` · last: ${progress.lastToolSummary}` : "";
+    return `[branch ${child.id} running (turn ${turns}, ${elapsedS}s)${filesPart}${toolPart}]`;
+  }
+
+  private formatV2TerminalCard(parent: BranchRecord, outcome: V2ChildOutcome, fullReport: boolean): string {
+    const identity = this.requireIdentity();
+    const elapsedS = Math.max(0, Math.round(outcome.elapsedMs / 1000));
+    const visibleStaged = this.filterVisiblePathsForBranch(parent, outcome.stagedPaths);
+    const diffAllowed = outcome.diffArtifactId &&
+      outcome.stagedPaths.every(p => !isPathRevoked(p, identity.revokedScopes) && visibleStaged.includes(p));
+    const filesPart = visibleStaged.length > 0
+      ? ` · ${visibleStaged.length} staged file(s): ${visibleStaged.slice(0, 6).join(", ")}${visibleStaged.length > 6 ? ` (+${visibleStaged.length - 6})` : ""}`
+      : " · 0 staged files";
+    const diffPart = diffAllowed ? ` · diff: artifact:${outcome.diffArtifactId}` : "";
+    const canApply = visibleStaged.length > 0 && (this.proposalJoinMode !== "review" || parent.workspaceMode !== "direct");
+    const applyPart = canApply
+      ? `\n apply: branch({ action: "apply", branchId: "${outcome.branchId}" })`
+      : "";
+    const reportBody = fullReport || outcome.summary.length <= 1_200
+      ? outcome.summary
+      : `${outcome.summary.slice(0, 1_100).replace(/[\uD800-\uDBFF]$/, "")}… (call branch({ action: "wait", branchId: "${outcome.branchId}" }) for full report)`;
+    return `[branch ${outcome.branchId} ${outcome.status} (${outcome.turns} turn(s), ${elapsedS}s)${filesPart}${diffPart}\n report: ${reportBody}${applyPart}]`;
+  }
+
+  private directV2Children(parent: BranchRecord): BranchRecord[] {
+    const identity = this.requireIdentity();
+    const surface = this.requireSurface(parent.surfaceId);
+    const clearance = surface.allowedScopes.filter(tag => parent.secrecyCeiling.includes(tag));
+    return this.store
+      .listBranches(this.identityId, { surfaceId: parent.surfaceId, role: "work" })
+      .filter(child =>
+        child.parentBranchId === parent.id &&
+        this.isV2ModelChild(child) &&
+        this.policy.canFlow(branchSecrecy(child), clearance, identity.revokedScopes),
+      );
+  }
+
+  private consumeV2BranchNotices(
+    parent: BranchRecord,
+  ): { lines: string[]; artifactRefs: string[]; taintAdded: ScopeTag[] } {
+    if (this.forkSurface !== "v2") return { lines: [], artifactRefs: [], taintAdded: [] };
+    const children = this.directV2Children(parent);
+    if (!children.length) return { lines: [], artifactRefs: [], taintAdded: [] };
+    let cursorMap = this.parentHudCursors.get(parent.id);
+    if (!cursorMap) {
+      cursorMap = new Map();
+      this.parentHudCursors.set(parent.id, cursorMap);
+    }
+    const identity = this.requireIdentity();
+    const lines: string[] = [];
+    const artifactRefs: string[] = [];
+    const taint = new Set<ScopeTag>();
+
+    for (const child of children) {
+      const outcome = this.v2ChildOutcomes.get(child.id);
+      if (outcome && !this.branchFinalizers.has(child.id) || (outcome && !this.activeBackgroundTasks.has(child.id))) {
+        if (!this.isV2TerminalDelivered(parent, child.id)) {
+          lines.push(this.formatV2TerminalCard(parent, outcome, false));
+          this.markV2TerminalDelivered(parent, child.id);
+          for (const tag of outcome.secrecy) taint.add(tag);
+          if (outcome.diffArtifactId && outcome.stagedPaths.every(p => !isPathRevoked(p, identity.revokedScopes))) {
+            artifactRefs.push(outcome.diffArtifactId);
+          }
+          if (outcome.traceArtifactId) artifactRefs.push(outcome.traceArtifactId);
+        }
+        continue;
+      }
+      if (child.lifecycleStatus === "active" &&
+          (child.runStatus === "running" || child.runStatus === "queued" || child.runStatus === "suspended" ||
+            this.activeBackgroundTasks.has(child.id))) {
+        const progress = this.v2ChildProgress.get(child.id);
+        const version = progress?.version ?? 0;
+        const lastVersion = cursorMap.get(child.id) ?? 0;
+        if (version > lastVersion) {
+          cursorMap.set(child.id, version);
+          const line = this.formatV2RunningLine(parent, child);
+          if (line) {
+            lines.push(line);
+            for (const tag of branchSecrecy(child)) taint.add(tag);
+          }
+        }
+      }
+    }
+    return { lines, artifactRefs, taintAdded: [...taint] };
+  }
+
+  private isV2ChildRunning(child: BranchRecord): boolean {
+    if (this.v2ChildOutcomes.has(child.id)) return false;
+    return (
+      this.activeBackgroundTasks.has(child.id) ||
+      (child.lifecycleStatus === "active" &&
+        (child.runStatus === "running" || child.runStatus === "queued" || child.runStatus === "suspended"))
+    );
+  }
+
+  private branchWaitCoalesceMs(): number {
+    return Math.min(1_000, Math.max(25, Math.floor(this.branchWaitYieldMs / 4)));
+  }
+
+  private async waitForNextV2ChildEvent(
+    parent: BranchRecord,
+    opts: {
+      signal: AbortSignal;
+      targetBranchId?: string;
+      maxWaitDeadlineAt?: number;
+      waitGroup?: TurnBranchWaitGroup;
+      wakeOnAnomaly?: boolean;
+    },
+  ): Promise<"ready" | "yielded"> {
+    const { signal, targetBranchId, maxWaitDeadlineAt, waitGroup, wakeOnAnomaly = true } = opts;
+    const hasImmediate = (): boolean => {
+      if (targetBranchId) {
+        if (this.v2ChildOutcomes.has(targetBranchId)) return true;
+        const target = this.store.getBranch(targetBranchId);
+        if (!target || !this.isV2ChildRunning(target)) return true;
+        if (wakeOnAnomaly) {
+          const progress = this.v2ChildProgress.get(targetBranchId);
+          const anomalyKey = `${parent.id}::${targetBranchId}::${progress?.consecutiveToolErrors ?? 0}`;
+          if (progress && progress.consecutiveToolErrors >= 2 && !this.v2AnomalyNotified.has(anomalyKey)) {
+            return true;
+          }
+        }
+        return false;
+      }
+      for (const child of this.directV2Children(parent)) {
+        const outcome = this.v2ChildOutcomes.get(child.id);
+        if (outcome && !this.isV2TerminalDelivered(parent, child.id)) return true;
+        if (wakeOnAnomaly) {
+          const progress = this.v2ChildProgress.get(child.id);
+          const anomalyKey = `${parent.id}::${child.id}::${progress?.consecutiveToolErrors ?? 0}`;
+          if (progress && progress.consecutiveToolErrors >= 2 && !this.v2AnomalyNotified.has(anomalyKey)) return true;
+        }
+      }
+      return !this.directV2Children(parent).some(child => this.isV2ChildRunning(child));
+    };
+    if (hasImmediate()) return "ready";
+    signal.throwIfAborted();
+    const hardDeadlineAt = this.effectiveDeadlineAt(parent);
+    return await new Promise<"ready" | "yielded">((resolveWait, rejectWait) => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let settled = false;
+      let unsubscribeGroup: (() => void) | undefined;
+
+      const cleanup = () => {
+        if (settled) return;
+        settled = true;
+        this.v2WaitListeners.delete(onChildEvent);
+        signal.removeEventListener("abort", onAbort);
+        unsubscribeGroup?.();
+        if (timer !== undefined) clearTimeout(timer);
+      };
+      const onAbort = () => {
+        cleanup();
+        rejectWait(signal.reason instanceof Error ? signal.reason : new Error("Aborted"));
+      };
+      const onChildEvent = (notifiedParentId: string) => {
+        if (notifiedParentId !== parent.id || settled) return;
+        if (hasImmediate()) {
+          cleanup();
+          resolveWait("ready");
+        }
+      };
+      const armTimer = () => {
+        if (settled) return;
+        if (timer !== undefined) {
+          clearTimeout(timer);
+          timer = undefined;
+        }
+        const now = Date.now();
+        if (hardDeadlineAt !== null && hardDeadlineAt <= now) {
+          cleanup();
+          rejectWait(new BudgetExceededError("Identity deadline exceeded"));
+          return;
+        }
+        let yieldAt: number | null = null;
+        if (maxWaitDeadlineAt !== undefined) yieldAt = maxWaitDeadlineAt;
+        if (waitGroup) {
+          const groupAt = waitGroup.getDeadlineAt();
+          yieldAt = yieldAt === null ? groupAt : Math.min(yieldAt, groupAt);
+        }
+        if (yieldAt !== null && hardDeadlineAt !== null && hardDeadlineAt - now > 15_000) {
+          yieldAt = Math.min(yieldAt, hardDeadlineAt - 15_000);
+        }
+        if (yieldAt !== null && (hardDeadlineAt === null || yieldAt < hardDeadlineAt)) {
+          const delay = yieldAt - now;
+          if (delay <= 0) {
+            cleanup();
+            resolveWait(hasImmediate() ? "ready" : "yielded");
+            return;
+          }
+          timer = setTimeout(() => {
+            cleanup();
+            resolveWait(hasImmediate() ? "ready" : "yielded");
+          }, Math.min(delay, 2_147_483_647));
+          timer.unref?.();
+        } else if (hardDeadlineAt !== null) {
+          const remaining = hardDeadlineAt - now;
+          timer = setTimeout(() => {
+            cleanup();
+            rejectWait(new BudgetExceededError("Identity deadline exceeded"));
+          }, Math.min(remaining, 2_147_483_647));
+          timer.unref?.();
+        }
+      };
+
+      this.v2WaitListeners.add(onChildEvent);
+      signal.addEventListener("abort", onAbort, { once: true });
+      unsubscribeGroup = waitGroup?.onDeadlineTightened(armTimer);
+      armTimer();
+    });
+  }
+
+  private async handleBranchControlRequest(
+    parent: BranchRecord,
+    invocationId: string,
+    args: { action: BranchControlAction; branchId?: string; paths?: string[] },
+    signal: AbortSignal,
+    waitGroup?: TurnBranchWaitGroup,
+  ): Promise<ToolExecutionResult> {
+    const identity = this.requireIdentity();
+    const surface = this.requireSurface(parent.surfaceId);
+    const clearance = surface.allowedScopes.filter(tag => parent.secrecyCeiling.includes(tag));
+
+    if (args.action === "wait") {
+      const coalesceMs = this.branchWaitCoalesceMs();
+      const collectUndeliveredSiblingCards = (excludeId?: string): { lines: string[]; artifactRefs: string[]; taint: ScopeTag[] } => {
+        const latestIdentity = this.requireIdentity();
+        const latestClearance = surface.allowedScopes.filter(tag => parent.secrecyCeiling.includes(tag));
+        const lines: string[] = [];
+        const artifactRefs: string[] = [];
+        const taint = new Set<ScopeTag>();
+        for (const sib of this.directV2Children(parent)) {
+          if (sib.id === excludeId) continue;
+          if (waitGroup?.awaitedBranchIds.has(sib.id)) continue;
+          const sibOutcome = this.v2ChildOutcomes.get(sib.id);
+          if (!sibOutcome || this.isV2TerminalDelivered(parent, sib.id)) continue;
+          if (!this.policy.canFlow(sibOutcome.secrecy, latestClearance, latestIdentity.revokedScopes)) continue;
+          this.markV2TerminalDelivered(parent, sib.id);
+          lines.push(this.formatV2TerminalCard(parent, sibOutcome, false));
+          for (const tag of sibOutcome.secrecy) taint.add(tag);
+          if (sibOutcome.diffArtifactId && sibOutcome.stagedPaths.every(p => !isPathRevoked(p, latestIdentity.revokedScopes))) {
+            artifactRefs.push(sibOutcome.diffArtifactId);
+          }
+          if (sibOutcome.traceArtifactId) artifactRefs.push(sibOutcome.traceArtifactId);
+        }
+        return { lines, artifactRefs, taint: [...taint] };
+      };
+      const siblingRunningLines = (excludeId?: string) =>
+        this.directV2Children(parent)
+          .filter(sib => sib.id !== excludeId && this.isV2ChildRunning(sib))
+          .map(sib => this.formatV2RunningLine(parent, sib))
+          .filter((l): l is string => Boolean(l));
+
+      if (args.branchId) {
+        const target = this.requireBranch(args.branchId);
+        if (target.parentBranchId !== parent.id || target.surfaceId !== parent.surfaceId ||
+            !this.policy.canFlow(branchSecrecy(target), clearance, identity.revokedScopes)) {
+          return { text: `Branch ${args.branchId} is unavailable.`, isError: true };
+        }
+        const waitStartedAt = Date.now();
+        if (this.isV2ChildRunning(target)) {
+          await this.waitForNextV2ChildEvent(parent, {
+            signal,
+            targetBranchId: target.id,
+            maxWaitDeadlineAt: waitStartedAt + this.branchWaitYieldMs,
+            waitGroup,
+            wakeOnAnomaly: true,
+          });
+        }
+        signal.throwIfAborted();
+        const refreshed = this.requireBranch(target.id);
+        if (this.v2ChildOutcomes.has(target.id) || !this.isV2ChildRunning(refreshed)) {
+          waitGroup?.signalReady(coalesceMs);
+          const outcome = await this.ensureV2ChildOutcome(refreshed);
+          const latestIdentity = this.requireIdentity();
+          if (!this.policy.canFlow(outcome.secrecy, clearance, latestIdentity.revokedScopes)) {
+            throw new PolicyDeniedError("Branch report unavailable");
+          }
+          this.markV2TerminalDelivered(parent, outcome.branchId);
+          const artifactRefs = [
+            ...(outcome.diffArtifactId && outcome.stagedPaths.every(p => !isPathRevoked(p, latestIdentity.revokedScopes)) ? [outcome.diffArtifactId] : []),
+            ...(outcome.traceArtifactId ? [outcome.traceArtifactId] : []),
+          ];
+          return {
+            text: [this.formatV2TerminalCard(parent, outcome, true), ...siblingRunningLines(outcome.branchId)].join("\n"),
+            isError: false,
+            artifactRefs,
+            taintAdded: outcome.secrecy,
+          };
+        }
+
+        // Still running: either target hit anomaly, sibling completed in batch waitGroup, or bounded yield expired.
+        const progress = this.v2ChildProgress.get(target.id);
+        const anomalyKey = `${parent.id}::${target.id}::${progress?.consecutiveToolErrors ?? 0}`;
+        const line = this.formatV2RunningLine(parent, refreshed) ?? `[branch ${target.id} running]`;
+        const extraSibs = collectUndeliveredSiblingCards(target.id);
+        const baseTaint = this.policy.unionScopes(branchSecrecy(refreshed), extraSibs.taint);
+        if (progress && progress.consecutiveToolErrors >= 2 && !this.v2AnomalyNotified.has(anomalyKey)) {
+          this.v2AnomalyNotified.add(anomalyKey);
+          waitGroup?.signalReady(coalesceMs);
+          return {
+            text: [
+              `${line} — ${progress.consecutiveToolErrors} consecutive tool errors observed (continue waiting or revoke with branch({ action: "revoke", branchId: "${target.id}" })).`,
+              ...extraSibs.lines,
+              ...siblingRunningLines(target.id),
+            ].join("\n"),
+            isError: false,
+            artifactRefs: extraSibs.artifactRefs,
+            taintAdded: baseTaint,
+          };
+        }
+        const waitedS = Math.max(1, Math.round((Date.now() - waitStartedAt) / 1000));
+        return {
+          text: [
+            `${line} — still running after ${waitedS}s (continue waiting with branch({ action: "wait", branchId: "${target.id}" }), work in parallel, or stop and keep partial work with branch({ action: "revoke", branchId: "${target.id}" })).`,
+            ...extraSibs.lines,
+            ...siblingRunningLines(target.id),
+          ].join("\n"),
+          isError: false,
+          artifactRefs: extraSibs.artifactRefs,
+          taintAdded: baseTaint,
+        };
+      }
+
+      // wait_any across direct v2 children (bounded by branchWaitYieldMs)
+      const waitStartedAt = Date.now();
+      await this.waitForNextV2ChildEvent(parent, {
+        signal,
+        maxWaitDeadlineAt: waitStartedAt + this.branchWaitYieldMs,
+        waitGroup,
+        wakeOnAnomaly: true,
+      });
+      signal.throwIfAborted();
+      const children = this.directV2Children(parent);
+      const undeliveredAll = children
+        .map(c => this.v2ChildOutcomes.get(c.id))
+        .filter((o): o is V2ChildOutcome => Boolean(o) && !this.isV2TerminalDelivered(parent, o!.branchId));
+      const undelivered = undeliveredAll.filter(o => !waitGroup?.awaitedBranchIds.has(o.branchId));
+      const selectedOutcome = undelivered[0] ?? undeliveredAll[0];
+
+      if (selectedOutcome) {
+        waitGroup?.signalReady(coalesceMs);
+        this.markV2TerminalDelivered(parent, selectedOutcome.branchId);
+        const latestIdentity = this.requireIdentity();
+        const artifactRefs = [
+          ...(selectedOutcome.diffArtifactId && selectedOutcome.stagedPaths.every(p => !isPathRevoked(p, latestIdentity.revokedScopes)) ? [selectedOutcome.diffArtifactId] : []),
+          ...(selectedOutcome.traceArtifactId ? [selectedOutcome.traceArtifactId] : []),
+        ];
+        return {
+          text: [this.formatV2TerminalCard(parent, selectedOutcome, true), ...siblingRunningLines(selectedOutcome.branchId)].join("\n"),
+          isError: false,
+          artifactRefs,
+          taintAdded: selectedOutcome.secrecy,
+        };
+      }
+
+      for (const child of children) {
+        const progress = this.v2ChildProgress.get(child.id);
+        const anomalyKey = `${parent.id}::${child.id}::${progress?.consecutiveToolErrors ?? 0}`;
+        if (progress && progress.consecutiveToolErrors >= 2 && !this.v2AnomalyNotified.has(anomalyKey)) {
+          this.v2AnomalyNotified.add(anomalyKey);
+          waitGroup?.signalReady(coalesceMs);
+          const line = this.formatV2RunningLine(parent, child) ?? `[branch ${child.id} running]`;
+          return {
+            text: [
+              `${line} — ${progress.consecutiveToolErrors} consecutive tool errors observed (continue waiting or revoke with branch({ action: "revoke", branchId: "${child.id}" })).`,
+              ...siblingRunningLines(child.id),
+            ].join("\n"),
+            isError: false,
+            taintAdded: branchSecrecy(child),
+          };
+        }
+      }
+
+      const running = children.filter(c => this.isV2ChildRunning(c));
+      if (running.length > 0) {
+        const waitedS = Math.max(1, Math.round((Date.now() - waitStartedAt) / 1000));
+        const runningLines = running
+          .map(c => this.formatV2RunningLine(parent, c))
+          .filter((l): l is string => Boolean(l));
+        const taint = running.reduce<ScopeTag[]>((acc, c) => this.policy.unionScopes(acc, branchSecrecy(c)), []);
+        return {
+          text: [
+            ...runningLines,
+            `Still running after ${waitedS}s; continue working in parallel, call branch({ action: "wait" }) to check again, or branch({ action: "revoke", branchId: "..." }) to stop a branch and keep its partial work.`,
+          ].join("\n"),
+          isError: false,
+          taintAdded: taint,
+        };
+      }
+
+      return { text: "No active or unconsumed child branches.", isError: false };
+    }
+
+    if (args.action === "revoke") {
+      const targetId = args.branchId!;
+      const target = this.requireBranch(targetId);
+      if (target.parentBranchId !== parent.id || target.surfaceId !== parent.surfaceId ||
+          !this.policy.canFlow(branchSecrecy(target), clearance, identity.revokedScopes)) {
+        return { text: `Branch ${targetId} is unavailable.`, isError: true };
+      }
+      const outcome = await this.finalizeV2ChildBranch(targetId, "revoked");
+      const latestIdentity = this.requireIdentity();
+      if (!this.policy.canFlow(outcome.secrecy, clearance, latestIdentity.revokedScopes)) {
+        throw new PolicyDeniedError("Branch report unavailable");
+      }
+      this.markV2TerminalDelivered(parent, targetId);
+      const artifactRefs = [
+        ...(outcome.diffArtifactId && outcome.stagedPaths.every(p => !isPathRevoked(p, latestIdentity.revokedScopes)) ? [outcome.diffArtifactId] : []),
+        ...(outcome.traceArtifactId ? [outcome.traceArtifactId] : []),
+      ];
+      return {
+        text: this.formatV2TerminalCard(parent, outcome, true),
+        isError: false,
+        artifactRefs,
+        taintAdded: outcome.secrecy,
+      };
+    }
+
+    // action === "apply"
+    const targetId = args.branchId!;
+    const target = this.requireBranch(targetId);
+    if (target.parentBranchId !== parent.id || target.surfaceId !== parent.surfaceId ||
+        !this.policy.canFlow(branchSecrecy(target), clearance, identity.revokedScopes)) {
+      return { text: `Branch ${targetId} is unavailable.`, isError: true };
+    }
+    if (this.activeBackgroundTasks.has(targetId) ||
+        (target.lifecycleStatus === "active" && (target.runStatus === "running" || target.runStatus === "queued" || target.runStatus === "suspended"))) {
+      return {
+        text: `Branch ${targetId} is still running; wait for completion or revoke it before applying staged files.`,
+        isError: true,
+      };
+    }
+    await this.ensureV2ChildOutcome(target);
+    const proposals = this.store.listProposals(this.identityId, { branchId: targetId });
+    const proposal = proposals.at(-1) ?? null;
+    const patchItems = proposal?.items.filter(item => item.kind === "patch" && item.patchDraft) ?? [];
+    if (!proposal || patchItems.length === 0) {
+      return { text: `Branch ${targetId} has no staged file changes to apply.`, isError: false, taintAdded: branchSecrecy(target) };
+    }
+    if (this.proposalJoinMode === "review" && parent.workspaceMode === "direct") {
+      return {
+        text: `Workspace requires user review before writing to disk (proposal ${proposal.id} remains queued for approval).`,
+        isError: true,
+      };
+    }
+
+    const byPath = new Map(patchItems.map(item => [item.patchDraft!.relativePath, item]));
+    if (args.paths) {
+      const unknown = args.paths.filter(p => !byPath.has(p));
+      if (unknown.length > 0) {
+        return {
+          text: `Unknown path(s) not staged by ${targetId}: ${unknown.join(", ")}. Staged files: ${[...byPath.keys()].join(", ")}`,
+          isError: true,
+        };
+      }
+    }
+    const candidateItems = args.paths
+      ? args.paths.map(p => byPath.get(p)!)
+      : patchItems.filter(item => item.decision === "pending");
+    const pendingItems = candidateItems.filter(item => item.decision === "pending");
+    if (pendingItems.length === 0) {
+      const already = candidateItems.map(item => item.patchDraft!.relativePath);
+      return {
+        text: `All selected file(s) from ${targetId} were already applied: ${already.join(", ")}.`,
+        isError: false,
+        taintAdded: proposal.secrecy,
+      };
+    }
+
+    const latestIdentity = this.requireIdentity();
+    const nonPathRevocations = latestIdentity.revokedScopes.filter(tag => !tag.startsWith("path:"));
+    const commitRoots = this.policy.attenuateCapabilities(latestIdentity.defaultCapabilities, parent.capabilities, {
+      role: parent.role, workspaceMode: "direct", revokedScopes: nonPathRevocations,
+    }).flatMap(cap => cap.kind === "commit.workspace" ? cap.roots : []);
+    const deny = workspaceDeny(latestIdentity, parent.capabilities);
+    for (const item of pendingItems) {
+      const rel = item.patchDraft!.relativePath;
+      if (!allowsPath(rel, commitRoots, deny) || isPathRevoked(rel, latestIdentity.revokedScopes)) {
+        return { text: `Workspace commit denied for path: ${rel}`, isError: true };
+      }
+    }
+
+    // Apply directly into parent's owning workspace view (virtual_overlay, isolated worktree, or direct root).
+    const parentRoot = this.workspaceRootFor(parent);
+    const parentOverlayView = parent.workspaceMode === "virtual_overlay" ? this.makeWorkspace(parent) : null;
+    const directTargetView = !parentOverlayView
+      ? createWorkspaceView({
+          mode: "direct",
+          rootDir: parentRoot,
+          artifactStore: this.store,
+          identityId: this.identityId,
+          branchId: parent.id,
+          secrecy: this.policy.unionScopes(parent.taint, proposal.secrecy),
+        })
+      : null;
+
+    const joined = this.store.joinProposal(
+      {
+        proposalId: proposal.id,
+        targetBranchId: parent.id,
+        requestId: `branch-apply:${invocationId}`,
+        selections: pendingItems.map(item => ({ itemId: item.itemId, action: "accept" as const })),
+      },
+      {
+        keepConflictsPending: true,
+        workspaceKey: resolve(parentRoot),
+        patchApplicator: {
+          applyPatch: (patch) => {
+            if (parentOverlayView?.applyPatchToOverlay) {
+              return parentOverlayView.applyPatchToOverlay(patch);
+            }
+            return directTargetView!.applyPatchToDisk(patch);
+          },
+        },
+      },
+    );
+
+    let updatedOverlay: WorkspaceOverlayMap | undefined;
+    if (parentOverlayView) {
+      updatedOverlay = parentOverlayView.getOverlay();
+    } else if (isIsolatedWorktree(parent.workspaceMode)) {
+      // Update parent's stats/largeFiles cache for fast-skip accuracy WITHOUT overwriting parent's publication baseline hashes!
+      const parentManifest = this.store.getWorktreeManifest(parent.id) as WorktreeBackendManifest | null;
+      if (parentManifest && parent.workspaceRef && existsSync(parent.workspaceRef)) {
+        const nextStats = Object.assign(Object.create(null), parentManifest.stats ?? {});
+        for (const item of pendingItems) {
+          const rel = item.patchDraft!.relativePath;
+          delete nextStats[rel];
+        }
+        this.store.saveWorktreeManifest(parent.id, { ...parentManifest, stats: nextStats });
+      }
+    }
+
+    const decisionByItem = new Map(joined.receipt.decisions.map(d => [d.itemId, d]));
+    const appliedPaths: string[] = [];
+    const conflictNotes: string[] = [];
+    const errorNotes: string[] = [];
+    for (const item of pendingItems) {
+      const rel = item.patchDraft!.relativePath;
+      const d = decisionByItem.get(item.itemId);
+      if (!d) continue;
+      if (d.outcome === "accepted" || d.outcome === "already_satisfied") appliedPaths.push(rel);
+      else if (d.outcome === "conflict") conflictNotes.push(`${rel} (${d.errorText ?? "concurrent modification conflict; remained staged for retry"})`);
+      else errorNotes.push(`${rel} (${d.outcome}: ${d.errorText ?? "failed"})`);
+    }
+
+    if (!joined.replay && appliedPaths.length > 0) {
+      const trace = this.forkTraces.get(targetId);
+      if (trace) {
+        trace.publication.acceptedPatchCount = joined.proposal.items.filter(it =>
+          it.kind === "patch" && (it.decision === "accepted" || it.decision === "already_satisfied"),
+        ).length;
+        trace.publication.joinStatus = joined.proposal.status;
+      }
+      this.emit({
+        type: "receipt_applied",
+        surfaceId: surface.id,
+        automatic: false,
+        receiptId: joined.receipt.id,
+        proposalId: joined.proposal.id,
+        acceptedCount: appliedPaths.length,
+        rejectedCount: 0,
+      });
+    }
+
+    const remainingPending = joined.proposal.items
+      .filter(it => it.kind === "patch" && it.patchDraft && it.decision === "pending")
+      .map(it => it.patchDraft!.relativePath);
+    const summaryParts: string[] = [];
+    if (appliedPaths.length > 0) {
+      summaryParts.push(`Applied ${appliedPaths.length} file(s) from ${targetId}: ${appliedPaths.join(", ")}.`);
+    }
+    if (conflictNotes.length > 0) {
+      summaryParts.push(`Conflict on ${conflictNotes.length} file(s): ${conflictNotes.join("; ")}.`);
+    }
+    if (errorNotes.length > 0) {
+      summaryParts.push(`Failed on ${errorNotes.length} file(s): ${errorNotes.join("; ")}.`);
+    }
+    if (remainingPending.length > 0) {
+      summaryParts.push(`Remaining staged in ${targetId}: ${remainingPending.join(", ")}.`);
+    }
+    return {
+      text: summaryParts.join(" "),
+      isError: appliedPaths.length === 0 && (conflictNotes.length > 0 || errorNotes.length > 0),
+      ...(updatedOverlay ? { updatedOverlay } : {}),
+      taintAdded: proposal.secrecy,
+    };
+  }
+
   private shellWrap(_branch: BranchRecord, _command: string, workspaceRoot: string) {
     if (this.bwrapMode !== "auto" || !this.workspaceRoot || !probeBwrapSupport()) return undefined;
     const targetDir = resolve(workspaceRoot);
     const realRoot = resolve(this.requireWorkspaceRoot());
     if (targetDir === realRoot) return undefined;
-    return buildBwrapWrap(targetDir, realRoot);
+    return buildBwrapWrap(targetDir, realRoot, "bwrap", { isolatePid: true });
   }
 
   private workPatches(branch: BranchRecord) {
@@ -1051,6 +2235,42 @@ export class DefaultIthacaHarness implements IthacaHarness {
     const lastUser = ancestry.findLast(event => event.kind === "user");
     if (!lastUser || (lastUser.payload as { channel?: string }).channel !== "task") return false;
 
+    if (this.forkSurface === "v2") {
+      await this.waitForNextV2ChildEvent(branch, { signal, wakeOnAnomaly: false });
+      signal.throwIfAborted();
+      const current = this.requireBranch(branch.id);
+      if (current.lifecycleStatus !== "active") return false;
+      const undelivered = this.directV2Children(current)
+        .map(c => this.v2ChildOutcomes.get(c.id))
+        .filter((o): o is V2ChildOutcome => Boolean(o) && !this.isV2TerminalDelivered(current, o!.branchId));
+      if (undelivered.length > 0) {
+        const first = undelivered[0]!;
+        this.markV2TerminalDelivered(current, first.branchId);
+        const siblingLines = this.directV2Children(current)
+          .filter(sib => sib.id !== first.branchId && sib.lifecycleStatus === "active" &&
+            (sib.runStatus === "running" || sib.runStatus === "queued" || this.activeBackgroundTasks.has(sib.id)))
+          .map(sib => this.formatV2RunningLine(current, sib))
+          .filter((l): l is string => Boolean(l));
+        const surface = this.requireSurface(current.surfaceId);
+        this.store.appendEvent({
+          identityId: this.identityId,
+          surfaceId: surface.id,
+          branchId: current.id,
+          kind: "status",
+          payload: {
+            status: "background_completed",
+            detail: [this.formatV2TerminalCard(current, first, true), ...siblingLines].join("\n"),
+          },
+          secrecy: first.secrecy,
+          audience: surface.allowedScopes,
+          evidenceKind: "execution_receipt",
+        });
+        return true;
+      }
+      const delivered = this.drainBranchInbox(branch.id).deliveredItems;
+      return delivered.length > 0;
+    }
+
     const childTasks = new Set<Promise<void>>();
     for (const child of this.store.listBranches(this.identityId, { role: "work" })) {
       if (child.parentBranchId !== branch.id || child.lifecycleStatus !== "active") continue;
@@ -1235,6 +2455,8 @@ export class DefaultIthacaHarness implements IthacaHarness {
       workspaceBaseline?: Record<string, string>;
       deliverPaths?: string[];
       contextMode?: "inherit" | "fresh";
+      initialRunStatus?: "idle" | "queued";
+      stagedMode?: boolean;
     },
   ): BranchRecord {
     const identity = this.requireIdentity();
@@ -1334,6 +2556,7 @@ export class DefaultIthacaHarness implements IthacaHarness {
     const bwrapRemapped = this.bwrapMode === "auto" && isIsolatedWorktree(workspaceMode) && probeBwrapSupport();
     const forkContext: ForkContextPayload = {
       contextMode: opts.contextMode ?? "inherit",
+      ...(opts.stagedMode ? { stagedMode: true } : {}),
       ...(deliverPaths !== undefined ? { deliverPaths: [...deliverPaths] } : {}),
       ...(isIsolatedWorktree(workspaceMode) ? { worktreeIsolated: true } : {}),
       ...(bwrapRemapped ? { bwrapRemapped: true } : {}),
@@ -1385,6 +2608,7 @@ export class DefaultIthacaHarness implements IthacaHarness {
         worldSource: opts.worldSource,
         forkContext,
         contextMode: opts.contextMode,
+        initialRunStatus: opts.initialRunStatus,
       });
       if (worktree) {
         const materializeStartedAt = Date.now();
@@ -1393,6 +2617,7 @@ export class DefaultIthacaHarness implements IthacaHarness {
           requestedMode: workspaceMode as "worktree_copy" | "git_worktree",
           parentManifest: canInheritIfc ? this.store.getWorktreeManifest(parent.id) as WorktreeBackendManifest | null ?? undefined : undefined,
           deliverPaths,
+          netChangesOnly: opts.stagedMode,
           materializeNodeModules: false,
         });
         this.store.saveWorktreeManifest(id, manifest);
@@ -1419,6 +2644,9 @@ export class DefaultIthacaHarness implements IthacaHarness {
         created = this.store.updateBranchOverlay(id, overlay);
       } else if (sessionOverlay) {
         created = this.store.updateBranchOverlay(id, sessionOverlay);
+      }
+      if (opts.stagedMode && workspaceMode === "virtual_overlay") {
+        this.v2InitialOverlays.set(id, structuredClone(created.overlay));
       }
     } catch (error) {
       if (this.store.getBranch(id)) this.cancel(id, "Workspace provisioning failed");
@@ -2012,7 +3240,7 @@ export class DefaultIthacaHarness implements IthacaHarness {
     input.identity = this.effectiveIdentity(input.identity);
     input.workspaceKey = this.workspaceRoot ?? undefined;
     if (this.forkPromptLocation === "system" && modelTools.some(tool => tool.name === "fork")) {
-      const guidance = forkPromptGuidance(this.forkPromptVariant, this.workWorkspaceMode);
+      const guidance = forkPromptGuidance(this.forkPromptVariant, this.workWorkspaceMode, this.forkSurface);
       if (guidance) {
         if (estimateTokens(input.identity.systemPrompt + " " + guidance) >= 500) {
           throw new PolicyDeniedError("System prompt plus fork guidance must stay below 500 tokens");
@@ -2529,12 +3757,24 @@ export class DefaultIthacaHarness implements IthacaHarness {
         if (this.autoCompactBackground && canCompact) {
           const { softLimitTokens, hardLimit } = this.compactionLimits(liveBranch);
           const calibrated = this.calibratedContextTokens(liveBranch, projected);
-          if (calibrated >= softLimitTokens && (round > 0 || calibrated >= hardLimit)) {
+          const cooldown = this.compactionCooldowns.get(branchId);
+          const softCooledDown = !cooldown || round >= cooldown.skipUntilRound || calibrated >= cooldown.skipUntilTokens;
+          if (calibrated >= hardLimit || (calibrated >= softLimitTokens && round > 0 && softCooledDown)) {
             const mode = calibrated >= hardLimit ? "sync_hard_limit" : "sync_soft_limit";
             try {
-              await this.compact(branchId, { mode, signal: controller.signal });
+              const committed = await this.compact(branchId, { mode, signal: controller.signal });
+              if (committed) this.compactionCooldowns.delete(branchId);
             } catch (error) {
               if (!(error instanceof RequestConflictError || error instanceof StaleEpochError)) throw error;
+              if (!/^No eligible safe cut\b/.test(error.message)) {
+                const consecutiveFailures = (cooldown?.consecutiveFailures ?? 0) + 1;
+                const keepRecent = identity.config.compaction.keepRecentTokens;
+                this.compactionCooldowns.set(branchId, {
+                  consecutiveFailures,
+                  skipUntilRound: round + Math.min(16, 2 ** consecutiveFailures),
+                  skipUntilTokens: calibrated + Math.max(4_000, Math.floor(keepRecent * 0.5)),
+                });
+              }
               this.emit({ type: "compaction_discarded", branchId, reason: error.message });
             }
             liveBranch = this.requireBranch(branchId);
@@ -2549,6 +3789,18 @@ export class DefaultIthacaHarness implements IthacaHarness {
           signal: controller.signal,
           onStreamEvent: (streamEv) => {
             if (controller.signal.aborted) return;
+            if (streamEv.type === "reset") {
+              this.streamTextBuffers.delete(branchId);
+            } else if (streamEv.type === "text_delta" && streamEv.delta) {
+              const prev = this.streamTextBuffers.get(branchId) ?? "";
+              const combined = prev + streamEv.delta;
+              this.streamTextBuffers.set(
+                branchId,
+                combined.length > STREAM_TEXT_RING_MAX_CHARS
+                  ? combined.slice(combined.length - STREAM_TEXT_RING_MAX_CHARS)
+                  : combined,
+              );
+            }
             this.emit({
               type: "assistant_stream",
               branchId,
@@ -2585,6 +3837,7 @@ export class DefaultIthacaHarness implements IthacaHarness {
           message = await dispatch();
         }
         controller.signal.throwIfAborted();
+        this.streamTextBuffers.delete(branchId);
 
         // Re-check fencing after async model call (branch might have been cancelled while waiting!).
         const afterModel = this.requireBranch(branchId);
@@ -2689,7 +3942,8 @@ export class DefaultIthacaHarness implements IthacaHarness {
         }
 
         toolRounds++;
-        const isolatedForks = isIsolatedWorktree(this.workWorkspaceMode)
+        const lastGroupInvocationId = opened.invocations.at(-1)?.id;
+        const isolatedForks = this.forkSurface === "v1" && isIsolatedWorktree(this.workWorkspaceMode)
           ? opened.invocations.filter(inv => inv.toolName === "fork" && inv.arguments.mode !== "background")
           : [];
         if (isolatedForks.length >= 2) {
@@ -2705,14 +3959,16 @@ export class DefaultIthacaHarness implements IthacaHarness {
               return [`--- ${item.patchDraft.operation} ${item.patchDraft.relativePath} ---`, bytes?.toString("utf8") ?? "(deleted or binary content)"];
             });
             if (!parts.length) return undefined;
+            const patchPaths = proposal.items.flatMap(it => it.kind === "patch" && it.patchDraft ? [it.patchDraft.relativePath] : []);
             return this.store.createArtifact({
               identityId: branch.identityId, branchId: branch.id, eventId: branch.headEventId, kind: "patch_diff",
+              path: patchPaths.length ? patchPaths.join("\n") : null,
               content: parts.join("\n"), secrecy: branchSecrecy(branch), evidenceKind: "tool_observation",
             }).id;
           }, controller.signal);
           await Promise.all(isolatedForks.map(async inv => {
             try {
-              await this.executeInvocation(branchId, inv, fencing, controller.signal, group);
+              await this.executeInvocation(branchId, inv, fencing, controller.signal, group, inv.id === lastGroupInvocationId);
             } finally {
               await group.register(inv.id, { branchId: inv.id, proposal: null, patchPaths: [] });
             }
@@ -2736,15 +3992,55 @@ export class DefaultIthacaHarness implements IthacaHarness {
             if (inv.toolName === "write" || inv.toolName === "edit" || inv.toolName === "bash" || inv.toolName === "bash_session") {
               touchedHeavyWork = true;
             }
-            await this.executeInvocation(branchId, inv, fencing, controller.signal);
+            await this.executeInvocation(branchId, inv, fencing, controller.signal, undefined, inv.id === lastGroupInvocationId);
           }
         } else {
-          for (const inv of opened.invocations) {
+          for (let i = 0; i < opened.invocations.length; i++) {
             controller.signal.throwIfAborted();
+            const inv = opened.invocations[i]!;
+            if (this.forkSurface === "v2" && inv.toolName === "branch" && inv.arguments.action === "wait") {
+              const waitBatch: ToolInvocationRecord[] = [inv];
+              while (i + 1 < opened.invocations.length) {
+                const next = opened.invocations[i + 1]!;
+                if (next.toolName === "branch" && next.arguments.action === "wait") {
+                  waitBatch.push(next);
+                  i++;
+                } else {
+                  break;
+                }
+              }
+              const awaitedIds = waitBatch
+                .map(w => (typeof w.arguments.branchId === "string" && w.arguments.branchId.trim() ? w.arguments.branchId : null))
+                .filter((id): id is string => id !== null);
+              const waitGroup = new TurnBranchWaitGroup(awaitedIds, this.branchWaitYieldMs);
+              await Promise.all(
+                waitBatch.map(wInv =>
+                  this.executeInvocation(
+                    branchId,
+                    wInv,
+                    fencing,
+                    controller.signal,
+                    undefined,
+                    wInv.id === lastGroupInvocationId,
+                    waitGroup,
+                  ),
+                ),
+              );
+              continue;
+            }
             if (inv.toolName === "write" || inv.toolName === "edit" || inv.toolName === "bash" || inv.toolName === "bash_session") {
               touchedHeavyWork = true;
             }
-            await this.executeInvocation(branchId, inv, fencing, controller.signal);
+            await this.executeInvocation(branchId, inv, fencing, controller.signal, undefined, inv.id === lastGroupInvocationId);
+          }
+        }
+
+        const v2Progress = this.v2ChildProgress.get(branchId);
+        if (v2Progress) {
+          v2Progress.turnsCompleted++;
+          v2Progress.version++;
+          if (v2Progress.consecutiveToolErrors >= 2) {
+            this.notifyV2ParentWaiters(afterModel.parentBranchId);
           }
         }
 
@@ -2820,6 +4116,7 @@ export class DefaultIthacaHarness implements IthacaHarness {
         this.flushPendingCompaction(branchId);
         if (
           this.autoCompactBackground && this.autoCompactOnIdle &&
+          !this.compactionCooldowns.has(branchId) &&
           finalBranch.role === "main" && currentSurface.foregroundBranchId === branchId &&
           this.store.listOpenToolInvocations(branchId).length === 0
         ) {
@@ -2828,6 +4125,18 @@ export class DefaultIthacaHarness implements IthacaHarness {
       }
       return lastAssistantEvent;
     } catch (error) {
+      const budgetFailure = error instanceof BudgetExceededError ||
+        deadlineExceeded ||
+        controller.signal.reason instanceof BudgetExceededError;
+      if (budgetFailure && this.forkSurface === "v2") {
+        const activeKids = this.store
+          .listBranches(this.identityId, { role: "work" })
+          .filter(c => c.parentBranchId === branchId && this.isV2ModelChild(c) &&
+            (c.lifecycleStatus === "active" || this.activeBackgroundTasks.has(c.id)));
+        if (activeKids.length > 0) {
+          await Promise.allSettled(activeKids.map(kid => this.finalizeV2ChildBranch(kid.id, "revoked")));
+        }
+      }
       if (error instanceof BudgetExceededError) throw error;
       if (deadlineExceeded || controller.signal.reason instanceof BudgetExceededError) {
         throw controller.signal.reason instanceof BudgetExceededError
@@ -2854,15 +4163,18 @@ export class DefaultIthacaHarness implements IthacaHarness {
       const current = this.store.getBranch(branchId);
       const trace = this.forkTraces.get(branchId);
       if (trace && trace.parentWait.completedAt === null) trace.parentWait.completedAt = Date.now();
-      if (!leaveSuspended && current?.activeRunId === lease.runId && current.executionGeneration === lease.executionGeneration) {
+      const ownsFence = Boolean(current && current.activeRunId === lease.runId && current.executionGeneration === lease.executionGeneration);
+      if (!leaveSuspended && current && (ownsFence || current.lifecycleStatus === "cancelled")) {
         try {
           await this.reapBranchSessions(branchId, {
             releaseScratch: current.role === "work" || this.isUnattendedTask(current),
           });
-          this.closeInterruptedTools(current, lease.runId);
+          if (ownsFence) this.closeInterruptedTools(current, lease.runId);
         } finally {
-          this.store.updateBranchRunStatus(branchId, "idle", fencing);
-          this.emit({ type: "branch_status", branchId, role: current.role, runStatus: "idle", goal: current.goal });
+          if (ownsFence) {
+            this.store.updateBranchRunStatus(branchId, "idle", fencing);
+            this.emit({ type: "branch_status", branchId, role: current.role, runStatus: "idle", goal: current.goal });
+          }
         }
       }
     }
@@ -2924,14 +4236,17 @@ export class DefaultIthacaHarness implements IthacaHarness {
       throw new PolicyDeniedError("Artifact unavailable");
     }
     if (artifact.path) {
-      const external = isAbsolute(artifact.path);
-      if (external) {
-        if (!this.allowsExternalFile(branch, artifact.path, false)) {
+      const readCaps = this.worktreeOptions(branch).capabilities;
+      for (const entryPath of artifact.path.split("\n").filter(Boolean)) {
+        const external = isAbsolute(entryPath);
+        if (external) {
+          if (!this.allowsExternalFile(branch, entryPath, false)) {
+            throw new PolicyDeniedError("Artifact unavailable");
+          }
+        } else if (!readCaps.some(cap =>
+          cap.kind === "fs.read" && allowsPath(entryPath, cap.roots, cap.deny ?? []))) {
           throw new PolicyDeniedError("Artifact unavailable");
         }
-      } else if (!this.worktreeOptions(branch).capabilities.some(cap =>
-        cap.kind === "fs.read" && allowsPath(artifact.path!, cap.roots, cap.deny ?? []))) {
-        throw new PolicyDeniedError("Artifact unavailable");
       }
     }
     const bytes = this.store.readArtifactBytes(id);
@@ -2945,6 +4260,8 @@ export class DefaultIthacaHarness implements IthacaHarness {
     fencing: { runId: string; executionGeneration: number },
     signal: AbortSignal,
     forkGroup?: IsolatedForkGroup,
+    emitGroupHud = true,
+    branchWaitGroup?: TurnBranchWaitGroup,
   ): Promise<void> {
     const branch = this.requireBranch(branchId);
     if (
@@ -2990,9 +4307,25 @@ export class DefaultIthacaHarness implements IthacaHarness {
       const filePath = skill?.path ?? (useExternal ? externalFile : undefined);
       const effectiveArgs = filePath ? { ...rawArgs, path: filePath } : normalized.effectiveArgs;
       const shellSessionId = typeof effectiveArgs.sessionId === "string" ? effectiveArgs.sessionId : undefined;
+      const targetBranchId = inv.toolName === "branch" && typeof effectiveArgs.branchId === "string"
+        ? effectiveArgs.branchId
+        : undefined;
+      const targetBranchRecord = targetBranchId ? this.store.getBranch(targetBranchId) : null;
+      const targetBranchSnapshot: BranchControlAuthSnapshot | undefined = targetBranchRecord
+        ? {
+            branchId: targetBranchRecord.id,
+            identityId: targetBranchRecord.identityId,
+            surfaceId: targetBranchRecord.surfaceId,
+            parentBranchId: targetBranchRecord.parentBranchId,
+            secrecy: branchSecrecy(targetBranchRecord),
+            lifecycleStatus: targetBranchRecord.lifecycleStatus,
+            runStatus: targetBranchRecord.runStatus,
+          }
+        : undefined;
       const policyDecision = this.policy.authorizeToolCall({
         ...(shellSessionId && (inv.toolName === "bash" || inv.toolName === "bash_session")
           ? { shellSession: this.processManager.getAuthSnapshot(shellSessionId) } : {}),
+        ...(targetBranchSnapshot ? { targetBranch: targetBranchSnapshot } : {}),
         branch,
         identity,
         surface,
@@ -3030,17 +4363,55 @@ export class DefaultIthacaHarness implements IthacaHarness {
           signal,
           processManager: this.processManager,
           shellSurface: this.shellSurface,
+          forkSurface: this.forkSurface,
           defaultYieldMs: this.defaultYieldMs,
           enableScratch: this.enableScratch,
           deadlineAt: this.effectiveDeadlineAt(branch),
           shellWorkspaceRoot: (targetBranch, workspace) => this.shellWorkspaceRoot(targetBranch, workspace),
           wrapCommand: (targetBranch, command, workspaceRoot) => this.shellWrap(targetBranch, command, workspaceRoot),
           readArtifact: id => this.readArtifact(branch, id),
+          onBranchRequest: async (branchArgs) =>
+            this.handleBranchControlRequest(currentBranch, inv.id, branchArgs, signal, branchWaitGroup),
           onForkRequest: async ({ goal, scopePaths, deliverPaths, context, mode = "foreground" }) => {
             const requestedAt = Date.now();
             const parentUsage = this.modelUsageHistory.get(branch.id) ?? [];
             const preAnchorId = this.preCallAnchors.get(branchId);
             if (!preAnchorId) throw new RequestConflictError("Missing pre-call anchor for fork()");
+            if (this.forkSurface === "v2" && this.workWorkspaceMode !== "direct") {
+              const child = this.fork(preAnchorId, {
+                role: "work",
+                goal,
+                workspaceMode: this.workWorkspaceMode,
+                worldSource: "parent_live",
+                contextMode: "inherit",
+                initialRunStatus: "queued",
+                stagedMode: true,
+              });
+              this.v2ManagedChildren.add(child.id);
+              const trace = this.forkTraces.get(child.id);
+              if (trace) {
+                trace.parentWait.origin = "model_voluntary";
+                trace.parentWait.requestedMode = "background";
+                trace.parentWait.effectiveMode = "background";
+                trace.parentWait.requestedAt = requestedAt;
+                trace.parentWait.queuedAt = child.createdAt;
+                trace.parentWait.preForkParentCalls = parentUsage.length;
+                trace.parentWait.preForkParentReasoningTokens = parentUsage.reduce((total, item) => total + item.reasoningTokens, 0);
+              }
+              const childContextEvent = child.headEventId
+                ? this.store.getAncestry(child.headEventId).findLast(event => event.kind === "fork_context")
+                : undefined;
+              const childContext = childContextEvent?.payload as ForkContextPayload | undefined;
+              if (isIsolatedWorktree(child.workspaceMode) && !childContext?.bwrapRemapped) {
+                this.workspaceEscapeBaselines.set(child.id, {
+                  before: captureWorkspaceFingerprint(this.requireWorkspaceRoot(), workspaceDeny(this.requireIdentity(), child.capabilities)),
+                  deny: workspaceDeny(this.requireIdentity(), child.capabilities),
+                });
+              }
+              void this.launchV2ChildWork(child.id);
+              if (trace) trace.parentWait.parentBlockedMs = Date.now() - requestedAt;
+              return { branchId: child.id, status: "running", workspaceMode: child.workspaceMode };
+            }
             const normalizedScopes = normalizeScopePathsForWorkspace(scopePaths, this.workspaceRootFor(branch), this.logicalWorkspaceRoots());
             const requestedCapabilities: Capability[] | undefined = normalizedScopes?.length
               ? [
@@ -3212,6 +4583,30 @@ export class DefaultIthacaHarness implements IthacaHarness {
         });
         if (exitNotices.length) resultText += "\n" + exitNotices.join("\n");
         artifactRefs = [...artifactRefs, ...exitNoticeArtifacts];
+        const childProgress = this.v2ChildProgress.get(branchId);
+        if (childProgress) {
+          if ((inv.toolName === "write" || inv.toolName === "edit") && !isError && typeof effectiveArgs.path === "string" && !isAbsolute(effectiveArgs.path)) {
+            childProgress.modifiedFiles.add(effectiveArgs.path);
+          }
+          if (inv.toolName === "bash" || inv.toolName === "bash_session") {
+            const exitMatch = /\[exit code: (\d+)\]/.exec(resultText);
+            const code = exitMatch ? exitMatch[1]! : (isError ? "err" : "0");
+            childProgress.lastToolSummary = `bash exit ${code}`;
+          } else {
+            childProgress.lastToolSummary = `${inv.toolName} ${isError ? "error" : "ok"}`;
+          }
+          childProgress.consecutiveToolErrors = isError ? childProgress.consecutiveToolErrors + 1 : 0;
+        }
+        if (emitGroupHud && inv.toolName !== "branch") {
+          const branchNotices = this.consumeV2BranchNotices(currentBranch);
+          if (branchNotices.lines.length > 0) {
+            resultText += "\n" + branchNotices.lines.join("\n");
+            artifactRefs = [...artifactRefs, ...branchNotices.artifactRefs];
+            if (branchNotices.taintAdded.length > 0) {
+              execResult.taintAdded = this.policy.unionScopes(execResult.taintAdded ?? [], branchNotices.taintAdded);
+            }
+          }
+        }
         if (execResult.updatedOverlay) {
           if (this.usesSessionOverlay(branch)) this.sessionOverlays.set(branchId, execResult.updatedOverlay);
           else this.store.updateBranchOverlay(branchId, execResult.updatedOverlay);

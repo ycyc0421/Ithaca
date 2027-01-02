@@ -108,6 +108,7 @@ export interface MaterializeBackendOptions {
   overlay: WorkspaceOverlayMap;
   requestedMode?: IsolatedBackendKind;
   deliverPaths?: string[];
+  netChangesOnly?: boolean;
   materializeNodeModules?: boolean;
   gitBinary?: string;
 }
@@ -119,6 +120,7 @@ export interface HarvestBackendOptions {
   capabilities: Capability[];
   deny: string[];
   deliverPaths?: string[];
+  netChangesOnly?: boolean;
 }
 
 export interface BwrapWrap {
@@ -128,6 +130,7 @@ export interface BwrapWrap {
 
 const gitProbeCache = new Map<string, boolean>();
 const bwrapProbeCache = new Map<string, boolean>();
+const bwrapPidProbeCache = new Map<string, boolean>();
 
 function permissionDenied(error: unknown): boolean {
   const code = (error as NodeJS.ErrnoException).code;
@@ -487,6 +490,8 @@ export function materializeIsolatedWorktree(options: MaterializeBackendOptions):
   };
 
   const hashes: Record<string, string> = Object.create(null);
+  const largeFileHashes: Record<string, string | null> = Object.create(null);
+  const forkBaseline: Record<string, { sha256: string | null; executable: boolean }> = Object.create(null);
   const stats: Record<string, FileStatEntry> = Object.create(null);
   const binary = new Set<string>();
   const executable = new Set<string>();
@@ -496,6 +501,9 @@ export function materializeIsolatedWorktree(options: MaterializeBackendOptions):
   if (parentManifest) {
     for (const [rel, hash] of Object.entries(parentManifest.hashes)) {
       if (!isGitSegment(rel) && readable(rel)) hashes[rel] = hash;
+    }
+    for (const [rel, hash] of Object.entries(parentManifest.largeFileHashes ?? {})) {
+      if (!isGitSegment(rel) && readable(rel)) largeFileHashes[rel] = hash;
     }
     for (const rel of parentManifest.executable ?? []) {
       if (!isGitSegment(rel) && readable(rel)) executable.add(rel);
@@ -547,6 +555,7 @@ export function materializeIsolatedWorktree(options: MaterializeBackendOptions):
       } else if (!parentManifest && isLarge) {
         if (mode & 0o111) executable.add(rel);
         largeFiles.add(rel);
+        largeFileHashes[rel] = streamSha256Hex(path);
         if (peekIsBinary(path)) binary.add(rel);
       }
       continue;
@@ -557,13 +566,18 @@ export function materializeIsolatedWorktree(options: MaterializeBackendOptions):
     if (!copyFileCow(path, dest, mode)) continue;
 
     if (isLarge) {
+      const destHash = streamSha256Hex(dest);
+      forkBaseline[rel] = { sha256: destHash, executable: (mode & 0o111) !== 0 };
       if (!parentManifest) {
         if (mode & 0o111) executable.add(rel);
         largeFiles.add(rel);
+        largeFileHashes[rel] = destHash;
         if (peekIsBinary(path)) binary.add(rel);
         stats[rel] = toStatEntry(statSync(dest));
       } else {
         largeFiles.add(rel);
+        if (!Object.hasOwn(largeFileHashes, rel)) largeFileHashes[rel] = destHash;
+        if (options.netChangesOnly) stats[rel] = toStatEntry(statSync(dest));
       }
       continue;
     }
@@ -571,17 +585,19 @@ export function materializeIsolatedWorktree(options: MaterializeBackendOptions):
     const bytes = readCopyFile(dest);
     if (!bytes) continue;
     const hash = sha256Hex(bytes);
+    forkBaseline[rel] = { sha256: hash, executable: (mode & 0o111) !== 0 };
     if (!parentManifest) {
       if (mode & 0o111) executable.add(rel);
       hashes[rel] = hash;
       if (!textFile(bytes)) binary.add(rel);
       stats[rel] = toStatEntry(statSync(dest));
     } else if (
-      Object.hasOwn(hashes, rel) &&
-      hashes[rel] === hash &&
-      (!parentManifest.executable || ((mode & 0o111) !== 0) === executable.has(rel))
+      options.netChangesOnly ||
+      (Object.hasOwn(hashes, rel) &&
+        hashes[rel] === hash &&
+        (!parentManifest.executable || ((mode & 0o111) !== 0) === executable.has(rel)))
     ) {
-      // Only fast-skip inherited files whose content and mode still match the original baseline.
+      // Only fast-skip inherited files whose content and mode match the effective baseline.
       stats[rel] = toStatEntry(statSync(dest));
     }
   }
@@ -594,6 +610,7 @@ export function materializeIsolatedWorktree(options: MaterializeBackendOptions):
     if (relative(dir, dest) !== rel || !inside(dir, dest)) throw new Error("Unsafe inherited overlay path");
     delete stats[rel];
     largeFiles.delete(rel);
+    delete largeFileHashes[rel];
     if (entry.baseSha256 === null) {
       delete hashes[rel];
       executable.delete(rel);
@@ -603,7 +620,10 @@ export function materializeIsolatedWorktree(options: MaterializeBackendOptions):
       if (entry.baseExecutable === true) executable.add(rel);
       else if (entry.baseExecutable === false) executable.delete(rel);
     }
-    if (entry.deleted) continue;
+    if (entry.deleted) {
+      delete forkBaseline[rel];
+      continue;
+    }
     const content = store.readArtifactBytes(entry.stagedArtifactId!);
     if (content === null || sha256Hex(content) !== entry.stagedSha256) throw new Error("Invalid inherited artifact");
     mkdirSync(dirname(dest), { recursive: true });
@@ -613,6 +633,8 @@ export function materializeIsolatedWorktree(options: MaterializeBackendOptions):
     if (entry.executable === true && !(perms & 0o111)) perms |= ((perms & 0o444) >> 2) || 0o100;
     else if (entry.executable === false) perms &= ~0o111;
     chmodSync(dest, perms);
+    forkBaseline[rel] = { sha256: entry.stagedSha256, executable: (perms & 0o111) !== 0 };
+    if (options.netChangesOnly) stats[rel] = toStatEntry(statSync(dest));
   }
 
   // Install links last so no copy or overlay write can traverse them.
@@ -666,6 +688,9 @@ export function materializeIsolatedWorktree(options: MaterializeBackendOptions):
   return {
     workspaceKey: resolve(options.workspaceRoot),
     hashes,
+    ...(Object.keys(largeFileHashes).length > 0 ? { largeFileHashes } : {}),
+    forkBaseline,
+    ...(options.netChangesOnly ? { netChangesOnly: true } : {}),
     inheritedArtifacts,
     binary: [...binary],
     executable: parentManifest && !parentManifest.executable ? undefined : [...executable],
@@ -708,14 +733,35 @@ export function harvestIsolatedWorktree(
     return [];
   }
 
+  const useNetBaseline = Boolean((options.netChangesOnly ?? manifest.netChangesOnly) && manifest.forkBaseline);
   const writeDeny = [...new Set([...WORKSPACE_WRITE_DENY, ...options.deny].map(normalizeDenyPattern))];
   const writeRoots = capabilities.flatMap(cap => cap.kind === "fs.write" ? cap.roots : []);
   const binary = new Set(manifest.binary);
-  const executable = new Set(manifest.executable);
+  const executable = useNetBaseline
+    ? new Set(Object.entries(manifest.forkBaseline!).filter(([, v]) => v.executable).map(([k]) => k))
+    : new Set(manifest.executable);
+  const hasExecutableBaseline = useNetBaseline || Boolean(manifest.executable);
   const largeFiles = new Set(manifest.largeFiles ?? []);
   const stats = manifest.stats;
-  const remainingHashes = new Map(Object.entries(manifest.hashes));
-  const remainingLarge = new Set(largeFiles);
+  const remainingHashes = useNetBaseline
+    ? new Map(
+        Object.entries(manifest.forkBaseline!)
+          .filter(([rel, v]) => !largeFiles.has(rel) && v.sha256 !== null)
+          .map(([rel, v]) => [rel, v.sha256!]),
+      )
+    : new Map(Object.entries(manifest.hashes));
+  const remainingLarge = useNetBaseline
+    ? new Set([...largeFiles].filter(rel => Object.hasOwn(manifest.forkBaseline!, rel)))
+    : new Set(largeFiles);
+  const resolveLargeBase = (rel: string): string | null => {
+    if (useNetBaseline && Object.hasOwn(manifest.forkBaseline!, rel)) {
+      return manifest.forkBaseline![rel]!.sha256;
+    }
+    if (manifest.largeFileHashes && Object.hasOwn(manifest.largeFileHashes, rel)) {
+      return manifest.largeFileHashes[rel]!;
+    }
+    return baselineLargeFileHash(workspaceRoot, rel);
+  };
   const target = createWorkspaceView({ mode: "direct", rootDir: workspaceRoot });
   const patches: ProposalPatchDraft[] = [];
 
@@ -738,7 +784,7 @@ export function harvestIsolatedWorktree(
     const operation = bytes === null ? "delete" : baseSha256 === null ? "create" : "modify";
     const isBinary = bytes ? !textFile(bytes) : binary.has(rel);
     const content = isBinary ? bytes : bytes?.toString("utf8") ?? null;
-    const baseExecutable = baseSha256 && manifest.executable ? executable.has(rel) : undefined;
+    const baseExecutable = baseSha256 && hasExecutableBaseline ? executable.has(rel) : undefined;
     let base: string | null = null;
     try {
       if (baseSha256 && !isBinary && !binary.has(rel)) {
@@ -818,11 +864,11 @@ export function harvestIsolatedWorktree(
     if (isLarge || st.size > LARGE_FILE_THRESHOLD_BYTES) {
       const currentHash = streamSha256Hex(path);
       if (!currentHash) continue;
-      const effectiveBase = base ?? (isLarge ? baselineLargeFileHash(workspaceRoot, rel) : null);
+      const effectiveBase = base ?? (isLarge ? resolveLargeBase(rel) : null);
       if (
         effectiveBase !== null &&
         currentHash === effectiveBase &&
-        (!manifest.executable || isExecutable === executable.has(rel))
+        (!hasExecutableBaseline || isExecutable === executable.has(rel))
       ) {
         continue;
       }
@@ -835,7 +881,7 @@ export function harvestIsolatedWorktree(
     const bytes = readCopyFile(path);
     if (!bytes) continue;
     const hash = sha256Hex(bytes);
-    if (hash !== base || (manifest.executable && isExecutable !== executable.has(rel))) {
+    if (hash !== base || (hasExecutableBaseline && isExecutable !== executable.has(rel))) {
       record(rel, base, bytes, hash, isExecutable);
     }
   }
@@ -860,7 +906,7 @@ export function harvestIsolatedWorktree(
     } catch {
       continue;
     }
-    const baseHash = baselineLargeFileHash(workspaceRoot, rel);
+    const baseHash = resolveLargeBase(rel);
     if (!baseHash) continue;
     record(rel, baseHash, null, null);
   }
@@ -948,20 +994,99 @@ export function probeBwrapSupport(
   }
 }
 
+export function probeBwrapPidSupport(
+  worktreeBaseDir?: string,
+  options?: { bwrapBinary?: string },
+): boolean {
+  const bwrapBinary = options?.bwrapBinary ?? "bwrap";
+  const baseDir = worktreeBaseDir?.trim() || tmpdir();
+  const cacheKey = `${bwrapBinary}\0${resolve(baseDir)}`;
+  const cached = bwrapPidProbeCache.get(cacheKey);
+  if (cached !== undefined) return cached;
+  if (!probeBwrapSupport(worktreeBaseDir, options)) {
+    bwrapPidProbeCache.set(cacheKey, false);
+    return false;
+  }
+  let dirA: string | null = null;
+  let dirB: string | null = null;
+  try {
+    const baseReal = realpathSync(baseDir);
+    dirA = mkdtempSync(join(baseReal, "ithaca-bwrap-pida-"));
+    dirB = mkdtempSync(join(baseReal, "ithaca-bwrap-pidb-"));
+    const result = spawnSync(
+      bwrapBinary,
+      ["--dev-bind", "/", "/", "--unshare-pid", "--die-with-parent", "--bind", dirA, dirB, "--", "true"],
+      { stdio: "ignore", timeout: 5_000 },
+    );
+    const ok = result.status === 0 && !result.error;
+    bwrapPidProbeCache.set(cacheKey, ok);
+    return ok;
+  } catch {
+    bwrapPidProbeCache.set(cacheKey, false);
+    return false;
+  } finally {
+    if (dirA) rmSync(dirA, { recursive: true, force: true });
+    if (dirB) rmSync(dirB, { recursive: true, force: true });
+  }
+}
+
 export function buildBwrapWrap(
   worktreeDir: string,
   workspaceRoot: string,
   bwrapBinary = "bwrap",
+  options?: { isolatePid?: boolean },
 ): BwrapWrap {
   const wtReal = realpathSync(worktreeDir);
   const wsReal = realpathSync(workspaceRoot);
+  const pidArgs = options?.isolatePid && probeBwrapPidSupport(dirname(wtReal), { bwrapBinary })
+    ? ["--unshare-pid", "--die-with-parent"]
+    : [];
   return {
     file: bwrapBinary,
     argsPrefix: [
       "--dev-bind", "/", "/",
+      ...pidArgs,
       "--bind", wtReal, wsReal,
       "--chdir", wsReal,
       "--",
     ],
   };
+}
+
+/**
+ * Best-effort Linux /proc sweep killing detached fast-path background writers
+ * (e.g. `nohup ... &`) whose cwd remains inside an isolated `ithaca-wt-*` directory
+ * so a revoked/completed branch worktree is quiescent before harvesting.
+ */
+export function reapIsolatedWorktreeProcesses(worktreeDir: string): number {
+  if (process.platform !== "linux" || !worktreeDir.includes("ithaca-wt-")) return 0;
+  let targetReal: string;
+  try {
+    targetReal = realpathSync(worktreeDir);
+  } catch {
+    return 0;
+  }
+  let entries: string[];
+  try {
+    entries = readdirSync("/proc");
+  } catch {
+    return 0;
+  }
+  let killed = 0;
+  const selfPid = process.pid;
+  for (const name of entries) {
+    if (!/^[1-9][0-9]*$/.test(name)) continue;
+    const pid = Number(name);
+    if (pid === selfPid) continue;
+    try {
+      const cwdReal = realpathSync(`/proc/${name}/cwd`);
+      if (cwdReal === targetReal || inside(targetReal, cwdReal)) {
+        process.kill(pid, "SIGKILL");
+        killed++;
+      }
+    } catch {
+      // Process exited or belongs to another UID.
+    }
+  }
+  return killed;
 }
