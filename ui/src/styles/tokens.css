@@ -1,6 +1,6 @@
 /* ==========================================================================
    Ithaca · tokens
-   Paper & ink. One warm accent. Atmosphere shifts cooler when others are
+   Neutral paper & ink. Atmosphere shifts cooler when others are
    present (group / shared_screen) — T10 made physical.
    ========================================================================== */
 
@@ -18,82 +18,81 @@
   --radius: 6px;
   --ease: cubic-bezier(0.2, 0.7, 0.2, 1);
 
-  /* daylight paper */
-  --paper: #f7f3ec;
-  --paper-raised: #efeae0;
-  --paper-sunk: #ebe5d9;
-  --ink: #2b2723;
-  --ink-soft: #4a443d;
-  --ink-muted: #8a8178;
-  --ink-faint: #b5ab9f;
-  --rule: rgba(43, 39, 35, 0.12);
-  --rule-strong: rgba(43, 39, 35, 0.22);
-  --accent: #c85a32;
-  --accent-soft: rgba(200, 90, 50, 0.12);
-  --ochre: #a8782a;
-  --sage: #5f7a52;
-  --rust: #a8432a;
-  --shadow: 0 1px 0 rgba(43, 39, 35, 0.04), 0 12px 40px -12px rgba(43, 39, 35, 0.22);
-  --selection: rgba(200, 90, 50, 0.18);
-  --diff-add: rgba(95, 122, 82, 0.14);
-  --diff-del: rgba(168, 67, 42, 0.12);
-  /* your notes: warm vellum cards; the composer: a slightly lighter writing pad */
-  --paper-user: #ece4d6;
-  --user-border: #ddd3c1;
-  --paper-card: #faf7f1;
+  /* Neutral white, slate ink, a restrained blue accent. */
+  --paper: #f9f9fa;
+  --paper-raised: #eff0f2;
+  --paper-sunk: #e9ebef;
+  --ink: #25272d;
+  --ink-soft: #444853;
+  --ink-muted: #646a76;
+  --ink-faint: #838a97;
+  --rule: rgba(37, 39, 45, 0.12);
+  --rule-strong: rgba(37, 39, 45, 0.22);
+  --accent: #485f9c;
+  --accent-soft: rgba(72, 95, 156, 0.11);
+  --violet: #70558a;
+  --sage: #32705f;
+  --rust: #a13d53;
+  --shadow: 0 1px 0 rgba(26, 32, 45, 0.04), 0 12px 40px -12px rgba(26, 32, 45, 0.2);
+  --selection: rgba(72, 95, 156, 0.18);
+  --diff-add: rgba(50, 112, 95, 0.12);
+  --diff-del: rgba(161, 61, 83, 0.11);
+  --paper-user: #eceef3;
+  --user-border: #dadee7;
+  --paper-card: #ffffff;
 
   color-scheme: light;
 }
 
-/* warm night reading */
+/* Graphite */
 :root[data-theme="night"] {
-  --paper: #1c1a17;
-  --paper-raised: #24211d;
-  --paper-sunk: #171512;
-  --ink: #e6dfd3;
-  --ink-soft: #cfc6b8;
-  --ink-muted: #9a9186;
-  --ink-faint: #6b645b;
-  --rule: rgba(230, 223, 211, 0.1);
-  --rule-strong: rgba(230, 223, 211, 0.2);
-  --accent: #dc7a52;
-  --accent-soft: rgba(220, 122, 82, 0.14);
-  --ochre: #c9a052;
-  --sage: #93ad84;
-  --rust: #d9785c;
+  --paper: #18191c;
+  --paper-raised: #222429;
+  --paper-sunk: #131417;
+  --ink: #e7e9ee;
+  --ink-soft: #c6cad3;
+  --ink-muted: #a2a9b6;
+  --ink-faint: #838b9a;
+  --rule: rgba(231, 233, 238, 0.1);
+  --rule-strong: rgba(231, 233, 238, 0.2);
+  --accent: #9cb6f5;
+  --accent-soft: rgba(156, 182, 245, 0.14);
+  --violet: #c2a7dd;
+  --sage: #87c6b3;
+  --rust: #ed93a6;
   --shadow: 0 1px 0 rgba(0, 0, 0, 0.2), 0 18px 48px -16px rgba(0, 0, 0, 0.6);
-  --selection: rgba(220, 122, 82, 0.25);
-  --diff-add: rgba(147, 173, 132, 0.14);
-  --diff-del: rgba(217, 120, 92, 0.13);
-  --paper-user: #28241e;
-  --user-border: #3a342b;
-  --paper-card: #221f1b;
+  --selection: rgba(156, 182, 245, 0.25);
+  --diff-add: rgba(135, 198, 179, 0.14);
+  --diff-del: rgba(237, 147, 166, 0.13);
+  --paper-user: #262931;
+  --user-border: #363b47;
+  --paper-card: #202227;
   color-scheme: dark;
 }
 
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="day"]) {
-    --paper: #1c1a17;
-    --paper-raised: #24211d;
-    --paper-sunk: #171512;
-    --ink: #e6dfd3;
-    --ink-soft: #cfc6b8;
-    --ink-muted: #9a9186;
-    --ink-faint: #6b645b;
-    --rule: rgba(230, 223, 211, 0.1);
-    --rule-strong: rgba(230, 223, 211, 0.2);
-    --accent: #dc7a52;
-    --accent-soft: rgba(220, 122, 82, 0.14);
-    --ochre: #c9a052;
-    --sage: #93ad84;
-    --rust: #d9785c;
+    --paper: #18191c;
+    --paper-raised: #222429;
+    --paper-sunk: #131417;
+    --ink: #e7e9ee;
+    --ink-soft: #c6cad3;
+    --ink-muted: #a2a9b6;
+    --ink-faint: #838b9a;
+    --rule: rgba(231, 233, 238, 0.1);
+    --rule-strong: rgba(231, 233, 238, 0.2);
+    --accent: #9cb6f5;
+    --accent-soft: rgba(156, 182, 245, 0.14);
+    --violet: #c2a7dd;
+    --sage: #87c6b3;
+    --rust: #ed93a6;
     --shadow: 0 1px 0 rgba(0, 0, 0, 0.2), 0 18px 48px -16px rgba(0, 0, 0, 0.6);
-    --selection: rgba(220, 122, 82, 0.25);
-    --diff-add: rgba(147, 173, 132, 0.14);
-    --diff-del: rgba(217, 120, 92, 0.13);
-    --paper-user: #28241e;
-    --user-border: #3a342b;
-    --paper-card: #221f1b;
+    --selection: rgba(156, 182, 245, 0.25);
+    --diff-add: rgba(135, 198, 179, 0.14);
+    --diff-del: rgba(237, 147, 166, 0.13);
+    --paper-user: #262931;
+    --user-border: #363b47;
+    --paper-card: #202227;
     color-scheme: dark;
   }
 }
@@ -151,5 +150,5 @@
 }
 
 .app[data-audience="shared_screen"] {
-  --ribbon: #8a5a2a;
+  --ribbon: #70558a;
 }

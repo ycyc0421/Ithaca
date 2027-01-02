@@ -39,11 +39,11 @@ export function chromeInsets(mode: ChromeMode): Insets {
   return { left: 0, right: 0 };
 }
 
-/** Mirrors ui/src/styles/tokens.css: warm paper when private, cooler paper when others are present. */
+/** Mirrors ui/src/styles/tokens.css: neutral paper when private, cooler paper when others are present. */
 export function chromeColors(mode: ThemeMode, audience: AudienceKind) {
   const others = audience !== "private";
-  if (mode === "night") return { background: others ? "#181C20" : "#1C1A17", symbol: others ? "#DDE3EA" : "#E6DFD3" };
-  return { background: others ? "#F2F4F7" : "#F7F3EC", symbol: others ? "#262A30" : "#2B2723" };
+  if (mode === "night") return { background: others ? "#181C20" : "#18191C", symbol: others ? "#DDE3EA" : "#E7E9EE" };
+  return { background: others ? "#F2F4F7" : "#F9F9FA", symbol: others ? "#262A30" : "#25272D" };
 }
 
 export function isThemeMode(value: unknown): value is ThemeMode {

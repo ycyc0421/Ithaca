@@ -62,7 +62,7 @@ const AssistantTurn = memo(function AssistantTurn({
   live: boolean;
   onForget: (cardId: string) => Promise<unknown>;
 }) {
-  const { text, revealing, settledLength } = useSmoothStream(row.text, { live, streaming: row.streaming });
+  const { text, revealing, ink } = useSmoothStream(row.text, { live, streaming: row.streaming });
   const tail = row.streaming && !text ? thinkingTail(row.thinkingText) : "";
   return (
     <article
@@ -92,7 +92,7 @@ const AssistantTurn = memo(function AssistantTurn({
       )}
       {text && (
         <div className="prose">
-          <Markdown text={text} revealing={revealing} settledLength={settledLength} />
+          <Markdown text={text} ink={ink} />
         </div>
       )}
       {row.interrupted && <p className="interrupted-note">— 到这里被打断了</p>}

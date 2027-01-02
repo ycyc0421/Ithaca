@@ -248,7 +248,7 @@ function createTray() {
   if (process.env.ITHACA_TRAY === "0") return;
   try {
     const mac = process.platform === "darwin";
-    const ink: [number, number, number] = mac ? [0, 0, 0] : nativeTheme.shouldUseDarkColors ? [230, 223, 211] : [43, 39, 35];
+    const ink: [number, number, number] = mac ? [0, 0, 0] : nativeTheme.shouldUseDarkColors ? [231, 233, 238] : [37, 39, 45];
     const icon = nativeImage.createFromBitmap(trayBitmap(32, ink), { width: 32, height: 32, scaleFactor: 2 });
     icon.setTemplateImage(mac);
     tray = new Tray(icon);
