@@ -241,7 +241,10 @@ export function buildTurnManifest(events: EventRecord[], groups: Record<string, 
     if (pending.size || (event.id !== protectedEventId && next && !isStandaloneBoundaryKind(next.kind) && !workRoundBoundary)) continue;
     const first = events[start]!;
     turns.push({ fromEventId: first.id, toEventId: event.id });
-    lines.push(`[T${turns.length}] ${first.kind} ${tokens} tokens ${turnPreview(first)}`);
+    const protectedTag = protectedEventId && events.slice(start, index + 1).some(ev => ev.id === protectedEventId)
+      ? " [PROTECTED - DO NOT FOLD]"
+      : "";
+    lines.push(`[T${turns.length}] ${first.kind}${protectedTag} ${tokens} tokens ${turnPreview(first)}`);
     start = index + 1;
     tokens = 0;
   }

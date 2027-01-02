@@ -819,3 +819,120 @@ it("avoids every-turn Major thrashing under sync_soft_limit, omits toolChoice on
   await h2.submitUserMessage({ surfaceId: s2.id, text: "trigger overflow" });
   assert.ok(compactBytes > 0 && compactBytes < failedBytes, `expected ${compactBytes} < ${failedBytes}`);
 });
+
+describe("P0 compaction hard-limit backoff, major ratchet, effort downgrade & manifest protection", () => {
+  it("backs off repeated sync_hard_limit failures instead of thrashing every round, and persists across runBranch calls", async () => {
+    let compactAttempts = 0;
+    const seenEfforts: Array<string | undefined> = [];
+    const seenManifestTexts: string[] = [];
+    const { harness, store, identity, privateSurface, mainBranch } = makeFixture({
+      softLimitTokens: 300,
+      keepRecentTokens: 80,
+      hardReserveTokens: 100, // hardLimit = 400
+      autoCompactBackground: true,
+      autoCompactOnIdle: false,
+      handler: async (input) => {
+        if (input.projected.suffixOnly) {
+          compactAttempts++;
+          seenEfforts.push(input.reasoningEffort);
+          const last = input.projected.context.messages.at(-1);
+          seenManifestTexts.push(JSON.stringify(last?.content ?? ""));
+          // Simulate repeated invalid fold covering protected [T1]
+          return assistantText(JSON.stringify({
+            summary: "Bad fold",
+            activeConstraints: [],
+            openQuestions: [],
+            folds: [{ fromTurn: 1, toTurn: 1, summary: "folded T1" }],
+          }));
+        }
+        return assistantText("ok " + "z".repeat(40));
+      },
+    });
+    store.updateIdentityConfig(identity.id, { ...identity.config, reasoningEffort: "max" });
+
+    // Turn 1: initial task well above hardLimit=400 once reply arrives
+    await harness.submitUserMessage({ surfaceId: privateSurface.id, text: "Initial task " + "spec ".repeat(120) });
+    // Turns 2..5: each turn starts above hardLimit; backoff must prevent every-turn thrashing
+    for (let i = 0; i < 4; i++) {
+      await harness.submitUserMessage({ surfaceId: privateSurface.id, text: `follow-up ${i}` });
+    }
+
+    // Without backoff this would attempt 4+ times (every turn). With 2^1=2, 2^2=4 turn backoff, at most 2 attempts.
+    assert.ok(compactAttempts >= 1 && compactAttempts <= 2, `expected 1..2 compact attempts, got ${compactAttempts}`);
+    // Compactor must NOT inherit main's "max" reasoningEffort when roleModels.compact is unset.
+    assert.ok(seenEfforts.every(e => e === "low"), `expected compactor effort downgraded to low, got ${JSON.stringify(seenEfforts)}`);
+    // Manifest must explicitly tag [T1] as protected.
+    assert.ok(seenManifestTexts.some(t => t.includes("[PROTECTED - DO NOT FOLD]")), "expected [PROTECTED - DO NOT FOLD] in turn manifest");
+    assert.equal(store.getBranch(mainBranch.id)!.activeCheckpointEventId, null);
+  });
+
+  it("promotes sync_hard_limit to major when frozenTokens alone breach hardLimit", async () => {
+    const { dir, harness, store, privateSurface, mainBranch, model } = makeFixture({
+      softLimitTokens: 300,
+      keepRecentTokens: 80,
+      hardReserveTokens: 200, // hardLimit = 500
+      autoCompactBackground: true,
+      autoCompactOnIdle: false,
+    });
+    writeFileSync(join(dir, "big.txt"), "data ".repeat(160));
+    const committedBases: Array<string | null | undefined> = [];
+    harness.onEvent(e => {
+      if (e.type === "checkpoint_committed") {
+        const ck = store.getEvent(e.eventId)!;
+        committedBases.push((ck.payload as CheckpointEventPayload).view?.baseCheckpointEventId);
+      }
+    });
+
+    // Build initial turn + 2 tool rounds, commit epoch 1 leaving a large frozen verbatim chunk (>500 tokens)
+    model.enqueue(
+      assistantToolCalls([{ name: "read", id: "r1", arguments: { path: "big.txt" } }]),
+      assistantToolCalls([{ name: "read", id: "r2", arguments: { path: "big.txt" } }]),
+      // Epoch 1 compact (folds T2 only; T1 + T3 stay verbatim so frozenTokens >= hardLimit=500)
+      assistantText(JSON.stringify({
+        summary: "Epoch 1",
+        activeConstraints: [],
+        openQuestions: [],
+        folds: [{ fromTurn: 2, toTurn: 2, summary: "read 1" }],
+      })),
+      assistantText("done 1"),
+    );
+    await harness.submitUserMessage({ surfaceId: privateSurface.id, text: "Task " + "spec ".repeat(450) });
+    assert.equal(committedBases.length, 1);
+    const projAfter1 = harness.project(mainBranch.id);
+    assert.ok((projAfter1.frozenTokens ?? 0) >= 500, `expected frozenTokens >= 500, got ${projAfter1.frozenTokens}`);
+
+    // Next turn triggers sync_hard_limit; because frozenTokens >= hardLimit, it must promote to major (base === null)
+    // and allow re-folding earlier turns (including T2..T3) instead of failing with No eligible safe cut.
+    model.enqueue(
+      assistantText(JSON.stringify({
+        summary: "Epoch 2 major",
+        activeConstraints: [],
+        openQuestions: [],
+        folds: [{ fromTurn: 2, toTurn: 3, summary: "consolidated earlier reads" }],
+      })),
+      assistantText("done 2"),
+    );
+    await harness.submitUserMessage({ surfaceId: privateSurface.id, text: "trigger hard limit" });
+
+    assert.equal(committedBases.length, 2, `expected 2 checkpoints, got ${committedBases.length}`);
+    assert.equal(committedBases[1], null, "expected hard-limit frozen breach to promote to major checkpoint");
+    assert.ok(store.getBranch(mainBranch.id)!.activeCheckpointEventId);
+  });
+
+  it("falls back to keepRecentEvents: 0 in deterministic overflow checkpoint when keepRecentEvents: 1 has no safe cut", async () => {
+    const { harness, store, privateSurface, mainBranch, model } = makeFixture({
+      autoCompactBackground: false,
+    });
+    // Single prior turn + overflowing new user message; compactor rejects with RequestConflictError
+    model.enqueue(
+      assistantText("A".repeat(2_000)),
+      () => { throw new Error("413 Request Entity Too Large"); },
+      () => { throw new Error("413 Request Entity Too Large"); },
+      assistantText("recovered after deterministic fallback"),
+    );
+    await harness.submitUserMessage({ surfaceId: privateSurface.id, text: "first turn " + "X".repeat(1_000) });
+    const res = await harness.submitUserMessage({ surfaceId: privateSurface.id, text: "overflow turn" });
+    assert.ok(res.assistantEvent);
+    assert.ok(store.getBranch(mainBranch.id)!.activeCheckpointEventId);
+  });
+});

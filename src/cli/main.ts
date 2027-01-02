@@ -182,6 +182,7 @@ async function runTask(
   const activity = {
     interruptions: 0,
     forks: 0, splits: 0, compactions: 0, proposalsCreated: 0, receiptsApplied: 0, openProposals: 0,
+    compactionDiscarded: {} as Record<string, number>,
     branchErrors: [] as { branchId: string; message: string }[],
   };
   let answer: string | undefined;
@@ -218,6 +219,9 @@ async function runTask(
         break;
       case "foreground_split": activity.splits++; break;
       case "compaction_started": activity.compactions++; break;
+      case "compaction_discarded":
+        activity.compactionDiscarded[event.reason] = (activity.compactionDiscarded[event.reason] ?? 0) + 1;
+        break;
       case "proposal_created": activity.proposalsCreated++; break;
       case "branch_error": activity.branchErrors.push({ branchId: event.branchId, message: event.message }); break;
       case "assistant_message":

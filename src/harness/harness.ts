@@ -21,7 +21,7 @@ import { discoverSkills } from "./skills.ts";
 import type { AssistantMessage, ImageContent, JsonObject, Message, ToolCall } from "@earendil-works/pi-ai";
 import { estimateTokens, estimateWireTokens, newId, sha256Hex } from "../contracts/ids.ts";
 import type { ForkPromptLocation, ForkPromptVariant, ForkSurface, ProposalJoinMode, WorkWorkspaceMode } from "../config/config.ts";
-import type { BranchControlAction, BranchControlAuthSnapshot, BwrapMode, UnattendedExitPolicy } from "../contracts/types.ts";
+import type { BranchControlAction, BranchControlAuthSnapshot, BwrapMode, ReasoningEffort, UnattendedExitPolicy } from "../contracts/types.ts";
 import { allowsCommand, allowsPath, hasStaleShellAccess, intersectCapability, isPathRevoked } from "../policy/capabilities.ts";
 import { ProcessManager } from "../runtime/process-manager.ts";
 import {
@@ -515,7 +515,7 @@ export class DefaultIthacaHarness implements IthacaHarness {
   private readonly streamTextBuffers = new Map<string, string>();
   private readonly compactionCooldowns = new Map<string, {
     consecutiveFailures: number;
-    skipUntilRound: number;
+    skipUntilTurn: number;
     skipUntilTokens: number;
   }>();
 
@@ -3513,7 +3513,13 @@ export class DefaultIthacaHarness implements IthacaHarness {
       }
       const added = cards.flatMap(card => card?.secrecy ?? []).filter(scope => !branch.taint.includes(scope));
       if (added.length) input.branch = this.store.updateBranchTaint(branch.id, added);
-      const reasoningEffort = input.reasoningEffort ?? this.requireIdentity().config.reasoningEffort;
+      const configuredEffort = input.reasoningEffort ?? this.requireIdentity().config.reasoningEffort;
+      const hasCustomCompactModel = role === "compact" && !!this.requireIdentity().config.roleModels?.compact;
+      const reasoningEffort: ReasoningEffort | undefined =
+        role === "compact" && !hasCustomCompactModel &&
+        (configuredEffort === "xhigh" || configuredEffort === "max")
+          ? "low"
+          : configuredEffort;
       callStartedAt = Date.now();
       message = (await this.model.complete({
         ...input, role, sessionId,
@@ -3758,24 +3764,34 @@ export class DefaultIthacaHarness implements IthacaHarness {
           const { softLimitTokens, hardLimit } = this.compactionLimits(liveBranch);
           const calibrated = this.calibratedContextTokens(liveBranch, projected);
           const cooldown = this.compactionCooldowns.get(branchId);
-          const softCooledDown = !cooldown || round >= cooldown.skipUntilRound || calibrated >= cooldown.skipUntilTokens;
-          if (calibrated >= hardLimit || (calibrated >= softLimitTokens && round > 0 && softCooledDown)) {
+          const turnCount = liveBranch.budgetUsed.turns;
+          const windowTokens = this.model.getContextWindow?.(this.resolveModelRef(liveBranch.role));
+          const nearPhysicalCliff = windowTokens !== undefined && calibrated >= Math.floor(windowTokens * 0.9);
+          const cooledDown = !cooldown || turnCount >= cooldown.skipUntilTurn || calibrated >= cooldown.skipUntilTokens;
+          const shouldAttempt =
+            (calibrated >= hardLimit && (cooledDown || nearPhysicalCliff)) ||
+            (calibrated >= softLimitTokens && round > 0 && cooledDown);
+          if (shouldAttempt) {
             const mode = calibrated >= hardLimit ? "sync_hard_limit" : "sync_soft_limit";
             try {
               const committed = await this.compact(branchId, { mode, signal: controller.signal });
               if (committed) this.compactionCooldowns.delete(branchId);
             } catch (error) {
               if (!(error instanceof RequestConflictError || error instanceof StaleEpochError)) throw error;
-              if (!/^No eligible safe cut\b/.test(error.message)) {
+              const isNoSafeCut = /^No eligible safe cut\b/.test(error.message);
+              if (mode === "sync_hard_limit" || !isNoSafeCut) {
                 const consecutiveFailures = (cooldown?.consecutiveFailures ?? 0) + 1;
                 const keepRecent = identity.config.compaction.keepRecentTokens;
                 this.compactionCooldowns.set(branchId, {
                   consecutiveFailures,
-                  skipUntilRound: round + Math.min(16, 2 ** consecutiveFailures),
-                  skipUntilTokens: calibrated + Math.max(4_000, Math.floor(keepRecent * 0.5)),
+                  skipUntilTurn: turnCount + Math.min(16, 2 ** consecutiveFailures),
+                  skipUntilTokens: calibrated + Math.max(8_000, Math.floor(keepRecent * 0.5)),
                 });
               }
               this.emit({ type: "compaction_discarded", branchId, reason: error.message });
+              if (nearPhysicalCliff && this.commitDeterministicOverflowCheckpoint(branchId)) {
+                this.compactionCooldowns.delete(branchId);
+              }
             }
             liveBranch = this.requireBranch(branchId);
             projected = this.project(branchId);
@@ -3828,7 +3844,10 @@ export class DefaultIthacaHarness implements IthacaHarness {
             });
           } catch (compactError) {
             controller.signal.throwIfAborted();
-            if (!isContextOverflow(compactError) && !(compactError instanceof RequestConflictError)) throw compactError;
+            if (!isContextOverflow(compactError) &&
+                !(compactError instanceof RequestConflictError || compactError instanceof StaleEpochError)) {
+              throw compactError;
+            }
             if (!this.commitDeterministicOverflowCheckpoint(branchId)) throw error;
           }
           liveBranch = this.requireBranch(branchId);
@@ -4819,9 +4838,12 @@ export class DefaultIthacaHarness implements IthacaHarness {
     }
     // Never extend a rejected chain. An independent view can recover using
     // the authorized prefix plus the replayed tail under today's policy.
-    // Avoid every-turn Major thrashing when an already-major view legitimately keeps >40% verbatim turns.
+    // Avoid every-turn Major thrashing when an already-major view legitimately keeps >40% verbatim turns,
+    // while still allowing sync_hard_limit to promote to major when frozenTokens alone breach hardLimit.
+    const frozenBreachesHardLimit = !!previous?.view && (projected.frozenTokens ?? 0) >= hardLimit;
     const major = !!opts.major || projected.checkpointBypassedForTaint ||
-      (oversized && (hasUnmergedMinorChain || (!autoSoft && opts.mode !== "sync_hard_limit")));
+      (oversized && (hasUnmergedMinorChain || (!autoSoft && opts.mode !== "sync_hard_limit"))) ||
+      (opts.mode === "sync_hard_limit" && frozenBreachesHardLimit);
     const selection = {
       ancestry, toolInvocationsByAssistantEvent, keepRecentTokens,
       prevCoveredThroughEventId: previous?.coveredThroughEventId,
@@ -4898,7 +4920,9 @@ export class DefaultIthacaHarness implements IthacaHarness {
   private commitDeterministicOverflowCheckpoint(branchId: string): EventRecord | null {
     const branch = this.store.getBranch(branchId);
     if (!branch || branch.lifecycleStatus !== "active" || !branch.headEventId) return null;
-    const plan = this.resolveCompactionPlan(branch, { mode: "sync_hard_limit", major: true, keepRecentEvents: 1 });
+    const plan =
+      this.resolveCompactionPlan(branch, { mode: "sync_hard_limit", major: true, keepRecentEvents: 1 }) ??
+      this.resolveCompactionPlan(branch, { mode: "sync_hard_limit", major: true, keepRecentEvents: 0 });
     if (!plan) return null;
     const { snapshot, previous, inputHeadEventId, cut } = plan;
     const { identity, surface, ancestryEvents: ancestry } = snapshot;
