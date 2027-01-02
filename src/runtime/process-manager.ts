@@ -269,6 +269,7 @@ export class ShellSessionError extends Error {
 const DEFAULT_YIELD_MS = 30_000;
 const DEFAULT_HEARTBEAT_INTERVAL_MS = 5_000;
 const DEFAULT_TERMINATE_GRACE_MS = 1_500;
+const TERMINATION_SAFETY_MS = 500;
 const DEFAULT_POST_EXIT_DRAIN_MS = 250;
 const DEFAULT_STDIN_COALESCE_MS = 50;
 const DEFAULT_MAX_LIVE_SESSIONS_PER_BRANCH = 8;
@@ -799,7 +800,6 @@ interface LiveSessionRecord {
   mortalityAt: number;
   mortalityTimer: ReturnType<typeof setTimeout> | null;
   cleanupTimer: ReturnType<typeof setTimeout> | null;
-  postExitDrainTimer: ReturnType<typeof setTimeout> | null;
 
   buffer: BoundedOutputBuffer;
 
@@ -810,7 +810,7 @@ interface LiveSessionRecord {
   exitPromise: Promise<void>;
   resolveExit: () => void;
   drainPromise: Promise<void>;
-  resolveDrain: () => void;
+  forceDrain: () => void;
   terminationPromise: Promise<void> | null;
 
   activeContinuation: boolean;
@@ -1204,7 +1204,6 @@ export class ProcessManager {
       record.terminatedByUs = true;
 
       await this.terminateRecordProcessGroup(record, this.defaultTerminateGraceMs);
-      await record.drainPromise;
 
       this.inFlightStarts.delete(record);
       this.clearRecordTimers(record);
@@ -1234,7 +1233,6 @@ export class ProcessManager {
     if (currentRunningIds.length >= this.maxLiveSessionsPerBranch) {
       record.terminatedByUs = true;
       await this.terminateRecordProcessGroup(record, this.defaultTerminateGraceMs);
-      await record.drainPromise;
       this.inFlightStarts.delete(record);
       this.clearRecordTimers(record);
       throw new ShellSessionError(
@@ -1367,6 +1365,7 @@ export class ProcessManager {
         );
       }
       await record.drainPromise;
+      if (record.terminationPromise) await record.terminationPromise;
       return this.collectExitedRecord(record, input.maxOutputBytes);
     }
 
@@ -1430,7 +1429,6 @@ export class ProcessManager {
         record.aborted = true;
         record.terminatedByUs = true;
         await this.terminateRecordProcessGroup(record, this.defaultTerminateGraceMs);
-        await record.drainPromise;
         return this.collectTerminatedRecord(record, input.maxOutputBytes);
       }
       const slice = record.buffer.consumeUnread(input.maxOutputBytes, false);
@@ -1450,7 +1448,6 @@ export class ProcessManager {
       record.timedOut = true;
       record.terminatedByUs = true;
       await this.terminateRecordProcessGroup(record, this.defaultTerminateGraceMs);
-      await record.drainPromise;
       return this.collectTerminatedRecord(record, input.maxOutputBytes);
     }
 
@@ -1569,10 +1566,7 @@ export class ProcessManager {
     }
 
     if (outcome.kind === "reaped") {
-      if (record.terminationPromise) {
-        await record.terminationPromise;
-      }
-      await record.drainPromise;
+      await record.terminationPromise;
       return this.collectTerminatedRecord(record, input.maxOutputBytes);
     }
 
@@ -1581,7 +1575,6 @@ export class ProcessManager {
         record.aborted = true;
         record.terminatedByUs = true;
         await this.terminateRecordProcessGroup(record, this.defaultTerminateGraceMs);
-        await record.drainPromise;
         return this.collectTerminatedRecord(record, input.maxOutputBytes);
       }
       const slice = record.buffer.consumeUnread(input.maxOutputBytes, false);
@@ -1601,15 +1594,12 @@ export class ProcessManager {
       record.timedOut = true;
       record.terminatedByUs = true;
       await this.terminateRecordProcessGroup(record, this.defaultTerminateGraceMs);
-      await record.drainPromise;
       return this.collectTerminatedRecord(record, input.maxOutputBytes);
     }
 
     if (outcome.kind === "exited") {
-      if (record.terminationPromise) {
-        await record.terminationPromise;
-      }
       await record.drainPromise;
+      if (record.terminationPromise) await record.terminationPromise;
       if (record.revoked) {
         record.buffer.clearUnread();
         return this.collectRevokedRecord(record);
@@ -1679,8 +1669,7 @@ export class ProcessManager {
         continue;
       }
 
-      const unreadText = record.buffer.peekUnread(undefined, true).text;
-      const spilled = spillUnread?.(record.sessionId, unreadText) ?? null;
+      const spilled = spillUnread?.(record.sessionId, record.buffer.peekUnread(undefined, true).text);
       if (spilled) {
         record.spilledArtifactId = spilled.artifactId;
         notices.push(`[${base}; unread output -> artifact:${spilled.artifactId}]`);
@@ -1732,11 +1721,10 @@ export class ProcessManager {
       record.state = "terminated";
       this.clearRecordTimers(record);
       record.buffer.clearUnread();
-      destroyChildStreams(record.child);
       if (!record.exited) {
         signalProcessGroup(record.child, record.detached, "SIGKILL");
       }
-      record.resolveDrain();
+      record.forceDrain();
       record.activeWaiter?.({ kind: "revoked" });
       revokedIds.push(record.sessionId);
     }
@@ -1760,11 +1748,10 @@ export class ProcessManager {
       record.state = "terminated";
       this.clearRecordTimers(record);
       record.buffer.clearUnread();
-      destroyChildStreams(record.child);
       if (wasRunning) {
         signalProcessGroup(record.child, record.detached, "SIGKILL");
       }
-      record.resolveDrain();
+      record.forceDrain();
 
       const waiter = record.activeWaiter;
       if (waiter) {
@@ -1796,7 +1783,7 @@ export class ProcessManager {
   }
 
   /**
-   * Reap all "running" sessions (and in-flight startSession calls) for a branch.
+   * Reap running sessions and in-flight starts, and retire completed output for a branch.
    * When policy === "keep", running sessions are intentionally preserved.
    * Fast-path daemons (e.g. `nohup ... </dev/null >/tmp/x.log 2>&1 &`) exited
    * without creating a running session, so they survive `reapBranch(..., { policy: "reap" })`.
@@ -1816,36 +1803,41 @@ export class ProcessManager {
         targets.push(record);
       }
     }
+    // Snapshot and retire only this branch's existing generation(s) before
+    // awaiting termination: a subsequent run may start during the grace period.
     for (const record of this.sessions.values()) {
-      if (record.branchId === branchId && record.state === "running") {
+      if (record.branchId !== branchId) continue;
+      if (record.state === "running") {
         targets.push(record);
+      } else if (record.state === "exited_uncollected" && !record.activeContinuation) {
+        this.retireAndDeleteRecord(record);
       }
     }
+    for (let i = this.pendingNotices.length - 1; i >= 0; i--) {
+      if (this.pendingNotices[i]!.branchId === branchId) this.pendingNotices.splice(i, 1);
+    }
 
-    if (targets.length === 0) return [];
+    return Promise.all(targets.map(async (record) => {
+      const id = await this.reapRecord(record, graceMs);
+      if (!record.activeContinuation && this.sessions.has(id)) {
+        // Keep the short-lived terminated status, not the completed branch's output.
+        record.buffer.clearUnread();
+        this.scheduleRetiredCleanup(record);
+      }
+      return id;
+    }));
+  }
 
-    const reapedIds = await Promise.all(
-      targets.map(async (record) => {
-        record.aborted = true;
-        record.terminatedByUs = true;
-        record.notified = true;
-        this.clearRecordTimers(record);
-        const waiter = record.activeWaiter;
-        const termPromise = this.terminateRecordProcessGroup(record, graceMs);
-        if (waiter) {
-          waiter({ kind: "reaped" });
-        }
-        await termPromise;
-        await record.drainPromise;
-        record.state = "terminated";
-        if (!record.activeContinuation && this.sessions.has(record.sessionId)) {
-          this.scheduleRetiredCleanup(record);
-        }
-        return record.sessionId;
-      }),
-    );
-
-    return reapedIds;
+  private async reapRecord(record: LiveSessionRecord, graceMs: number): Promise<string> {
+    record.aborted = true;
+    record.terminatedByUs = true;
+    record.notified = true;
+    this.clearRecordTimers(record);
+    const termination = this.terminateRecordProcessGroup(record, graceMs);
+    record.activeWaiter?.({ kind: "reaped" });
+    await termination;
+    record.state = "terminated";
+    return record.sessionId;
   }
 
   /** Clean teardown for CLI / daemon shutdown. */
@@ -1865,21 +1857,7 @@ export class ProcessManager {
     }
 
     const reapedIds = await Promise.all(
-      targets.map(async (record) => {
-        record.aborted = true;
-        record.terminatedByUs = true;
-        record.notified = true;
-        this.clearRecordTimers(record);
-        const waiter = record.activeWaiter;
-        const termPromise = this.terminateRecordProcessGroup(record, effectiveGraceMs);
-        if (waiter) {
-          waiter({ kind: "reaped" });
-        }
-        await termPromise;
-        await record.drainPromise;
-        record.state = "terminated";
-        return record.sessionId;
-      }),
+      targets.map((record) => this.reapRecord(record, effectiveGraceMs)),
     );
 
     for (const record of this.sessions.values()) {
@@ -2064,7 +2042,6 @@ export class ProcessManager {
       mortalityAt: params.mortalityAt,
       mortalityTimer: null,
       cleanupTimer: null,
-      postExitDrainTimer: null,
 
       buffer: new BoundedOutputBuffer(this.maxBufferedBytesPerSession),
 
@@ -2075,20 +2052,20 @@ export class ProcessManager {
       exitPromise: exitDeferred.promise,
       resolveExit: exitDeferred.resolve,
       drainPromise: drainDeferred.promise,
-      resolveDrain: drainDeferred.resolve,
+      forceDrain: () => finishDrain(true),
       terminationPromise: null,
 
       activeContinuation: false,
       activeWaiter: null,
     };
 
+    // Only finishing the drain may disarm its guard. Reaping cancels background
+    // timers, but an inherited pipe may still be the last thing holding us open.
+    let postExitDrainTimer: ReturnType<typeof setTimeout> | undefined;
     const finishDrain = (forceDetachPipes: boolean): void => {
       if (record.exitDrained) return;
       record.exitDrained = true;
-      if (record.postExitDrainTimer) {
-        clearTimeout(record.postExitDrainTimer);
-        record.postExitDrainTimer = null;
-      }
+      clearTimeout(postExitDrainTimer);
       if (forceDetachPipes) {
         destroyChildStreams(record.child);
         try {
@@ -2097,7 +2074,7 @@ export class ProcessManager {
           // Ignore if already exited.
         }
       }
-      record.resolveDrain();
+      drainDeferred.resolve();
     };
 
     const maybeFinishDrain = (): void => {
@@ -2149,12 +2126,8 @@ export class ProcessManager {
 
       if (record.childClosed || (record.stdoutClosed && record.stderrClosed)) {
         finishDrain(false);
-      } else if (!record.exitDrained && !record.postExitDrainTimer) {
-        record.postExitDrainTimer = setTimeout(() => {
-          record.postExitDrainTimer = null;
-          finishDrain(true);
-        }, this.postExitDrainMs);
-        record.postExitDrainTimer.unref?.();
+      } else if (!record.exitDrained) {
+        postExitDrainTimer = setTimeout(record.forceDrain, this.postExitDrainMs);
       }
     });
 
@@ -2171,7 +2144,9 @@ export class ProcessManager {
   private attachBackgroundLifecycle(record: LiveSessionRecord): void {
     this.armBackgroundMortalityTimer(record);
 
-    void record.drainPromise.then(() => {
+    void record.drainPromise.then(async () => {
+      // A timed-out leader can close its pipes before its group is gone.
+      if (record.terminationPromise) await record.terminationPromise;
       if (record.mortalityTimer) {
         clearTimeout(record.mortalityTimer);
         record.mortalityTimer = null;
@@ -2213,6 +2188,7 @@ export class ProcessManager {
     record.mortalityTimer.unref?.();
   }
 
+  /** Resolves after both process-group termination and a bounded output drain. */
   private terminateRecordProcessGroup(
     record: LiveSessionRecord,
     graceMs: number,
@@ -2225,94 +2201,48 @@ export class ProcessManager {
     const usePgid =
       record.detached && pgid != null && pgid > 0 && process.platform !== "win32";
 
-    const run = async (): Promise<void> => {
-      if (record.exited && (!usePgid || !isProcessGroupAlive(pgid))) {
-        return;
-      }
+    const groupGone = (): boolean =>
+      record.exited && (!usePgid || !isProcessGroupAlive(pgid));
 
-      signalProcessGroup(record.child, record.detached, "SIGTERM");
-
-      const deadline = Date.now() + Math.max(10, graceMs);
-      let escalated = false;
-
-      // Wait until both leader exited AND process group has no remaining members, or grace expires.
-      await new Promise<void>((resolve) => {
+    // A leader can close all stdio while a descendant ignores TERM. These
+    // timers must keep the runtime alive until teardown settles, even in a CLI.
+    const waitForGroup = (after: Promise<void>, timeoutMs: number): Promise<void> =>
+      new Promise<void>((resolve) => {
         let done = false;
-        let pollTimer: ReturnType<typeof setInterval> | null = null;
-        let graceTimer: ReturnType<typeof setTimeout> | null = null;
-
+        let poll: ReturnType<typeof setInterval> | undefined;
         const finish = (): void => {
-          if (done) return;
           done = true;
-          if (pollTimer) clearInterval(pollTimer);
-          if (graceTimer) clearTimeout(graceTimer);
+          clearTimeout(timeout);
+          clearInterval(poll);
           resolve();
         };
-
-        const checkGone = (): boolean => {
-          if (!record.exited) return false;
-          if (usePgid && isProcessGroupAlive(pgid)) return false;
-          return true;
-        };
-
-        if (checkGone()) {
-          finish();
-          return;
-        }
-
-        void record.exitPromise.then(() => {
-          if (checkGone()) {
+        const timeout = setTimeout(finish, timeoutMs);
+        void after.then(() => {
+          if (done) return;
+          if (groupGone()) {
             finish();
             return;
           }
-          // Leader exited, but grandchild in -pgid is still alive; poll briefly until grace expires.
-          if (!done && !pollTimer) {
-            pollTimer = setInterval(() => {
-              if (checkGone() || Date.now() >= deadline) {
-                finish();
-              }
-            }, 20);
-            pollTimer.unref?.();
-          }
+          poll = setInterval(() => {
+            if (groupGone()) finish();
+          }, 20);
         });
-
-        graceTimer = setTimeout(() => {
-          escalated = true;
-          finish();
-        }, Math.max(10, graceMs));
-        graceTimer.unref?.();
       });
 
-      if (escalated || !record.exited || (usePgid && isProcessGroupAlive(pgid))) {
-        signalProcessGroup(record.child, record.detached, "SIGKILL");
-        // Wait briefly for kernel reap after SIGKILL.
-        await new Promise<void>((resolve) => {
-          if (record.exited && (!usePgid || !isProcessGroupAlive(pgid))) {
-            resolve();
-            return;
-          }
-          let finished = false;
-          const finish = (): void => {
-            if (finished) return;
-            finished = true;
-            clearTimeout(safetyTimer);
-            if (poll) clearInterval(poll);
-            resolve();
-          };
-          const safetyTimer = setTimeout(finish, 500);
-          safetyTimer.unref?.();
-          const poll = setInterval(() => {
-            if (record.exited && (!usePgid || !isProcessGroupAlive(pgid))) {
-              finish();
-            }
-          }, 15);
-          poll.unref?.();
-          void record.exitPromise.then(() => {
-            if (!usePgid || !isProcessGroupAlive(pgid)) {
-              finish();
-            }
-          });
-        });
+    const run = async (): Promise<void> => {
+      if (!groupGone()) {
+        signalProcessGroup(record.child, record.detached, "SIGTERM");
+        await waitForGroup(record.exitPromise, graceMs);
+        if (!groupGone()) {
+          signalProcessGroup(record.child, record.detached, "SIGKILL");
+        }
+      }
+
+      // Bound both kernel reap and pipe drain, even if the group was already
+      // gone or the leader never emits exit. Normally EOF or the drain guard wins.
+      if (!record.exitDrained || !groupGone()) {
+        await waitForGroup(record.drainPromise, TERMINATION_SAFETY_MS);
+        record.forceDrain();
       }
     };
 
@@ -2430,11 +2360,12 @@ export class ProcessManager {
       const unreadBytes = record.buffer.getUnreadBytes();
       let artifactId = record.spilledArtifactId;
       if (unreadBytes > 0 && artifactId === null && spillUnread) {
-        const unreadText = record.buffer.peekUnread(undefined, true).text;
-        const spilled = spillUnread(record.sessionId, unreadText);
-        if (spilled) {
-          artifactId = spilled.artifactId;
-          record.spilledArtifactId = artifactId;
+        try {
+          const unread = record.buffer.peekUnread(undefined, true).text;
+          artifactId = spillUnread(record.sessionId, unread)?.artifactId ?? null;
+        } catch {
+          // Background eviction must still release the buffer and queue metadata
+          // if the artifact store is unavailable.
         }
       }
 
@@ -2445,7 +2376,7 @@ export class ProcessManager {
             ? `[${base}]`
             : artifactId !== null
               ? `[${base}; unread output -> artifact:${artifactId}]`
-              : `[${base}; ${unreadBytes}B unread]`;
+              : `[${base}; ${unreadBytes}B unread discarded on eviction]`;
         this.enqueuePendingNotice(record, notice);
       }
 
@@ -2563,10 +2494,6 @@ export class ProcessManager {
     if (record.cleanupTimer) {
       clearTimeout(record.cleanupTimer);
       record.cleanupTimer = null;
-    }
-    if (record.postExitDrainTimer) {
-      clearTimeout(record.postExitDrainTimer);
-      record.postExitDrainTimer = null;
     }
   }
 

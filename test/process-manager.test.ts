@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it, type TestContext } from "node:test";
@@ -49,6 +50,24 @@ function makeWorkspace(t: TestContext): string {
     rmSync(dir, { recursive: true, force: true });
   });
   return dir;
+}
+
+function makeDescendantFixture(t: TestContext) {
+  const cwd = mkdtempSync(join(tmpdir(), "ithaca-pm-descendant-"));
+  const readPid = () => {
+    const pid = Number(readFileSync(join(cwd, "descendant.pid"), "utf8"));
+    assert.ok(Number.isSafeInteger(pid) && pid > 1);
+    return pid;
+  };
+  t.after(() => {
+    try {
+      process.kill(readPid(), "SIGKILL");
+    } catch {
+      // Already dead or the fixture failed before spawning.
+    }
+    rmSync(cwd, { recursive: true, force: true });
+  });
+  return { cwd, readPid };
 }
 
 function makeManager(
@@ -436,6 +455,62 @@ describe("ProcessManager Phase-0 Runtime", () => {
     );
   });
 
+  it("keeps standalone Node alive through SIGKILL escalation after the leader closes stdio", async (t) => {
+    const { cwd, readPid } = makeDescendantFixture(t);
+    const moduleUrl = new URL("../src/runtime/process-manager.ts", import.meta.url);
+    const input = {
+      ...OWNER,
+      cwd,
+      command: '(trap "" TERM; exec sleep 10) </dev/null >/dev/null 2>&1 & echo "$!" > descendant.pid; wait',
+      hardTimeoutMs: 250,
+    };
+    // No test runner, heartbeat or other referenced handle inside this process.
+    const script = `
+      import { createProcessManager } from ${JSON.stringify(moduleUrl)};
+      const pm = createProcessManager({ defaultTerminateGraceMs: 100 });
+      const result = await pm.startSession(${JSON.stringify(input)});
+      console.log(JSON.stringify(result));
+    `;
+    const child = spawnSync("node", ["--input-type=module", "-e", script], {
+      cwd, encoding: "utf8", timeout: 4_000,
+    });
+    assert.equal(child.status, 0, child.error?.message ?? child.stderr);
+    const result = JSON.parse(child.stdout);
+    assert.equal(result.status, "terminated");
+    assert.equal(result.timedOut, true);
+    assert.equal(result.signalName, "SIGTERM");
+    assert.ok(await waitForPidDead(readPid()), "TERM-ignoring descendant must be killed before returning");
+  });
+
+  for (const method of ["reapBranch", "reapAll"] as const) {
+    it(`${method} bounds drain when an exited leader leaves stdout in another process group`, async (t) => {
+      const { cwd, readPid } = makeDescendantFixture(t);
+      // Also exercise the teardown ceiling independently of the normal 250ms guard.
+      const pm = makeManager(t, { postExitDrainMs: method === "reapBranch" ? 250 : 5_000 });
+      const started = await pm.startSession({
+        ...OWNER,
+        cwd,
+        yieldMs: 10,
+        // Bash job control gives the background job its own process group.
+        command: 'set -m; sleep 3 & echo "$!" > descendant.pid; sleep 0.12; echo late-output',
+      });
+      assert.equal(started.status, "running");
+      assert.ok(await waitUntil(() => pm.listBranchSessions(OWNER.branchId).some(
+        (s) => s.state === "running" && s.exitedAt !== null,
+      ), 1_500, 5), "expected to catch the post-exit drain window");
+
+      const before = Date.now();
+      const ids = method === "reapBranch"
+        ? await pm.reapBranch(OWNER.branchId)
+        : await pm.reapAll();
+      assert.deepEqual(ids, [started.sessionId]);
+      assert.ok(Date.now() - before < 1_500, "teardown waited for inherited stdout to close");
+      assert.ok(isPidAlive(readPid()), "reaping must not signal an unrelated process group");
+      assert.equal(pm.hasRunningSessionForBranch(OWNER.branchId), false);
+      assert.ok(pm.listBranchSessions(OWNER.branchId).every(s => s.unreadBytes === 0));
+    });
+  }
+
   it("emits zero-bloat single-delivery exit notices, auto-retires 0-byte exits, spills unread, and caps uncollected at 4", async (t) => {
     const cwd = makeWorkspace(t);
     const spilledCalls: Array<{ sessionId: string; unreadText: string }> = [];
@@ -568,6 +643,36 @@ describe("ProcessManager Phase-0 Runtime", () => {
     const capNotices = capPm.consumeExitNotices(capBranch, OWNER.executionGeneration, spillUnread);
     assert.equal(capNotices.length, 5);
     assert.deepEqual(capPm.consumeExitNotices(capBranch, OWNER.executionGeneration, spillUnread), []);
+  });
+
+  it("keeps compact eviction notices without auto-spill and frees exited buffers on branch reap", async (t) => {
+    const cwd = makeWorkspace(t);
+    const pm = makeManager(t, { maxUncollectedPerBranch: 1 });
+    const start = async (branchId: string) => {
+      const s = await pm.startSession({
+        ...OWNER, branchId, cwd, yieldMs: 10, command: "sleep 0.1; printf %1048576s x",
+      });
+      assert.equal(s.status, "running");
+      assert.ok(await waitUntil(() => pm.getSessionState(s.sessionId) === "exited_uncollected"));
+      return s.sessionId;
+    };
+    const first = await start(OWNER.branchId);
+    const second = await start(OWNER.branchId);
+    const other = await start("br_other");
+    assert.equal(pm.getSessionState(first), undefined);
+    assert.deepEqual(pm.consumeExitNotices(OWNER.branchId, 2), []);
+    const notices = pm.consumeExitNotices(OWNER.branchId, OWNER.executionGeneration);
+    assert.equal(notices.length, 2);
+    assert.match(notices[0]!, new RegExp(`${first} exited 0 .+1048576B unread discarded on eviction`));
+    assert.ok(notices[0]!.length < 150);
+    assert.deepEqual(pm.consumeExitNotices(OWNER.branchId, OWNER.executionGeneration), []);
+
+    await pm.reapBranch(OWNER.branchId, { policy: "keep" });
+    assert.equal(pm.getSessionState(second), "exited_uncollected");
+    // No running targets: cleanup must still retire the completed generation.
+    assert.deepEqual(await pm.reapBranch(OWNER.branchId), []);
+    assert.deepEqual(pm.listBranchSessions(OWNER.branchId), []);
+    assert.equal(pm.getSessionState(other), "exited_uncollected");
   });
 
   it("T11 revokeSessions immediately SIGKILLs -pgid, aborts active waits, and discards unread output", async (t) => {
