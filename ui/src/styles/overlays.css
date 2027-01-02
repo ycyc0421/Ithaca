@@ -235,7 +235,7 @@
   border-radius: 3px;
   box-shadow:
     0 1px 0 var(--rule),
-    0 8px 24px -18px rgba(43, 39, 35, 0.4);
+    0 8px 24px -18px rgba(26, 32, 45, 0.4);
   /* faint ruled stationery */
   background-image: repeating-linear-gradient(
     to bottom,
@@ -644,7 +644,7 @@
 }
 
 .xray-msg.z-zone0 {
-  border-left-color: var(--ochre);
+  border-left-color: var(--violet);
 }
 
 .xray-msg.z-zone1_fold {

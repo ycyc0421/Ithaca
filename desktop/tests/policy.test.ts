@@ -138,8 +138,8 @@ describe("frameless chrome", () => {
   });
 
   it("matches the study's paper for each light and audience", () => {
-    assert.deepEqual(chromeColors("day", "private"), { background: "#F7F3EC", symbol: "#2B2723" });
-    assert.deepEqual(chromeColors("night", "private"), { background: "#1C1A17", symbol: "#E6DFD3" });
+    assert.deepEqual(chromeColors("day", "private"), { background: "#F9F9FA", symbol: "#25272D" });
+    assert.deepEqual(chromeColors("night", "private"), { background: "#18191C", symbol: "#E7E9EE" });
     assert.equal(chromeColors("day", "group").background, "#F2F4F7");
     assert.equal(chromeColors("night", "shared_screen").background, "#181C20");
   });

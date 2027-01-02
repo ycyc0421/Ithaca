@@ -1,16 +1,16 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 /** Baseline reveal velocity (chars/second) — a calm reading pace. */
 export const BASE_CPS = 52;
 /** Adaptive catch-up: each buffered char adds this many chars/second, so bursts glide instead of pop. */
 export const CATCHUP_PER_CHAR = 6.5;
-/** How long revealing stays on after the last char lands, so its ink-bloom can finish. */
-export const LINGER_MS = 550;
-/** Ink-bloom length (+ a frame): spans older than this are settled and never re-animate on remount. */
-export const SETTLE_MS = 560;
-/** Commit at most ~30 fps: Markdown re-parses on each commit, the CSS bloom carries the smoothness. */
+/** A short fade for the newest text only. Give the final frame time to paint before removing spans. */
+export const INK_MS = 180;
+export const LINGER_MS = INK_MS + 32;
+/** Commit at most ~30 fps: Markdown re-parses on each commit, CSS handles the fade. */
 const COMMIT_MS = 32;
 
+const graphemes = typeof Intl.Segmenter === "function" ? new Intl.Segmenter() : null;
 const isHigh = (c: number) => c >= 0xd800 && c <= 0xdbff;
 const isLow = (c: number) => c >= 0xdc00 && c <= 0xdfff;
 
@@ -20,6 +20,11 @@ export function snapCodePoint(text: string, length: number): number {
     return length + 1;
   }
   return Math.min(Math.max(length, 0), text.length);
+}
+
+function snapGrapheme(text: string, offset: number, segments = graphemes?.segment(text)): number {
+  const cluster = segments?.containing(offset - 1);
+  return cluster ? cluster.index + cluster.segment.length : snapCodePoint(text, offset);
 }
 
 /**
@@ -32,7 +37,7 @@ export function nextRevealLength(text: string, shown: number, dtMs: number, carr
   const budget = carry + ((BASE_CPS + remaining * CATCHUP_PER_CHAR) * Math.max(0, dtMs)) / 1000;
   const step = Math.floor(budget);
   if (step <= 0) return { length: shown, carry: budget };
-  return { length: snapCodePoint(text, Math.min(text.length, shown + step)), carry: budget - step };
+  return { length: step >= remaining ? text.length : snapGrapheme(text, shown + step), carry: budget - step };
 }
 
 function prefersReducedMotion(): boolean {
@@ -52,13 +57,19 @@ function useReducedMotion(): boolean {
   return reduced;
 }
 
+/** Source offset and frame time of a batch of text first shown together. */
+export interface InkBatch {
+  start: number;
+  at: number;
+}
+
 export interface SmoothStream {
   /** The prefix of the target currently on the page. */
   text: string;
   /** True while chars are still arriving or blooming; render ink spans only then. */
   revealing: boolean;
-  /** Source offset below which every char has finished blooming. */
-  settledLength: number;
+  /** Only the batches still fading. Earlier text is ordinary Markdown. */
+  ink?: InkBatch[];
 }
 
 /**
@@ -67,11 +78,15 @@ export interface SmoothStream {
  * gliding after the stream ends. Historical turns (`live: false`) and reduced-motion readers get
  * the full text immediately.
  */
-export function useSmoothStream(target: string, opts: { live: boolean; streaming: boolean }): SmoothStream {
+export function useSmoothStream(input: string, opts: { live: boolean; streaming: boolean }): SmoothStream {
+  // A network delta can end between the two UTF-16 halves of an emoji.
+  const target = opts.streaming && isHigh(input.charCodeAt(input.length - 1)) ? input.slice(0, -1) : input;
   const reduced = useReducedMotion();
   const animate = opts.live && !reduced;
-  const [view, setView] = useState(() => ({ shown: animate ? 0 : target.length, settled: animate ? 0 : target.length }));
-  const [lingering, setLingering] = useState(animate);
+  const [view, setView] = useState<{ shown: number; ink: InkBatch[] }>(() => ({
+    shown: animate ? 0 : target.length,
+    ink: [],
+  }));
 
   const targetRef = useRef(target);
   targetRef.current = target;
@@ -79,7 +94,6 @@ export function useSmoothStream(target: string, opts: { live: boolean; streaming
   const carry = useRef(0);
   const lastTs = useRef(0);
   const lastCommit = useRef(0);
-  const history = useRef<Array<[number, number]>>([]);
   const frame = useRef<number | null>(null);
 
   useEffect(() => () => {
@@ -88,13 +102,15 @@ export function useSmoothStream(target: string, opts: { live: boolean; streaming
   }, []);
 
   useEffect(() => {
-    if (!animate) return;
-    if (shownRef.current > target.length) {
+    if (!animate || shownRef.current > target.length) {
+      if (frame.current !== null) cancelAnimationFrame(frame.current);
+      frame.current = null;
+      lastTs.current = carry.current = 0;
       shownRef.current = target.length;
-      setView((v) => ({ shown: target.length, settled: Math.min(v.settled, target.length) }));
+      setView((v) => v.shown === target.length && !v.ink.length ? v : { shown: target.length, ink: [] });
+      return;
     }
     if (shownRef.current >= target.length || frame.current !== null) return;
-    setLingering(true);
     const tick = (ts: number) => {
       const text = targetRef.current;
       const dt = lastTs.current ? Math.min(ts - lastTs.current, 100) : 16;
@@ -104,12 +120,12 @@ export function useSmoothStream(target: string, opts: { live: boolean; streaming
       const changed = next.length !== shownRef.current;
       shownRef.current = next.length;
       const done = next.length >= text.length;
-      if (changed) history.current.push([ts, next.length]);
       if (done || (changed && ts - lastCommit.current >= COMMIT_MS)) {
         lastCommit.current = ts;
-        let settled = 0;
-        while (history.current.length && history.current[0]![0] <= ts - SETTLE_MS) settled = history.current.shift()![1];
-        setView((v) => ({ shown: next.length, settled: Math.max(v.settled, settled) }));
+        setView((v) => ({
+          shown: next.length,
+          ink: [...v.ink.filter((batch) => ts - batch.at < INK_MS), { start: v.shown, at: ts }],
+        }));
       }
       if (done) {
         frame.current = null;
@@ -122,22 +138,25 @@ export function useSmoothStream(target: string, opts: { live: boolean; streaming
     frame.current = requestAnimationFrame(tick);
   }, [animate, target]);
 
-  // Once everything is on the page and the stream is over, let the last words bloom, then settle.
+  // Also clear spans during network pauses; the next delta starts at the visible prefix.
   const caughtUp = view.shown >= target.length;
   useEffect(() => {
-    if (!animate || opts.streaming || !caughtUp) return;
+    if (!caughtUp || !view.ink.length) return;
     const timer = setTimeout(() => {
-      setLingering(false);
-      history.current = [];
+      setView((v) => v.ink === view.ink ? { shown: v.shown, ink: [] } : v);
     }, LINGER_MS);
     return () => clearTimeout(timer);
-  }, [animate, opts.streaming, caughtUp, target.length]);
+  }, [caughtUp, view.ink]);
 
-  if (!animate) return { text: target, revealing: false, settledLength: target.length };
-  const shown = snapCodePoint(target, Math.min(view.shown, target.length));
-  return {
-    text: target.slice(0, shown),
-    revealing: opts.streaming || shown < target.length || lingering,
-    settledLength: view.settled,
-  };
+  const text = animate ? target.slice(0, snapCodePoint(target, view.shown)) : target;
+  // A later delta can extend an earlier glyph (accent, skin tone, ZWJ). Keep that
+  // cluster in its original batch. Only recompute when the *visible* text changes.
+  const ink = useMemo(() => {
+    if (!view.ink.length) return view.ink;
+    const segments = graphemes?.segment(text);
+    return view.ink.map(({ start, at }) => ({ start: snapGrapheme(text, start, segments), at }));
+  }, [text, view.ink]);
+
+  if (!animate) return { text, revealing: false };
+  return { text, revealing: opts.streaming || !caughtUp || ink.length > 0, ink };
 }

@@ -32,6 +32,12 @@ describe("smooth stream pacing", () => {
     expect(nextRevealLength("abc", 0, 5, fractional.carry).length).toBeGreaterThanOrEqual(0);
   });
 
+  it("reveals a complete grapheme when a frame budget ends inside it", () => {
+    for (const glyph of ["👩‍💻", "👍🏽", "e\u0301"]) {
+      expect(nextRevealLength(glyph + "!", 0, 18).length).toBe(glyph.length);
+    }
+  });
+
   it("never splits a surrogate pair", () => {
     const text = "墨😀迹";
     expect(snapCodePoint(text, 2)).toBe(3);
@@ -94,7 +100,7 @@ describe("ink reveal in the timeline", () => {
     const later = proseText(container).length;
     expect(later).toBeGreaterThan(right);
     expect(later).toBeLessThan(full.length);
-    // …it glides in over a few hundred milliseconds, word by word, in ink spans.
+    // …it glides in over a few hundred milliseconds, in small batches.
     expect(container.querySelectorAll(".prose .ink-word").length).toBeGreaterThan(0);
     act(() => void vi.advanceTimersByTime(600));
     expect(proseText(container)).toBe(full);
@@ -103,6 +109,62 @@ describe("ink reveal in the timeline", () => {
     expect(container.querySelector(".turn-ithaca.is-revealing")).toBeNull();
     expect(container.querySelector(".ink-word")).toBeNull();
     expect(proseText(container)).toBe(full);
+  });
+
+  it("shows the full reply on reduced motion without replaying it when motion returns", () => {
+    const media = window.matchMedia("(prefers-reduced-motion: reduce)");
+    vi.spyOn(window, "matchMedia").mockReturnValue(media);
+    const preference = vi.spyOn(media, "matches", "get").mockReturnValue(false);
+    const text = "这是还在流式输出中的一段文字。";
+    const state = run([sse(1, { type: "assistant_stream", branchId: "b1", isForeground: true, kind: "text_delta", delta: text })]);
+    const { container } = render(view(state));
+    act(() => void vi.advanceTimersByTime(50));
+    expect(proseText(container).length).toBeLessThan(text.length);
+    preference.mockReturnValue(true);
+    act(() => void media.dispatchEvent(new Event("change")));
+    expect(proseText(container)).toBe(text);
+    expect(container.querySelector(".ink-word")).toBeNull();
+    preference.mockReturnValue(false);
+    act(() => void media.dispatchEvent(new Event("change")));
+    expect(proseText(container)).toBe(text);
+    expect(container.querySelector(".ink-word")).toBeNull();
+  });
+
+  it("keeps the original fade clock when closing Markdown moves text into a new element", () => {
+    const delta = (seq: number, text: string) =>
+      sse(seq, { type: "assistant_stream", branchId: "b1", isForeground: true, kind: "text_delta", delta: text });
+    const open = run([delta(1, "**字")]);
+    const { container, rerender } = render(view(open));
+    act(() => void vi.advanceTimersByTime(80));
+    expect(proseText(container)).toBe("**字");
+    rerender(view(run([delta(2, "**。")], open)));
+    act(() => void vi.advanceTimersByTime(80));
+    expect(proseText(container)).toBe("字。");
+    const moved = container.querySelector<HTMLElement>("strong .ink-word")!;
+    expect(moved.textContent).toBe("字");
+    expect(parseFloat(moved.style.animationDelay)).toBeLessThan(0);
+    // The network can pause with the turn still open. No stale fade spans should remain.
+    act(() => void vi.advanceTimersByTime(LINGER_MS + 10));
+    expect(container.querySelector(".ink-word")).toBeNull();
+    expect(proseText(container)).toBe("字。");
+  });
+
+  it("does not paint half a surrogate or split a joined emoji across fade spans", () => {
+    const delta = (seq: number, text: string) =>
+      sse(seq, { type: "assistant_stream", branchId: "b1", isForeground: true, kind: "text_delta", delta: text });
+    let state = run([delta(1, "看\ud83d")]);
+    const { container, rerender } = render(view(state));
+    act(() => void vi.advanceTimersByTime(50));
+    expect(proseText(container)).toBe("看");
+    state = run([delta(2, "\udc69")], state);
+    rerender(view(state));
+    act(() => void vi.advanceTimersByTime(50));
+    expect(proseText(container)).toBe("看👩");
+    rerender(view(run([delta(3, "\u200d💻！")], state)));
+    act(() => void vi.advanceTimersByTime(80));
+    expect(proseText(container)).toBe("看👩‍💻！");
+    const parts = [...container.querySelectorAll(".ink-word")].map((el) => el.textContent);
+    expect(parts).toContain("👩‍💻");
   });
 
   it("animates a reply that arrives whole after the page opened", () => {
@@ -117,24 +179,32 @@ describe("ink reveal in the timeline", () => {
 });
 
 describe("ink markdown", () => {
-  it("wraps prose in ink units with monotonic offsets and leaves code blocks intact", () => {
-    const md = "墨迹 spreads slowly.\n\n```ts\nconst a = 1;\n```";
-    const { container } = render(<Markdown text={md} revealing settledLength={2} />);
+  it("wraps only the new batches, even after a long CJK prefix, and leaves code intact", () => {
+    const prefix = "墨迹".repeat(1000);
+    const md = prefix + " spreads slowly.\n\n`abc`\n\n```ts\nconst a = 1;\n```";
+    const ink = [{ start: prefix.length, at: 10 }, { start: prefix.length + 9, at: 40 }];
+    const { container } = render(<Markdown text={md} ink={ink} />);
     const words = [...container.querySelectorAll(".ink-word")];
-    expect(words.map((w) => w.textContent)).toEqual(["墨", "迹", " ", "spreads ", "slowly."]);
-    const offsets = words.map((w) => Number(w.getAttribute("data-ink")));
-    expect(offsets).toEqual([...offsets].sort((a, b) => a - b));
-    expect(words[0]!.classList.contains("is-settled")).toBe(true);
-    expect(words[3]!.classList.contains("is-settled")).toBe(false);
-    expect(container.querySelector("pre .ink-word")).toBeNull();
+    expect(words.map((w) => w.textContent)).toEqual([" spreads ", "slowly."]);
+    expect(words.map((w) => Number(w.getAttribute("data-ink")))).toEqual(ink.map((b) => b.start));
+    expect(container.querySelector("p")?.textContent).toBe(prefix + " spreads slowly.");
+    expect(container.querySelector("code .ink-word")).toBeNull();
     expect(container.querySelector("pre")?.textContent).toContain("const a = 1;");
   });
 
-  it("keeps earlier spans mounted as the text grows", () => {
-    const { container, rerender } = render(<Markdown text="Ink spreads" revealing />);
+  it("keeps earlier spans mounted and fades just the suffix of a growing word", () => {
+    const firstBatch = { start: 0, at: 10 };
+    const { container, rerender } = render(<Markdown text="Ink spre" ink={[firstBatch]} />);
     const first = container.querySelector(".ink-word");
-    rerender(<Markdown text="Ink spreads across the page" revealing />);
+    rerender(<Markdown text="Ink spreads" ink={[firstBatch, { start: 8, at: 50 }]} />);
     expect(container.querySelector(".ink-word")).toBe(first);
+    expect([...container.querySelectorAll(".ink-word")].map((el) => el.textContent)).toEqual(["Ink spre", "ads"]);
+  });
+
+  it("leaves decoded Markdown entities intact when display and source offsets differ", () => {
+    const { container } = render(<Markdown text="one &amp; 😀" ink={[{ start: 10, at: 10 }]} />);
+    expect(container.textContent).toBe("one & 😀");
+    expect(container.querySelector(".ink-word")).toBeNull();
   });
 });
 
