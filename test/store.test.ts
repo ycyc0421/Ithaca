@@ -548,6 +548,38 @@ test("T13 checkpoint cuts advance strictly, lock to anchors and reject stale spl
   assert.throws(() => store.commitCheckpoint(pending), StaleEpochError);
 });
 
+test("T13 same-cut replacement requires a fresh, independent Major without split tool groups", () => {
+  const { store, main } = fixture();
+  user(store, main, "original task");
+  const { assistantEvent, invocations } = group(store, main);
+  const first = store.completeToolInvocation(completion(invocations[0]!)).resultEvent;
+  const last = store.completeToolInvocation(completion(invocations[1]!)).resultEvent;
+  const old = store.commitCheckpoint(checkpoint(main, last.id, last.id));
+  const head = user(store, main, "pending");
+  const input = checkpoint(main, head.id, last.id, 2);
+  const fold = { fromEventId: assistantEvent.id, toEventId: last.id, summary: "Consolidated tool observations" };
+  const view = { v: 1 as const, baseCheckpointEventId: null, folds: [fold] };
+  const payload = { ...input.payload, view, derivedFromEventIds: [assistantEvent.id, first.id, last.id] };
+  const major = { ...input, major: true, payload };
+  assert.throws(() => store.commitCheckpoint({ ...input, major: true }), StaleEpochError);
+  assert.throws(() => store.commitCheckpoint({ ...major, major: false }), StaleEpochError);
+  for (const change of [
+    { epochNo: 1 }, { epochNo: 3 }, { policyVersion: 2 },
+    { inputHeadEventId: last.id }, { inputHeadEventId: old.checkpointEvent.id },
+    { view: { ...view, folds: [] } },
+    { view: { ...view, baseCheckpointEventId: old.checkpointEvent.id, folds: [] } },
+  ]) {
+    assert.throws(() => store.commitCheckpoint({ ...major, payload: { ...payload, ...change } }), StaleEpochError);
+  }
+  assert.throws(() => store.commitCheckpoint({
+    ...major, payload: { ...payload, view: { ...view, folds: [{ ...fold, toEventId: first.id }] } },
+  }), ToolGroupError);
+  assert.equal(store.getBranch(main.id)!.activeCheckpointEventId, old.checkpointEvent.id);
+  const replacement = store.commitCheckpoint(major);
+  assert.equal(replacement.branch.activeCheckpointEventId, replacement.checkpointEvent.id);
+  assert.throws(() => store.commitCheckpoint(major), StaleEpochError);
+});
+
 test("inbox deduplicates source deliveries and drains selected kinds exactly once", () => {
   const { store, main } = fixture();
   const event = user(store, main, "original");

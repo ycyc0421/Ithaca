@@ -256,6 +256,8 @@ export interface SplitForegroundResult {
 }
 
 export interface CommitCheckpointInput {
+  /** Only an independent Major view may re-fold an unchanged boundary. */
+  major?: boolean;
   autoFacts?: AutoFactInput[];
   branchId: string;
   payload: CheckpointEventPayload;

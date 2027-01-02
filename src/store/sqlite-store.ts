@@ -1436,10 +1436,12 @@ export class SqliteIthacaStore implements IthacaStore {
       }
       if (branch.activeCheckpointEventId) {
         const current = this.require("events", branch.activeCheckpointEventId).payload as CheckpointEventPayload;
-        if (
-          current.coveredThroughEventId === coveredThroughEventId ||
-          !this.isAncestor(current.coveredThroughEventId, coveredThroughEventId)
-        ) {
+        const sameCut = current.coveredThroughEventId === coveredThroughEventId;
+        // Same-cut replacements are opt-in, independent, nonempty views, never
+        // incremental or legacy summaries. Fence them to the exact input head.
+        const independentMajor = input.major === true && payload.view?.baseCheckpointEventId === null &&
+          payload.view.folds.length > 0 && inputHeadEventId === branch.headEventId;
+        if (sameCut ? !independentMajor : !this.isAncestor(current.coveredThroughEventId, coveredThroughEventId)) {
           throw new StaleEpochError("Checkpoint cut must advance");
         }
       }
