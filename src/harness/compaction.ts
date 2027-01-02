@@ -241,7 +241,10 @@ export function buildTurnManifest(events: EventRecord[], groups: Record<string, 
     if (pending.size || (event.id !== protectedEventId && next && !isStandaloneBoundaryKind(next.kind) && !workRoundBoundary)) continue;
     const first = events[start]!;
     turns.push({ fromEventId: first.id, toEventId: event.id });
-    lines.push(`[T${turns.length}] ${first.kind} ${tokens} tokens ${turnPreview(first)}`);
+    const protectedTag = protectedEventId && events.slice(start, index + 1).some(ev => ev.id === protectedEventId)
+      ? " [PROTECTED - DO NOT FOLD]"
+      : "";
+    lines.push(`[T${turns.length}] ${first.kind}${protectedTag} ${tokens} tokens ${turnPreview(first)}`);
     start = index + 1;
     tokens = 0;
   }
@@ -317,12 +320,22 @@ export function selectSafeCompactionCut(input: {
   keepRecentTokens: number;
   keepRecentEvents?: number;
   explicitCoveredThroughEventId?: string;
+  /** Revalidate the previous closed prefix only, never select a different boundary. */
+  refoldPrevious?: boolean;
   force?: boolean;
 }): SafeCompactionCut | null {
   const { ancestry, toolInvocationsByAssistantEvent, prevCoveredThroughEventId } = input;
   const indexById = new Map(ancestry.map((event, index) => [event.id, index]));
   const prevIdx = prevCoveredThroughEventId ? indexById.get(prevCoveredThroughEventId) : -1;
   if (prevIdx === undefined) return null;
+  if (input.refoldPrevious) {
+    if (!prevCoveredThroughEventId) return null;
+    const cut = selectSafeCompactionCut({
+      ancestry: ancestry.slice(0, prevIdx + 1), toolInvocationsByAssistantEvent,
+      keepRecentTokens: 0, explicitCoveredThroughEventId: prevCoveredThroughEventId,
+    });
+    return cut && { ...cut, keptCount: ancestry.length - 1 - prevIdx };
+  }
 
   // Checkpoints are absent from replay, but cutIndex and keptCount refer to raw ancestry.
   const indices = ancestry.flatMap((event, index) =>

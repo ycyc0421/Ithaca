@@ -3,10 +3,12 @@ import type {
   ForkPromptLocation, ForkPromptVariant, ForkSurface, ForegroundWriteMode, ProposalJoinMode, WorkWorkspaceMode,
 } from "../config/config.ts";
 import type { ToolDefinition, ToolRegistry } from "../contracts/interfaces.ts";
-import { branchDescription, createBranchTool } from "./branch.ts";
+import { createBranchTool } from "./branch.ts";
 import { createCodingTools, type CodingToolOptions } from "./coding.ts";
 import { createForkTool, forkDescription } from "./fork.ts";
 import { kernelTools } from "./kernel.ts";
+
+const reviewOnlyBranch = createBranchTool({ canCommitWorkspace: false }).tool;
 
 const kernelRoles = {
   distill: ["emit_digest", "inspect_artifact"],
@@ -67,8 +69,8 @@ export class DefaultToolRegistry implements ToolRegistry {
   getToolsForBranch(input: Parameters<ToolRegistry["getToolsForBranch"]>[0]): Tool[] {
     const { role, capabilities, forkMode } = input;
     let names: string[];
-    const canCommitWorkspace = (this.proposalJoinMode !== "review" || input.workspaceMode !== "direct") &&
-      capabilities.some(cap => cap.kind === "commit.workspace");
+    const reviewOnly = input.reviewOnly ?? (this.proposalJoinMode === "review" && input.workspaceMode === "direct");
+    const canCommitWorkspace = !reviewOnly && capabilities.some(cap => cap.kind === "commit.workspace");
     if (role === "main" || role === "work") {
       names = [];
       const kinds = new Set(capabilities.map(cap => cap.kind));
@@ -111,12 +113,7 @@ export class DefaultToolRegistry implements ToolRegistry {
           location: this.forkPromptLocation,
         }) };
       }
-      if (name === "branch") {
-        return { ...tool, description: branchDescription({
-          workWorkspaceMode: this.workWorkspaceMode,
-          canCommitWorkspace,
-        }) };
-      }
+      if (name === "branch" && !canCommitWorkspace) return reviewOnlyBranch;
       return tool;
     });
   }

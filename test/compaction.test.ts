@@ -762,7 +762,9 @@ it("avoids every-turn Major thrashing under sync_soft_limit, omits toolChoice on
 
   // P0-3: sync_soft_limit respects hysteresis and does NOT run Major on every subsequent round.
   const compactModes: Array<{ epoch: number; base: string | null | undefined }> = [];
+  const discards: string[] = [];
   harness.onEvent(e => {
+    if (e.type === "compaction_discarded") discards.push(e.reason);
     if (e.type === "checkpoint_committed") {
       const ck = store.getEvent(e.eventId)!;
       const view = (ck.payload as { view?: { baseCheckpointEventId: string | null } }).view;
@@ -795,6 +797,7 @@ it("avoids every-turn Major thrashing under sync_soft_limit, omits toolChoice on
   await harness.submitUserMessage({ surfaceId: privateSurface.id, text: bigTask });
   assert.equal(compactModes.length, 1);
   assert.equal(compactModes[0]!.base, null);
+  assert.deepEqual(discards, [], "soft-limit hysteresis is not a failed compaction");
 
   // P1-1: Emergency 413 recovery shrinks the compaction request below the overflowing prompt size
   // and falls back deterministically even if the compactor itself rejects with 413!
@@ -818,4 +821,309 @@ it("avoids every-turn Major thrashing under sync_soft_limit, omits toolChoice on
   await h2.submitUserMessage({ surfaceId: s2.id, text: "second huge turn " + "Y".repeat(2_000) });
   await h2.submitUserMessage({ surfaceId: s2.id, text: "trigger overflow" });
   assert.ok(compactBytes > 0 && compactBytes < failedBytes, `expected ${compactBytes} < ${failedBytes}`);
+});
+
+describe("P0 compaction hard-limit backoff, major ratchet, effort downgrade & manifest protection", () => {
+  it("backs off repeated sync_hard_limit failures instead of thrashing every round, and persists across runBranch calls", async () => {
+    let compactAttempts = 0;
+    const seenEfforts: Array<string | undefined> = [];
+    const seenManifestTexts: string[] = [];
+    const { harness, store, identity, privateSurface, mainBranch } = makeFixture({
+      softLimitTokens: 300,
+      keepRecentTokens: 80,
+      hardReserveTokens: 100, // hardLimit = 400
+      autoCompactBackground: true,
+      autoCompactOnIdle: false,
+      handler: async (input) => {
+        if (input.projected.suffixOnly) {
+          compactAttempts++;
+          seenEfforts.push(input.reasoningEffort);
+          const last = input.projected.context.messages.at(-1);
+          seenManifestTexts.push(JSON.stringify(last?.content ?? ""));
+          // Simulate repeated invalid fold covering protected [T1]
+          return assistantText(JSON.stringify({
+            summary: "Bad fold",
+            activeConstraints: [],
+            openQuestions: [],
+            folds: [{ fromTurn: 1, toTurn: 1, summary: "folded T1" }],
+          }));
+        }
+        return assistantText("ok " + "z".repeat(40));
+      },
+    });
+    store.updateIdentityConfig(identity.id, { ...identity.config, reasoningEffort: "max" });
+
+    // Turn 1: initial task well above hardLimit=400 once reply arrives
+    await harness.submitUserMessage({ surfaceId: privateSurface.id, text: "Initial task " + "spec ".repeat(120) });
+    // Turns 2..5: each turn starts above hardLimit; backoff must prevent every-turn thrashing
+    for (let i = 0; i < 4; i++) {
+      await harness.submitUserMessage({ surfaceId: privateSurface.id, text: `follow-up ${i}` });
+    }
+
+    // Without backoff this would attempt 4+ times (every turn). With 2^1=2, 2^2=4 turn backoff, at most 2 attempts.
+    assert.ok(compactAttempts >= 1 && compactAttempts <= 2, `expected 1..2 compact attempts, got ${compactAttempts}`);
+    // Compactor must NOT inherit main's "max" reasoningEffort when roleModels.compact is unset.
+    assert.ok(seenEfforts.every(e => e === "low"), `expected compactor effort downgraded to low, got ${JSON.stringify(seenEfforts)}`);
+    // Manifest must explicitly tag [T1] as protected.
+    assert.ok(seenManifestTexts.some(t => t.includes("[PROTECTED - DO NOT FOLD]")), "expected [PROTECTED - DO NOT FOLD] in turn manifest");
+    assert.equal(store.getBranch(mainBranch.id)!.activeCheckpointEventId, null);
+  });
+
+  it("promotes sync_hard_limit to major when frozenTokens alone breach hardLimit", async () => {
+    const { dir, harness, store, privateSurface, mainBranch, model } = makeFixture({
+      softLimitTokens: 300,
+      keepRecentTokens: 80,
+      hardReserveTokens: 200, // hardLimit = 500
+      autoCompactBackground: true,
+      autoCompactOnIdle: false,
+    });
+    writeFileSync(join(dir, "big.txt"), "data ".repeat(160));
+    const committedBases: Array<string | null | undefined> = [];
+    harness.onEvent(e => {
+      if (e.type === "checkpoint_committed") {
+        const ck = store.getEvent(e.eventId)!;
+        committedBases.push((ck.payload as CheckpointEventPayload).view?.baseCheckpointEventId);
+      }
+    });
+
+    // Build initial turn + 2 tool rounds, commit epoch 1 leaving a large frozen verbatim chunk (>500 tokens)
+    model.enqueue(
+      assistantToolCalls([{ name: "read", id: "r1", arguments: { path: "big.txt" } }]),
+      assistantToolCalls([{ name: "read", id: "r2", arguments: { path: "big.txt" } }]),
+      // Epoch 1 compact (folds T2 only; T1 + T3 stay verbatim so frozenTokens >= hardLimit=500)
+      assistantText(JSON.stringify({
+        summary: "Epoch 1",
+        activeConstraints: [],
+        openQuestions: [],
+        folds: [{ fromTurn: 2, toTurn: 2, summary: "read 1" }],
+      })),
+      assistantText("done 1"),
+    );
+    await harness.submitUserMessage({ surfaceId: privateSurface.id, text: "Task " + "spec ".repeat(450) });
+    assert.equal(committedBases.length, 1);
+    const projAfter1 = harness.project(mainBranch.id);
+    assert.ok((projAfter1.frozenTokens ?? 0) >= 500, `expected frozenTokens >= 500, got ${projAfter1.frozenTokens}`);
+
+    // Meaningful new tail growth bypasses the post-success cooldown. Because
+    // frozenTokens >= hardLimit, it must promote to major (base === null)
+    // and allow re-folding earlier turns (including T2..T3) instead of failing with No eligible safe cut.
+    model.enqueue(
+      assistantText(JSON.stringify({
+        summary: "Epoch 2 major",
+        activeConstraints: [],
+        openQuestions: [],
+        folds: [{ fromTurn: 2, toTurn: 3, summary: "consolidated earlier reads" }],
+      })),
+      assistantText("done 2"),
+    );
+    await harness.submitUserMessage({ surfaceId: privateSurface.id, text: "trigger hard limit ".repeat(2_000) });
+
+    assert.equal(committedBases.length, 2, `expected 2 checkpoints, got ${committedBases.length}`);
+    assert.equal(committedBases[1], null, "expected hard-limit frozen breach to promote to major checkpoint");
+    assert.ok(store.getBranch(mainBranch.id)!.activeCheckpointEventId);
+  });
+
+  it("keeps a closed single tool round eligible only with keepRecentEvents: 0", async () => {
+    const { dir, harness, store, privateSurface, mainBranch, model } = makeFixture({ autoCompactBackground: false });
+    writeFileSync(join(dir, "trace"), "log ".repeat(1_000));
+    model.enqueue(
+      assistantToolCalls([{ name: "read", arguments: { path: "trace" } }]),
+      overflow,
+      assistantText("recovered after deterministic fallback"),
+    );
+    const res = await harness.submitUserMessage({ surfaceId: privateSurface.id, text: "Read the trace" });
+    assert.ok(res.assistantEvent);
+    const checkpoint = store.getEvent(store.getBranch(mainBranch.id)!.activeCheckpointEventId!)!.payload as CheckpointEventPayload;
+    const ancestry = store.getAncestry(checkpoint.inputHeadEventId);
+    assert.deepEqual(ancestry.map(event => event.kind), ["user", "assistant", "tool_result"]);
+    const toolInvocationsByAssistantEvent = store.getToolInvocationsForEvents([ancestry[1]!.id]);
+    const selection = { ancestry, toolInvocationsByAssistantEvent, keepRecentTokens: 0 };
+    assert.equal(selectSafeCompactionCut({ ...selection, keepRecentEvents: 1 }), null);
+    assert.equal(selectSafeCompactionCut({ ...selection, keepRecentEvents: 0 })?.coveredThroughEventId, ancestry[2]!.id);
+    assert.equal(checkpoint.coveredThroughEventId, ancestry[2]!.id);
+    assert.ok(model.capturedCalls.every(call => call.role === "main"));
+  });
+});
+
+function overflow(): never {
+  throw Object.assign(new Error("Request too large"), { status: 413 });
+}
+
+function summary(text: string) {
+  return assistantText(JSON.stringify({ summary: text, activeConstraints: [], openQuestions: [] }));
+}
+
+describe("Compaction pressure and bounded overflow recovery", () => {
+  it("paces successful Majors when a protected prefix stays above hardLimit for 125 rounds", async () => {
+    let steps = 0;
+    const { harness, mainBranch, privateSurface, model } = makeFixture({
+      softLimitTokens: 300, hardReserveTokens: 200, keepRecentTokens: 0, maxTurns: 140, autoCompactOnIdle: false,
+      handler: input => {
+        if (input.role === "compact") return summary("Earlier checks passed");
+        return ++steps < 125
+          ? assistantToolCalls([{ id: "ls_" + steps, name: "ls", arguments: {} }])
+          : assistantText("finished");
+      },
+    });
+    const commits: number[] = [];
+    harness.onEvent(event => {
+      if (event.type === "checkpoint_committed") commits.push(steps);
+    });
+    await harness.submitUserMessage({ surfaceId: privateSurface.id, text: "protected task ".repeat(250) });
+    assert.equal(steps, 125);
+    assert.ok((harness.project(mainBranch.id).frozenTokens ?? 0) >= 500);
+    assert.ok(commits.length > 1 && commits.length <= 10, "commit rounds: " + commits.join(", "));
+    assert.equal(model.capturedCalls.filter(call => call.role === "compact").length, commits.length);
+  });
+
+  it("counts only the branch's own turns and permits idle compaction as soon as backoff expires", async () => {
+    const { harness, store, mainBranch, privateSurface } = makeFixture({
+      softLimitTokens: 100, hardReserveTokens: 50, keepRecentTokens: 0,
+      handler: input => input.role === "compact" ? summary("Progress so far") : assistantText("detail ".repeat(100)),
+    });
+    const modes: string[] = [];
+    harness.onEvent(event => {
+      if (event.type === "compaction_started" && event.branchId === mainBranch.id) modes.push(event.mode);
+    });
+    // No cut on the first turn: two local completions must pass before retry.
+    await harness.submitUserMessage({ surfaceId: privateSurface.id, text: "initial" });
+    const child = harness.fork(harness.anchor(mainBranch.id).id, { goal: "child work" });
+    await harness.runBranch(child.id);
+    assert.equal(store.getBranch(mainBranch.id)!.budgetUsed.turns, 2);
+    await harness.submitUserMessage({ surfaceId: privateSurface.id, text: "follow up" });
+    await harness.waitForBackgroundWork();
+    assert.deepEqual(modes, ["async"]);
+    assert.ok(store.getBranch(mainBranch.id)!.activeCheckpointEventId);
+  });
+
+  it("re-folds a large frozen prefix in place when only an unanswered user follows it", async () => {
+    const { harness, store, identity, mainBranch, privateSurface, model } = makeFixture({
+      softLimitTokens: 20_000, autoCompactOnIdle: false,
+    });
+    model.enqueue(assistantText("verbose ".repeat(1_000)), assistantText("second ".repeat(200)),
+      assistantText(JSON.stringify({
+        summary: "Partial", activeConstraints: [], openQuestions: [],
+        folds: [{ fromTurn: 3, toTurn: 3, summary: "Second turn" }],
+      })));
+    for (const text of ["initial", "next"]) await harness.submitUserMessage({ surfaceId: privateSurface.id, text });
+    const first = await harness.compact(mainBranch.id, { keepRecentEvents: 0 });
+    const before = harness.project(mainBranch.id);
+    store.updateIdentityConfig(identity.id, {
+      ...identity.config, compaction: { softLimitTokens: 500, hardReserveTokens: 100, keepRecentTokens: 0 },
+    });
+    assert.ok((before.frozenTokens ?? 0) > 600);
+    model.enqueue(summary("History consolidated"), assistantText("done"));
+    await harness.submitUserMessage({ surfaceId: privateSurface.id, text: "unanswered" });
+    const active = store.getEvent(store.getBranch(mainBranch.id)!.activeCheckpointEventId!)!.payload as CheckpointEventPayload;
+    assert.equal(active.epochNo, 2);
+    assert.equal(active.coveredThroughEventId, (first.payload as CheckpointEventPayload).coveredThroughEventId);
+    assert.equal(active.view?.baseCheckpointEventId, null);
+    assert.equal(store.getEvent(active.inputHeadEventId)!.kind, "user");
+    const dispatch = model.capturedCalls.at(-1)!.projected;
+    assert.ok(dispatch.tokenEstimate < before.tokenEstimate);
+    assert.match(JSON.stringify(dispatch.context.messages), /History consolidated.*unanswered/);
+  });
+
+  it("does not erase history or bypass backoff on a validation failure above 90% of the window", async () => {
+    const { harness, mainBranch, privateSurface, model, store } = makeFixture({
+      softLimitTokens: 10_000, autoCompactOnIdle: false,
+    });
+    Object.assign(model, { getContextWindow: () => 4_000 });
+    model.enqueue(assistantText("original ".repeat(2_000)), assistantText("not valid JSON"), assistantText("ok"), assistantText("ok"));
+    for (const text of ["first", "next", "again"]) await harness.submitUserMessage({ surfaceId: privateSurface.id, text });
+    assert.deepEqual(model.capturedCalls.map(call => call.role), ["main", "compact", "main", "main"]);
+    assert.equal(store.getBranch(mainBranch.id)!.activeCheckpointEventId, null);
+    assert.match(JSON.stringify(model.capturedCalls.at(-1)!.projected.context), /original original/);
+  });
+
+  it("recovers a proactive 413 with a trimmed emergency compact before foreground dispatch", async () => {
+    const { harness, privateSurface, model } = makeFixture({
+      softLimitTokens: 2_000, hardReserveTokens: 1_000, autoCompactOnIdle: false,
+    });
+    model.enqueue(assistantText("history ".repeat(2_000)), overflow, summary("Recovered proactively"), assistantText("done"));
+    const task = "Task ".repeat(200) + "preserve the last clause";
+    for (const text of [task, "current"]) await harness.submitUserMessage({ surfaceId: privateSurface.id, text });
+    assert.deepEqual(model.capturedCalls.map(call => call.role), ["main", "compact", "compact", "main"]);
+    const emergency = model.capturedCalls[2]!.projected;
+    assert.ok(emergency.tokenEstimate < model.capturedCalls[1]!.projected.tokenEstimate);
+    assert.match(String(emergency.context.messages.at(-1)!.content), /Optional "folds"/);
+    const retry = JSON.stringify(model.capturedCalls.at(-1)!.projected.context);
+    assert.match(retry, /Recovered proactively.*current/);
+    assert.ok(retry.includes(task));
+  });
+
+  it("falls back deterministically when both proactive and trimmed compaction overflow", async () => {
+    const { harness, privateSurface, model } = makeFixture({
+      softLimitTokens: 2_000, hardReserveTokens: 1_000, autoCompactOnIdle: false,
+    });
+    model.enqueue(assistantText("history ".repeat(2_000)), overflow, overflow, assistantText("done"));
+    for (const text of ["first", "current"]) await harness.submitUserMessage({ surfaceId: privateSurface.id, text });
+    assert.deepEqual(model.capturedCalls.map(call => call.role), ["main", "compact", "compact", "main"]);
+    const retry = model.capturedCalls.at(-1)!;
+    assert.ok(retry.branch.activeCheckpointEventId);
+    assert.match(JSON.stringify(retry.projected.context), /first.*context-window overflow.*current/);
+  });
+
+  it("honors cancellation during proactive 413 recovery without falling back or dispatching", async () => {
+    const { harness, privateSurface, mainBranch, store, model } = makeFixture({
+      softLimitTokens: 2_000, hardReserveTokens: 1_000, autoCompactOnIdle: false,
+    });
+    model.enqueue(assistantText("history ".repeat(2_000)), overflow, () => {
+      harness.abortActiveTurn(mainBranch.id);
+      return overflow();
+    });
+    await harness.submitUserMessage({ surfaceId: privateSurface.id, text: "first" });
+    const reply = await harness.submitUserMessage({ surfaceId: privateSurface.id, text: "current" });
+    assert.equal(reply.assistantEvent, null);
+    assert.equal(store.getBranch(mainBranch.id)!.activeCheckpointEventId, null);
+    assert.deepEqual(model.capturedCalls.map(call => call.role), ["main", "compact", "compact"]);
+  });
+
+  it("rebuilds deterministic overflow state from authorized replay, never from a T11-bypassed checkpoint", async () => {
+    const { harness, store, mainBranch, privateSurface, model, identity } = makeFixture({ autoCompactBackground: false });
+    const task = "First task ".repeat(150) + "EXACT END: <keep> & verify.";
+    model.enqueue(assistantText("history ".repeat(1_000)), assistantText(JSON.stringify({
+      summary: "REVOKED summary", activeConstraints: ["REVOKED constraint"], openQuestions: ["REVOKED question"],
+      keyDecisions: ["REVOKED decision"], userIntentVerbatim: ["REVOKED intent"],
+    })));
+    await harness.submitUserMessage({ surfaceId: privateSurface.id, text: task });
+    const old = await harness.compact(mainBranch.id, { keepRecentEvents: 0 });
+    store.revokeScopes(identity.id, ["path:private/**"]);
+    assert.equal(harness.project(mainBranch.id).checkpointBypassedForTaint, true);
+    model.enqueue(overflow, overflow, assistantText("recovered"));
+    await harness.submitUserMessage({ surfaceId: privateSurface.id, text: "next request" });
+    const payload = store.getEvent(store.getBranch(mainBranch.id)!.activeCheckpointEventId!)!.payload as CheckpointEventPayload;
+    assert.equal(payload.epochNo, 2);
+    assert.ok(!payload.derivedFromEventIds.includes(old.id));
+    assert.deepEqual(payload.userIntentVerbatim, [task]);
+    assert.doesNotMatch(JSON.stringify(payload), /REVOKED/);
+    const retry = model.capturedCalls.at(-1)!.projected;
+    assert.equal(retry.checkpointBypassedForTaint, false);
+    assert.ok(retry.context.messages.some(message => message.content === task));
+    assert.doesNotMatch(JSON.stringify(retry.context), /REVOKED/);
+  });
+
+  for (const failsAgain of [false, true]) {
+    it("allows one strictly tighter emergency cut, then " + (failsAgain ? "stops" : "resumes"), async () => {
+      const { harness, privateSurface, model } = makeFixture({ autoCompactBackground: false });
+      model.enqueue(assistantText("first ".repeat(1_000)), assistantText("second ".repeat(1_000)),
+        overflow, summary("First rescue"), overflow, summary("Tighter rescue"), failsAgain ? overflow : assistantText("done"));
+      for (const text of ["one", "two"]) await harness.submitUserMessage({ surfaceId: privateSurface.id, text });
+      const result = harness.submitUserMessage({ surfaceId: privateSurface.id, text: "pending" });
+      if (failsAgain) await assert.rejects(result, /Request too large/);
+      else assert.ok((await result).assistantEvent);
+      const calls = model.capturedCalls.slice(2);
+      assert.deepEqual(calls.map(call => call.role), ["main", "compact", "main", "compact", "main"]);
+      assert.ok(calls[4]!.projected.tokenEstimate < calls[2]!.projected.tokenEstimate);
+      assert.match(JSON.stringify(calls[4]!.projected.context), /Tighter rescue.*pending/);
+    });
+  }
+
+  it("does not repeat an overflow recovery without a newer safe cut", async () => {
+    const { harness, privateSurface, model } = makeFixture({ autoCompactBackground: false });
+    model.enqueue(assistantText("first ".repeat(1_000)), overflow, summary("Recovered once"), overflow);
+    await harness.submitUserMessage({ surfaceId: privateSurface.id, text: "one" });
+    await assert.rejects(harness.submitUserMessage({ surfaceId: privateSurface.id, text: "pending" }), /Request too large/);
+    assert.deepEqual(model.capturedCalls.map(call => call.role), ["main", "main", "compact", "main"]);
+  });
 });

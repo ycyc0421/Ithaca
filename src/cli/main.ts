@@ -5,6 +5,7 @@ import { randomBytes } from "node:crypto";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { BudgetExceededError } from "../contracts/interfaces.ts";
+import { isContextOverflow } from "../model/pi-ai-driver.ts";
 import type { ForkMode, IdentityConfig, ModelRef, WorkspaceMode } from "../contracts/types.ts";
 import {
   ensureIthacaHome,
@@ -167,6 +168,23 @@ function parseArgs(argv: string[]): CliFlags {
   return flags;
 }
 
+// Keep result JSON bounded and free of branch IDs, raw provider errors and user text.
+function compactionDiscardCode(reason: string): string {
+  switch (reason) {
+    case "branch_inactive": case "branch_cancelled": case "branch_archived": case "branch_revoked":
+    case "branch_finalizing": case "work_completed": case "stale_after_split": case "turn_started":
+    case "user_message": case "context_overflow":
+      return reason;
+  }
+  if (reason.startsWith("No eligible safe cut")) return "no_safe_cut";
+  if (reason.startsWith("Invalid compaction checkpoint:")) return "invalid_checkpoint";
+  if (reason.startsWith("Unexpected tool call")) return "unexpected_tool_call";
+  if (reason.startsWith("Checkpoint policy changed")) return "policy_changed";
+  if (/^(Active checkpoint changed|Checkpoint (boundaries|epoch|cut))/.test(reason)) return "stale_checkpoint";
+  if (isContextOverflow(reason)) return "context_overflow";
+  return "other";
+}
+
 async function runTask(
   harness: DefaultIthacaHarness,
   state: CliSessionState & { config: LoadedIthacaConfig },
@@ -181,7 +199,8 @@ async function runTask(
   const runningTools = new Map<string, { started: number; entry: typeof toolTrace[number] }>();
   const activity = {
     interruptions: 0,
-    forks: 0, splits: 0, compactions: 0, proposalsCreated: 0, receiptsApplied: 0, openProposals: 0,
+    forks: 0, splits: 0, compactions: 0, compactionsCommitted: 0, proposalsCreated: 0, receiptsApplied: 0, openProposals: 0,
+    compactionDiscarded: {} as Record<string, number>,
     branchErrors: [] as { branchId: string; message: string }[],
   };
   let answer: string | undefined;
@@ -218,6 +237,12 @@ async function runTask(
         break;
       case "foreground_split": activity.splits++; break;
       case "compaction_started": activity.compactions++; break;
+      case "checkpoint_committed": activity.compactionsCommitted++; break;
+      case "compaction_discarded": {
+        const code = compactionDiscardCode(event.reason);
+        activity.compactionDiscarded[code] = (activity.compactionDiscarded[code] ?? 0) + 1;
+        break;
+      }
       case "proposal_created": activity.proposalsCreated++; break;
       case "branch_error": activity.branchErrors.push({ branchId: event.branchId, message: event.message }); break;
       case "assistant_message":

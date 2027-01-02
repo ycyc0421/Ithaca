@@ -13,7 +13,7 @@ import {
 } from "../src/index.ts";
 import {
   buildBwrapWrap, captureWorkspaceFingerprint, detectWorkspaceEscape, harvestIsolatedWorktree,
-  LARGE_FILE_THRESHOLD_BYTES, materializeIsolatedWorktree, probeBwrapSupport, sanitizedGitEnv,
+  LARGE_FILE_THRESHOLD_BYTES, materializeIsolatedWorktree, probeBwrapPidSupport, probeBwrapSupport, sanitizedGitEnv,
   workspaceReadDeny, type WorktreeBackendManifest,
 } from "../src/workspace/worktree-backend.ts";
 import {
@@ -758,6 +758,40 @@ test("probeBwrapSupport and buildBwrapWrap handle missing and available bwrap cl
     assert.equal(res.stdout, "inside-wt");
     assert.ok(!existsSync(join(root, "mounted-marker.txt")));
   }
+});
+
+test("bwrap probes and builds PID isolation with a namespace-local /proc", () => {
+  const base = makeTempDir("ithaca-bwrap-pid-");
+  const root = join(base, "project");
+  const wt = join(base, "worktree");
+  mkdirSync(root);
+  mkdirSync(wt);
+  // Exercise argument construction even when the host disallows unprivileged namespaces.
+  const stub = join(base, "bwrap");
+  write(base, "bwrap", `#!/bin/sh
+case " $* " in
+  *" --unshare-pid --proc /proc "*) exit 0 ;;
+  *" --unshare-pid "*) exit 1 ;;
+esac
+`, 0o755);
+  const wrap = buildBwrapWrap(wt, root, stub, { isolatePid: true });
+  assert.deepEqual(wrap.argsPrefix, [
+    "--dev-bind", "/", "/",
+    "--unshare-pid", "--proc", "/proc", "--die-with-parent",
+    "--bind", realpathSync(wt), realpathSync(root),
+    "--chdir", realpathSync(root),
+    "--",
+  ]);
+
+  if (!probeBwrapPidSupport(base)) return;
+  const real = buildBwrapWrap(wt, root, "bwrap", { isolatePid: true });
+  assert.deepEqual(real.argsPrefix, wrap.argsPrefix);
+  const res = spawnSync(real.file, [
+    ...real.argsPrefix, process.execPath, "-e",
+    'console.log(process.pid, require("node:fs").readlinkSync("/proc/self"))',
+  ], { encoding: "utf8", timeout: 5_000 });
+  assert.equal(res.status, 0, res.error?.message ?? res.stderr);
+  assert.match(res.stdout.trim(), /^(\d+) \1$/);
 });
 
 test("removeWorktreeDirectory and removeWorktree clean read-only .git/objects/pack (0o444) and reject bad paths", () => {

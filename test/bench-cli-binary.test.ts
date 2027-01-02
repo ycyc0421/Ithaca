@@ -156,6 +156,8 @@ test("headless completion skips idle compaction and reports turn exhaustion on r
   assert.equal(done.status, 0, done.stderr);
   const first = JSON.parse(readFileSync(result, "utf8"));
   assert.equal(first.activity.compactions, 0);
+  assert.equal(first.activity.compactionsCommitted, 0);
+  assert.deepEqual(first.activity.compactionDiscarded, {});
   assert.equal(first.usage.modelCalls, 1);
   writeFileSync(paths.configPath, JSON.stringify({ budgetLimit: { maxTurns: 1 } }));
   const failed = cli("--demo", "--task", "bench queue", "--foreground-write", "auto_fold",
@@ -171,6 +173,26 @@ test("headless completion skips idle compaction and reports turn exhaustion on r
   assert.equal(main.workspaceMode, "direct");
   assert.equal(main.budgetLimit.maxTurns, 1);
   assert.equal(db.getIdentity("id_self")!.budgetLimit.maxTurns, 1);
+});
+
+test("headless compaction telemetry counts actual commits and buckets branch-specific no-cut errors", () => {
+  const { cli, base, paths } = sandbox();
+  const result = join(base, "report.json");
+  const compaction = { softLimitTokens: 200, keepRecentTokens: 1, hardReserveTokens: 100 };
+  writeFileSync(paths.configPath, JSON.stringify({ compaction, autoCompactBackground: true }));
+  const run = (text: string) => {
+    const child = cli("--demo", "--task", text, "--result-json", result);
+    assert.equal(child.status, 0, child.stderr);
+    return JSON.parse(readFileSync(result, "utf8")).activity;
+  };
+  const first = run("Hello");
+  assert.deepEqual(first.compactionDiscarded, { no_safe_cut: 1 });
+  assert.equal(first.compactions, 0);
+  assert.equal(first.compactionsCommitted, 0);
+  const second = run("Hello again");
+  assert.equal(second.compactions, 1);
+  assert.equal(second.compactionsCommitted, 1);
+  assert.deepEqual(second.compactionDiscarded, {});
 });
 
 test("headless runs require credentials or explicit --demo", () => {

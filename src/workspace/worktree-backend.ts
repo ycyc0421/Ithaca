@@ -129,6 +129,8 @@ export interface BwrapWrap {
 }
 
 const gitProbeCache = new Map<string, boolean>();
+// A PID namespace also needs its own procfs, or /proc/self reports the host PID.
+const BWRAP_PID_ARGS = ["--unshare-pid", "--proc", "/proc", "--die-with-parent"] as const;
 const bwrapProbeCache = new Map<string, boolean>();
 const bwrapPidProbeCache = new Map<string, boolean>();
 
@@ -1015,7 +1017,7 @@ export function probeBwrapPidSupport(
     dirB = mkdtempSync(join(baseReal, "ithaca-bwrap-pidb-"));
     const result = spawnSync(
       bwrapBinary,
-      ["--dev-bind", "/", "/", "--unshare-pid", "--die-with-parent", "--bind", dirA, dirB, "--", "true"],
+      ["--dev-bind", "/", "/", ...BWRAP_PID_ARGS, "--bind", dirA, dirB, "--", "true"],
       { stdio: "ignore", timeout: 5_000 },
     );
     const ok = result.status === 0 && !result.error;
@@ -1039,7 +1041,7 @@ export function buildBwrapWrap(
   const wtReal = realpathSync(worktreeDir);
   const wsReal = realpathSync(workspaceRoot);
   const pidArgs = options?.isolatePid && probeBwrapPidSupport(dirname(wtReal), { bwrapBinary })
-    ? ["--unshare-pid", "--die-with-parent"]
+    ? BWRAP_PID_ARGS
     : [];
   return {
     file: bwrapBinary,
